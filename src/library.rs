@@ -1,4 +1,6 @@
-use crate::sandbox::Session;
+use crate::{sandbox::Session, storage};
+const SETTINGS_LIMIT: usize = 16 << 20;
+const SHELF_LIMIT: usize = 64 << 20;
 use anyhow::{Context, Result, ensure};
 use argon2::{Argon2, PasswordHash, PasswordHasher, PasswordVerifier, password_hash::SaltString};
 use serde::{Deserialize, Serialize};
@@ -165,7 +167,7 @@ impl Settings {
         }
     }
     pub fn load(root: &Path) -> Result<Self> {
-        let file = root.join("library.json");
+        let file = root.join("library.json.zst");
         if !file.try_exists()? {
             return Ok(Self {
                 console: Console::default(),
@@ -176,7 +178,7 @@ impl Settings {
                 pin: None,
             });
         }
-        let mut data: Self = serde_json::from_slice(&fs::read(file)?)?;
+        let mut data: Self = serde_json::from_slice(&storage::read(&file, SETTINGS_LIMIT)?)?;
         let c = data.console;
         ensure!(
             c.mode < 3
@@ -230,11 +232,7 @@ impl Settings {
         }
     }
     pub fn save(&self, root: &Path) -> Result<()> {
-        let mut out = tempfile::NamedTempFile::new_in(root)?;
-        serde_json::to_writer_pretty(&mut out, self)?;
-        out.as_file().sync_all()?;
-        out.persist(root.join("library.json"))?;
-        Ok(())
+        storage::replace(&root.join("library.json.zst"), &serde_json::to_vec(self)?, SETTINGS_LIMIT)
     }
     pub fn player(&self) -> &Profile {
         &self.players[self.current]
@@ -245,7 +243,7 @@ impl Settings {
     pub fn store(&self, root: &Path, digest: &str) -> PathBuf {
         root.join("saves")
             .join(self.player().slot.to_string())
-            .join(self.player().key(digest))
+            .join(format!("{}.zst", self.player().key(digest)))
     }
     /// Development builds can share progress by id only in a separate
     /// store. They never acquire approval to see this player's regular saves.
@@ -256,7 +254,7 @@ impl Settings {
         use sha2::{Digest, Sha256};
         root.join("dev-saves")
             .join(self.player().slot.to_string())
-            .join(hex::encode(Sha256::digest(id.as_bytes())))
+            .join(format!("{}.zst", hex::encode(Sha256::digest(id.as_bytes()))))
     }
     pub fn locked(&self) -> bool {
         self.pin.is_some()
@@ -381,12 +379,20 @@ pub fn scan(roots: &[PathBuf], prior: Vec<Item>) -> Scan {
 type Kept = (PathBuf, u64, std::time::Duration, String, Manifest);
 pub fn remembered(root: &Path) -> Vec<Item> {
     let shelf = root.join("shelf");
-    let list: Vec<Kept> = fs::read(shelf.join("list.json")).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
+    let list: Vec<Kept> = storage::read(&shelf.join("list.json.zst"), SHELF_LIMIT).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
     list.into_iter()
-        .map(|(path, size, modified, digest, meta)| {
+        .filter_map(|(path, size, modified, digest, meta)| {
+            if digest.len() != 64 || !digest.bytes().all(|b| b.is_ascii_hexdigit()) || meta.version != 3 {
+                return None;
+            }
             let cover = fs::File::open(shelf.join(format!("{digest}.png"))).ok().and_then(|f| crate::read_png(std::io::BufReader::new(f)));
             let cover = cover.filter(|c| c.0 <= 1024 && c.1 <= 1024).map(std::sync::Arc::new);
-            Item { stamp: Some((size, std::time::UNIX_EPOCH + modified)), path, meta, digest, cover }
+            // A missing or damaged thumbnail invalidates this cache entry.
+            if meta.cover.is_some() && cover.is_none() {
+                let _ = fs::remove_file(shelf.join(format!("{digest}.png")));
+                return None;
+            }
+            Some(Item { stamp: Some((size, std::time::UNIX_EPOCH.checked_add(modified)?)), path, meta, digest, cover })
         })
         .collect()
 }
@@ -409,49 +415,10 @@ pub fn remember(root: &Path, items: &[Item]) -> Result<()> {
         }
     }
     let data = serde_json::to_vec(&list)?;
-    if fs::read(shelf.join("list.json")).ok().as_ref() != Some(&data) {
-        fs::write(shelf.join("list.json"), data)?
-    }
-    Ok(())
+    storage::replace(&shelf.join("list.json.zst"), &data, SHELF_LIMIT)
 }
-/// Replace a save only after the launcher has confirmed the direction.
 pub fn copy_save(src: &Path, dst: &Path) -> Result<()> {
-    ensure!(
-        src.is_file() && src.metadata()?.len() <= 256 << 20,
-        "invalid save"
-    );
-    let folder = dst.parent().context("missing folder")?;
-    // Refuse links inside either save tree. On removable drives the Zeus
-    // directory and all children may have been written on another system.
-    for path in [src,dst]{
-        for entry in path.ancestors().take(4){
-            match entry.symlink_metadata(){
-                Ok(meta)=>{
-                    ensure!(!meta.is_symlink(),"linked save paths are unsupported");
-                    #[cfg(windows)]{
-                        use std::os::windows::fs::MetadataExt;
-                        ensure!(meta.file_attributes() & windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT==0,"linked save paths are unsupported");
-                    }
-                }
-                Err(e) if e.kind()==std::io::ErrorKind::NotFound=>{},
-                Err(e)=>return Err(e.into())
-            }
-        }
-    }
-    fs::create_dir_all(folder)?;
-    let mut out = tempfile::NamedTempFile::new_in(folder)?;
-    let mut input = fs::File::open(src)?;
-    let len = src.metadata()?.len();
-    ensure!(
-        len <= 256 << 20
-            && std::io::copy(&mut std::io::Read::take(&mut input, len + 1), &mut out)? == len,
-        "incomplete save"
-    );
-    out.as_file().sync_all()?;
-    let stage = out.into_temp_path();
-    crate::saves::validate(&stage)?;
-    stage.persist(dst)?;
-    Ok(())
+    crate::saves::transfer(src, dst, false).map(drop)
 }
 
 #[cfg(test)]
@@ -461,7 +428,7 @@ mod tests {
     fn migrating_and_retiring_a_player_never_moves_or_reuses_saves() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let root = dir.path();
-        let file = root.join("library.json");
+        let file = root.join("library.json.zst");
         let mut s = Settings::load(root)?;
         s.add_player("second".into())?;
         let retired = s.store(root, "file");
@@ -474,7 +441,7 @@ mod tests {
         for p in old["players"].as_array_mut().unwrap() {
             p.as_object_mut().unwrap().remove("slot");
         }
-        fs::write(&file, serde_json::to_vec(&old)?)?;
+        storage::replace(&file, &serde_json::to_vec(&old)?, SETTINGS_LIMIT)?;
         let mut s = Settings::load(root)?;
         assert_eq!(s.store(root, "file"), third);
         s.current = 1;
@@ -507,6 +474,40 @@ mod tests {
         assert!(!s.player().expired());
         s.account(root, 12, &mut charged, true)?;
         assert!(Settings::load(root)?.player().expired());
+        Ok(())
+    }
+
+    #[test]
+    fn corrupt_settings_are_preserved_and_bad_shelf_entries_are_dropped() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let root = dir.path();
+        let flip = |path: &Path| -> Result<Vec<u8>> {
+            let mut data = fs::read(path)?;
+            *data.last_mut().unwrap() ^= 1;
+            fs::write(path, &data)?;
+            Ok(data)
+        };
+        Settings::load(root)?.save(root)?;
+        let settings = root.join("library.json.zst");
+        let damaged = flip(&settings)?;
+        assert!(Settings::load(root).is_err());
+        assert_eq!(fs::read(settings)?, damaged);
+
+        let digest = "ab".repeat(32);
+        let items = [Item {
+            path: root.join("test.zcart"), digest: digest.clone(),
+            stamp: Some((10, std::time::UNIX_EPOCH)),
+            cover: Some(std::sync::Arc::new((1, 1, vec![1, 2, 3, 4]))),
+            meta: serde_json::from_str(r#"{"version":3,"id":"test","title":"Test","entry":"main.wasm","age":0,"cover":"test.ktx2"}"#)?,
+        }];
+        remember(root, &items)?;
+        assert_eq!(remembered(root).len(), 1);
+        flip(&root.join(format!("shelf/{digest}.png")))?;
+        assert!(remembered(root).is_empty());
+        remember(root, &items)?;
+        assert_eq!(remembered(root).len(), 1);
+        flip(&root.join("shelf/list.json.zst"))?;
+        assert!(remembered(root).is_empty());
         Ok(())
     }
 
@@ -554,10 +555,10 @@ mod tests {
         for p in old["players"].as_array_mut().unwrap() {
             p.as_object_mut().unwrap().remove("slot");
         }
-        fs::write(d.path().join("library.json"), old.to_string()).unwrap();
+        storage::replace(&d.path().join("library.json.zst"), &serde_json::to_vec(&old).unwrap(), SETTINGS_LIMIT).unwrap();
         let mut s = Settings::load(d.path()).unwrap();
         let path = s.store(d.path(), "save");
-        assert_eq!(path, d.path().join("saves/1/save"));
+        assert_eq!(path, d.path().join("saves/1/save.zst"));
         s.current = 0;
         s.remove_player(1);
         assert_eq!(s.players.len(), 2);

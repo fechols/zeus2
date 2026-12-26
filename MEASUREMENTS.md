@@ -1,5 +1,29 @@
 # Zeus 2 release measurements
 
+## Checked Zstd storage, December 26, 2026
+
+These `-Os` players use version 3 cartridges. The Windows packer is 3,254,272 bytes. The seven rebuilt examples total 1,273,138 bytes. The worker checks passed on Windows, Linux under WSL and the physical 2 GB Pi 5, including deliberate damage to an unused cart file, Compression Streams and a named save.
+
+| Host | Player bytes | Stress wall time | Reported startup | Frame p50 / p95 | Peak per process |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Windows, RTX 5080 | 15,492,096 | 819 ms | 382 ms | 2.510 / 2.813 ms | 184.5 MiB |
+| Linux under WSL, llvmpipe | 13,647,760 | 7,251 ms | 461 ms | 54.840 / 56.547 ms | 177.4 MiB |
+| Pi 5, V3D 7.1.10.2 | 12,633,016 | 1,963 ms | 259 ms | 14.044 / 14.707 ms | 71.9 MiB |
+
+The rebuilt Stress cartridge is 398,470 bytes, SHA-256 `21b8a9f42fba79e06395818a77e4e307015545aec82703bb783e843cc6cfc01b`. Runs used `--headless --frames 120 --fixed-step 16.666667 --dev-saves` with private data folders. Times are medians of three runs after one warmup. Wall time includes opening and verifying the cart. The player's `startup_ms` starts after opening it and sending the launch request. The memory column shows the largest process working set sampled in a separate run on Windows and the maximum child RSS from `getrusage` on Linux and Pi. Driver and rendering differences limit comparisons across machines.
+
+### Same program and assets across the format change
+
+The comparison used the preceding Essentials players and a 507,702-byte v2 Stress cartridge. Repacking the same game with only the manifest version edited produced a 398,359-byte v3 cart, 21.5% smaller. The WASM and shaders were unchanged. On each host the first and final image hashes matched across versions.
+
+| Host | v2 / v3 wall time | v2 / v3 reported startup | v2 / v3 frame p50 | v2 / v3 frame p95 |
+| --- | ---: | ---: | ---: | ---: |
+| Windows | 815 / 811 ms | 387 / 382 ms | 2.481 / 2.494 ms | 2.775 / 2.774 ms |
+| Linux under WSL | 7,378 / 7,289 ms | 446 / 459 ms | 55.697 / 55.142 ms | 58.651 / 58.323 ms |
+| Pi 5 | 1,954 / 1,968 ms | 264 / 259 ms | 14.036 / 13.995 ms | 14.302 / 14.844 ms |
+
+These are medians over five rounds after warming each player once, alternating order with the same 120-frame options above. The v2 and v3 cartridge SHA-256 values were `1e61b7ad119d66b2dbefe13552f7351c791f6285b5672dfcd89dbf7092f912fb` and `eb53cdcab55452cabcb8854821a0dd7699ce425d74314f3f4eaa9411001d417b`. These short runs cover one small game. Verification at launch scales with the amount of decoded cartridge data.
+
 ## Essentials pass, December 26, 2026
 
 The standalone Windows player weighs **16,429,056 bytes**, leaving **13,570,944 bytes** under the 30,000,000-byte limit. All three players use `-Os`, static SDL and runtime font rendering. Windows also includes the static CRT. The Windows packer is a separate 3,246,080-byte developer tool.

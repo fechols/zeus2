@@ -141,7 +141,7 @@ pub struct Menu {
     nav: Nav,
     keyboard: Option<Keyboard>,
     drive: usize,
-    transfer: Option<(u64, String, PathBuf, PathBuf)>,
+    transfer: Option<(u64, String, PathBuf, PathBuf, &'static str)>,
     usage: Option<(PathBuf, String)>,
     remove: Option<u64>,
 }
@@ -263,7 +263,8 @@ impl Menu {
             }
             let copy = s.store(&lib.drives[self.drive].join("Zeus 2"), digest);
             actions.push(("backUp", local.clone(), copy.clone()));
-            actions.push(("restoreSaves", copy, local.clone()));
+            actions.push(("restoreSaves", copy.clone(), local.clone()));
+            actions.push(("recoverSaves", copy, local.clone()));
         }
         actions.push(("delete", local, PathBuf::new()));
         for (label, a, b) in actions {
@@ -272,17 +273,22 @@ impl Menu {
             }
             // Different cartridge digests can share the same store. A confirmation
             // is for one build, player, drive and direction only.
-            let confirmed = self.transfer.as_ref().is_some_and(|(slot, game, src, dst)| {
-                *slot == s.player().slot && game == digest && *src == a && *dst == b
+            let confirmed = self.transfer.as_ref().is_some_and(|(slot, game, src, dst, op)| {
+                *slot == s.player().slot && game == digest && *src == a && *dst == b && *op == label
             });
             let title = if confirmed { format!("{} · {}", t[label], t["confirm"]) } else { t[label].clone() };
             if self.nav.press(ui, &title) {
                 if !confirmed {
-                    self.transfer = Some((s.player().slot, digest.to_owned(), a, b));
+                    self.transfer = Some((s.player().slot, digest.to_owned(), a, b, label));
                     self.message = t["confirm"].clone();
                 } else {
-                    let result = if b.as_os_str().is_empty() { std::fs::remove_file(a).map_err(Into::into) } else { library::copy_save(&a, &b) };
-                    self.message = result.map(|_| t["done"].clone()).unwrap_or_else(|e| e.to_string());
+                    let result = match label {
+                        "delete" => crate::saves::delete(&a).map(|_| t["done"].clone()),
+                        "recoverSaves" => crate::saves::transfer(&a, &b, true)
+                            .map(|(n, skipped)| format!("{} {n}/{}", t["done"], n + skipped)),
+                        _ => library::copy_save(&a, &b).map(|_| t["done"].clone()),
+                    };
+                    self.message = result.unwrap_or_else(|e| format!("{e:#}"));
                     self.usage = None;
                     self.transfer = None;
                 }

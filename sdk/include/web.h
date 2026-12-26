@@ -38,7 +38,7 @@ void *fetchArrayBuffer(const char *url, size_t *byteLength);
 /* The Content-Length of a HEAD: the file's size, or -1 if there is none. */
 int64_t fetchByteLength(const char *url);
 /* A fetch with `Range: bytes=offset-`: at most `room` bytes of the file from
- * `offset` on are copied, and nothing else of it is brought into memory.
+ * `offset` on are copied. Large files are read in verified 1 MiB blocks.
  * How many were copied (0 past the end), or -1 if there is no such file. */
 int64_t fetchRange(const char *url, uint64_t offset, void *to, size_t room);
 /* A texture of the manifest (UASTC in KTX2) is one file for every GPU:
@@ -54,9 +54,12 @@ typedef enum CompressionFormat {
     COMPRESSION_FORMAT_DEFLATE,     /* "deflate": zlib */
     COMPRESSION_FORMAT_DEFLATE_RAW, /* "deflate-raw" */
     COMPRESSION_FORMAT_GZIP,        /* "gzip" */
-    COMPRESSION_FORMAT_ZSTD /* "zstd", which the standard does not have yet:
-                               windows up to 8 MiB, and it compresses fast, not small */
+    COMPRESSION_FORMAT_ZSTD /* "zstd" extension. Every frame has a content checksum.
+                               Writes up to 1 MiB, accepts up to 8 MiB per frame and window. */
 } CompressionFormat;
+/* Zstd readers release each frame only after its checksum verifies. A missing
+ * or bad Zstd checksum or a gzip or zlib checksum mismatch stops the game.
+ * Other format errors return -1 from streamRead or NULL from the buffer API. */
 /* new CompressionStream(format): 0 if there are too many (64 at most). */
 typedef uint32_t CompressionStream, DecompressionStream;
 CompressionStream compressionStream(CompressionFormat format);
@@ -75,7 +78,8 @@ void *compressArrayBuffer(CompressionFormat format, const void *data, size_t siz
 void *decompressArrayBuffer(CompressionFormat format, const void *data, size_t size, size_t *byteLength);
 
 /* ---- File System (Origin Private File System): saves ------------------- */
-/* The file's size, or -1. At most `room` bytes are copied. */
+/* The file's size, or -1 for a missing path. At most `room` bytes are copied.
+ * Zeus verifies this entire named save before copying. Damage stops play. */
 int64_t getFile(const char *path, void *to, size_t room);
 /* False if the write failed, including a write over the 64 MiB quota. */
 bool createWritable(const char *path, const void *data, size_t size);

@@ -1,1 +1,1 @@
-{"version":2,"id":"org.zeus.stress","title":"Stress","age":0,"pipelines":"pipelines.bin","entry":"main.wasm","shaders":["shadow.vert.spv","scene.vert.spv","scene.frag.spv"],"textures":{"picture.ktx2":{"kind":"rgba","srgb":true}}}
+{"version":3,"id":"org.zeus.stress","title":"Stress","age":0,"pipelines":"pipelines.bin","entry":"main.wasm","shaders":["shadow.vert.spv","scene.vert.spv","scene.frag.spv"],"textures":{"picture.ktx2":{"kind":"rgba","srgb":true}}}

@@ -22,7 +22,6 @@ sha2 = "0.11"
 hex = "0.4"
 tempfile = "3"
 crossbeam-channel = "0.5"
-redb = "4"
 time = { version = "0.3", features = ["local-offset"] }
 argon2 = "0.5"
 sysinfo = { version = "0.39", default-features = false, features = ["disk", "system"] }

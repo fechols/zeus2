@@ -42,6 +42,22 @@ static void closing(const Event *event) {
 
 int main(void) {
     fetchRange("mode", 0, &mode, 1);
+    if (mode == 'z' || mode == 'g' || mode == 'a' || mode == 'm') {
+        const CompressionFormat fmt = mode == 'g' ? COMPRESSION_FORMAT_GZIP :
+            mode == 'a' ? COMPRESSION_FORMAT_DEFLATE : COMPRESSION_FORMAT_ZSTD;
+        size_t n;
+        uint8_t *frame = compressArrayBuffer(fmt, "data", 4, &n);
+        if (!frame || n < 8) return 8;
+        if (mode == 'm') {
+            frame[4] &= ~4;
+            n -= 4;
+        } else {
+            frame[n - (mode == 'g' ? 8 : 1)] ^= 1;
+        }
+        /* Ignoring the return value must not let the game continue. */
+        streamWrite(decompressionStream(fmt), frame, n);
+        return 9;
+    }
     getFile("count", &saved, sizeof saved);
     printf("saved %u\n", saved);
     addEventListener(EVENT_PAGEHIDE, closing);

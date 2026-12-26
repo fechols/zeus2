@@ -111,6 +111,8 @@ echo "Virtual keyboard dismissal and reopening passed"
 # Use a separate library with no games and operate Settings from the shelf.
 "$bin/zeus2" --copy --games "$out/empty" --data "$out/settings" \
     --shell-script "wait:400 lb down down down ok down ok back" >"$report" 2>"$log" || fail "settings"
-expect '"mono": true' "$out/settings/library.json"
-expect '"vibration": false' "$out/settings/library.json"
+if [ -f "$bin/zeus2.exe" ]; then python_cmd=python; else python_cmd=python3; fi
+"${PYTHON:-$python_cmd}" tools/checked_zstd.py "$out/settings/library.json.zst" > "$out/settings.json"
+expect '"mono": true' "$out/settings.json"
+expect '"vibration": false' "$out/settings.json"
 echo "Console accessibility settings passed"

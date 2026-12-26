@@ -6,7 +6,7 @@ import os
 from pathlib import Path
 import subprocess
 import tempfile
-import zipfile
+from checked_zstd import read_cart, write_cart, read_json, write_json
 
 
 def check(ok, message):
@@ -15,12 +15,10 @@ def check(ok, message):
 
 
 def variant(source, destination, changes):
-    # Like an unsigned cart from another packer. Keep valid ZIP checksums.
-    with zipfile.ZipFile(source) as src, zipfile.ZipFile(destination, "w") as dst:
-        for name in src.namelist():
-            dst.writestr(name, changes.get(name, src.read(name)))
-        for name in changes.keys() - set(src.namelist()):
-            dst.writestr(name, changes[name])
+    # Use a second Zstd implementation so the packer and loader cannot mask each other's errors.
+    files = read_cart(source)
+    files.update(changes)
+    write_cart(destination, files)
 
 
 def exercise(player, carts, root):
@@ -55,6 +53,11 @@ def exercise(player, carts, root):
         return r, log
 
     for game in ("hello", "input", "compress", "tone", "spin", "texture", "stress"):
+        assets = read_cart(carts / (game + ".zcart"))
+        meta = json.loads(assets["manifest.json"])
+        check(meta["version"] == 3, f"{game} needs a v3 manifest")
+        for name in meta.get("textures", {}):
+            check(assets[name][44:48] == bytes(4), f"{name} has nested compression")
         flags = []
         if game == "input":
             flags = ["--test-input"]
@@ -88,12 +91,12 @@ def exercise(player, carts, root):
         check(r["presented"] == 0 and r["end_reason"] == "seconds", log)
     # New bytes with the same ID must have private saves. Replaying the
     # recorded recipe should avoid the first run's late pipeline.
-    with zipfile.ZipFile(cart) as src:
-        manifest = json.loads(src.read("manifest.json"))
-        shader = src.read("answer.spv")
+    files = read_cart(cart)
+    manifest = json.loads(files["manifest.json"])
+    shader = files["answer.spv"]
     manifest["pipelines"] = "pipelines.bin"
     other = root / "variant.zcart"
-    variant(cart, other, {"manifest.json": json.dumps(manifest),
+    variant(cart, other, {"manifest.json": json.dumps(manifest).encode(),
                           "pipelines.bin": recorded.read_bytes()})
     r, log = run(other, "--seconds", "0.4")
     check("saved 0" in log and r["undeclared_pipelines"] == 0, log)
@@ -101,9 +104,32 @@ def exercise(player, carts, root):
     changed = r["sha256"]
     r, log = run(other, "--watch", "--seconds", "0.4", window=True)
     check("saved 1" in log and "pagehide 2" in log, log)
-    profile = json.loads((root / "local" / "library.json").read_text())["players"][0]
+    profile = read_json(root / "local" / "library.json.zst")["players"][0]
     check(profile["versions"][manifest["id"]] != changed, log)
     check(changed not in profile["approved"], "watch recorded an approval")
+    # Even a file the program never fetches must be checked before play.
+    variant(cart, other, {"unused": b"data"})
+    damaged = bytearray(other.read_bytes())
+    damaged[-1] ^= 1
+    other.write_bytes(damaged)
+    run(other, failure="unused")
+    damaged = bytearray(cart.read_bytes())
+    damaged[4] &= ~4
+    other.write_bytes(damaged)
+    run(other, failure="missing Zstd checksum")
+    for mode, failure in [(b"z", "Zstd checksum mismatch"), (b"m", "missing Zstd checksum"),
+                          (b"g", "gzip checksum"), (b"a", "Adler-32 checksum")]:
+        variant(cart, other, {"mode": mode})
+        run(other, failure=failure)
+    # Only the requested save's payload is checked. Reading it must be fatal.
+    run(cart, "--seconds", "0.4", data="corrupt")
+    saved, = (root / "corrupt" / "saves").glob("*/*.files/*.zst")
+    broken = bytearray(saved.read_bytes())
+    broken[-1] ^= 1
+    saved.write_bytes(broken)
+    run(cart, data="corrupt", failure="damaged save count")
+    check(saved.read_bytes() == broken, "damaged save was overwritten")
+    print("Cartridge, stream and save corruption checks passed", flush=True)
     variant(cart, other, {"answer.spv": shader[:-4]})
     run(other, failure="answer.spv")
     variant(cart, other, {"mode": b"u"})
@@ -121,17 +147,17 @@ def exercise(player, carts, root):
     check(r["elapsed_ms"] >= 400 and r["end_reason"] == "seconds", log)
     variant(cart, other, {"mode": b"h"})
     run(other, "--seconds", "0.4", failure="shutdown timed out")
-    library = root / "local" / "library.json"
-    settings = json.loads(library.read_text())
+    library = root / "local" / "library.json.zst"
+    settings = read_json(library)
     profile = settings["players"][0]
     profile.update(minutes=1, seconds=59)
-    library.write_text(json.dumps(settings))
+    write_json(library, settings)
     r, log = run(cart, "--seconds", "4")
     check(r["end_reason"] == "time_limit" and 1000 <= r["play_ms"] < 4000, log)
-    check(json.loads(library.read_text())["players"][0]["seconds"] >= 60, log)
+    check(read_json(library)["players"][0]["seconds"] >= 60, log)
     run(cart, failure="profile restricted")
     profile.update(minutes=0, age=0)
-    library.write_text(json.dumps(settings))
+    write_json(library, settings)
     run(cart, failure="profile restricted")
     print("Shutdown timeout and family limits passed", flush=True)
 

@@ -1,1 +1,1 @@
-{"version":2,"id":"org.zeus.texture","title":"Texture","age":0,"entry":"main.wasm","pipelines":"pipelines.bin","shaders":["quad.vert.spv","quad.frag.spv"],"textures":{"picture.ktx2":{"kind":"rgba","srgb":true}}}
+{"version":3,"id":"org.zeus.texture","title":"Texture","age":0,"entry":"main.wasm","pipelines":"pipelines.bin","shaders":["quad.vert.spv","quad.frag.spv"],"textures":{"picture.ktx2":{"kind":"rgba","srgb":true}}}

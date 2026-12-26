@@ -26,7 +26,6 @@ pub type Game = Arc<Cart<memmap2::Mmap>>;
 pub fn open(file: &File) -> Result<Game> {
     // SAFETY: the broker passes a read-only, unlinked snapshot and retains no writer.
     let cart = Cart::open(unsafe { memmap2::Mmap::map(file)? })?;
-    cart.verify()?;
     Ok(Arc::new(cart))
 }
 
@@ -245,7 +244,7 @@ pub fn play(
     // things made here, each by what it is expected to take. It is told
     // on the pipe of the save files, and is not answered.
     let shaders = game.manifest.shaders.len() as f64;
-    let weights = [game.file(&game.manifest.entry)?.len() as f64 / 50e3, shaders * 2., game.manifest.pipelines.as_ref().map_or(0., |name| game.file(name).map_or(0., |list| list.len() as f64 / 20.))];
+    let weights = [game.file_len(&game.manifest.entry).context("missing program")? as f64 / 50e3, shaders * 2., game.manifest.pipelines.as_ref().map_or(0., |name| game.file_len(name).unwrap_or(0) as f64 / 20.)];
     let mut told = 0;
     let mut progress = |stage: usize, part: f64| {
         let done = weights[..stage].iter().sum::<f64>() + weights[stage] * part.clamp(0., 1.);
@@ -266,7 +265,7 @@ pub fn play(
     let (config, room) = compiler(launch.available_bytes.min(launch.memory_bytes), program.len() as u64)?;
     let engine = zap::Engine::new(config)?;
     let mut fits = true;
-    let compiled = engine.compile_with_progress(program, |s| {
+    let compiled = engine.compile_with_progress(&program, |s| {
         progress(0, s.functions as f64 / s.total_functions.max(1) as f64);
         fits = s.code_bytes <= room;
         fits
@@ -274,6 +273,7 @@ pub fn play(
     ensure!(fits, "not enough available memory for compiled code");
     let module = compiled?;
     drop(engine);
+    drop(program);
     let compile_us = lap();
     let budget = zap::Budget::new(launch.memory_bytes / 65536);
     let mut gpu = zeus_gpu::Engine::new().map_err(|e| anyhow::anyhow!("WebGPU: {e}"))?;
@@ -287,13 +287,13 @@ pub fn play(
     }
     let device_us = lap();
     for (i, name) in game.manifest.shaders.iter().enumerate() {
-        gpu.prepare_shader(game.file(name)?).map_err(anyhow::Error::msg)
+        gpu.prepare_shader(&game.file(name)?).map_err(anyhow::Error::msg)
             .with_context(|| format!("invalid SPIR-V shader {name}"))?;
         progress(1, (i + 1) as f64 / shaders);
     }
     let shaders_us = lap();
     if let Some(name) = &game.manifest.pipelines {
-        gpu.prepare_pipelines(game.file(name)?, |i, of| progress(2, i as f64 / of as f64));
+        gpu.prepare_pipelines(&game.file(name)?, |i, of| progress(2, i as f64 / of as f64));
     }
     progress(2, 1.);
     let driver = gpu.driver();

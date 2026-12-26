@@ -45,7 +45,7 @@ int main(void) {
 `game/manifest.json`:
 
 ```json
-{"version":2,"id":"org.example.hello","title":"Hello","age":0,"entry":"main.wasm"}
+{"version":3,"id":"org.example.hello","title":"Hello","age":0,"entry":"main.wasm"}
 ```
 
 ```sh
@@ -72,10 +72,23 @@ The C library is wasi-libc: `malloc`, `printf`, `pthread` and the rest are there
 
 - **The game is told before it stops.** Save on `EVENT_PAGEHIDE`. The player allows two seconds for one final event dispatch on orderly exit, including `windowClose()`, restart, a time limit and watch reload. A timeout or trap fails the run. Checkpoint during play as well. A crash or power loss can prevent shutdown events. Use `EVENT_VISIBILITYCHANGE` and `documentHidden()` for pause and resume. The SDK suspends animation callbacks while hidden.
 - **Saves are whole files.** `createWritable(path, data, size)` writes one, `getFile` reads one. A file in a folder needs the folder first: `getDirectoryHandle("slots")`, then `createWritable("slots/1", ...)`. Each game and player have 64 MiB and 4,096 entries. Check the return value. An oversized write returns false so you can retry a smaller checkpoint.
+- **Each named save is independently compressed and checked.** The 64 MiB quota counts logical bytes. Write plain data directly. The broker verifies the requested file before returning any bytes, even for a size query. A missing name returns -1. If the file recorded in the catalog is missing or damaged, the game stops. Other slots are checked separately.
 - **Threads** are pthreads. Each is another instance of the program on the same memory.
 - **What goes wrong is logged.** `printf`, `consoleLog`, WebGPU errors that no error scope caught and refused calls go to the player's standard error. A game that calls `exit` with a status, returns one from `main`, or traps, is reported to the player as stopped.
 
+### Compression Streams
+
+`COMPRESSION_FORMAT_ZSTD` requires the standard Zstd content checksum on every frame, including empty frames. This is the low 32 bits of XXH64 with seed zero. Zeus writes frames of up to 1 MiB of input and reads concatenated frames with a maximum window and decoded size of 8 MiB each. Larger inputs must be split across frames. Skippable frames have no checksum and are rejected.
+
+`streamRead` releases bytes from a Zstd frame only after its checksum verifies. When it returns zero on an open stream, continue writing and draining. Close the writer when input ends and drain the reader through the end. The same rules apply to `compressArrayBuffer` and `decompressArrayBuffer`.
+
+A missing or incorrect Zstd checksum, a gzip header or trailer checksum mismatch, a gzip length mismatch or a zlib Adler-32 mismatch stops the game even if it ignores the API result. Raw DEFLATE has no checksum. Ordinary malformed input still returns a stream error or a null buffer.
+
 ## Cartridge profile
+
+Version 3 replaces the old ZIP container with independent Zstd frames. The worker verifies the directory, manifest, WASM, shaders, pipelines, textures and all other files before starting the game. A later `fetchRange` of a large file decompresses only the requested blocks that are absent from the cache. SHA-256 of the packed cartridge still identifies a build for save isolation.
+
+The first decoded bytes are `ZCART3\r\n`, the directory JSON length as a little-endian `u32`, then a UTF-8 JSON array of `[path, decoded_byte_count]` pairs with `manifest.json` first. File contents follow in directory order. The directory and each file start a new frame. Each frame decodes to exactly 1 MiB except the last frame of each object. Empty files have one checked empty frame. The limits are 65,536 files, 80 MiB of directory JSON, 64 KiB of manifest and 8 GiB each for the packed cartridge and total decoded file data.
 
 Compile for `wasm32-wasip1-threads`. The SDK enables shared memory, SIMD, bulk memory and pthreads. Pointers, handles, table indexes and `size_t` are 32 bits. The integer type `i64` remains available for arithmetic and large file offsets. Set `ZEUS_MAX_MEMORY` in bytes to override the 2 GiB SDK default. A single linear memory has a 4 GiB address space and must fit the host budget.
 
@@ -87,7 +100,7 @@ The player has no network API. Fetch reads from this cartridge only. WASI socket
 
 | Key | |
 |---|---|
-| `version` | 2 |
+| `version` | 3 |
 | `id` | Stable ID such as `org.example.game`. Sharing normal saves across builds requires player approval |
 | `title`, `description` | Shown on the shelf. `translations` holds others by language: `{"de": {"title": "..."}}` |
 | `age` | The youngest player it is for, in years. `content` lists why, in words |
@@ -110,10 +123,10 @@ Cartridge shaders use little-endian SPIR-V **exactly 1.6** for Vulkan 1.3. `zeus
 
 ### Updating an existing game
 
-1. Rebuild the WASM32 program with the current SDK to pick up the shutdown and WebGPU fixes.
+1. Set `"version": 3` in `game/manifest.json`. Rebuild the WASM32 program with the current SDK to pick up the shutdown and WebGPU fixes.
 2. Compile each shader variant ahead of time. For an older SPIR-V version, recompile from source. Changing only the version word can leave invalid interfaces.
 3. Put the resulting files inside `game/` and list them in the manifest, for example `"shaders": ["tri.vert.spv", "tri.frag.spv"]`. Pass the identical bytes to `WGPUShaderSourceSPIRV`. Any undeclared or modified module is rejected on creation.
-4. Temporarily remove any old `pipelines` entry and move its file out of the game folder. Run `zeus-cart pack game -o game.zcart` and `zeus-cart validate game.zcart`. Record a fresh pipeline list if needed, then repack. The cartridge format remains version 2.
+4. Temporarily remove any old `pipelines` entry and move its file out of the game folder. Run `zeus-cart pack game -o game.zcart` and `zeus-cart validate game.zcart`. Record a fresh pipeline list if needed, then repack. Zeus requires a repack even if only the manifest changed. Older cartridges and save formats are incompatible.
 
 A pipeline takes a driver a moment to build, which is a stutter if it happens in play. Record what the game builds and ship the list, and the console builds them all behind the loading screen:
 
@@ -124,6 +137,8 @@ zeus2 game.zcart --headless --data target/test --dev-saves --seconds 30 --record
 Then name it in the manifest (`"pipelines": "pipelines.bin"`) and pack again. A pipeline that is not in the list still works, and is counted as `undeclared_pipelines` in a report. Run `sh tools/check-examples.sh record` to rebuild the SDK shaders and pipeline lists or `sh sdk/examples/stress/build.sh record` for the stress variants.
 
 ## Textures
+
+The packer accepts UASTC KTX2 source files with plain or Zstd-compressed mipmaps. It checks any source checksums provided and expands supercompressed levels before writing the texture into the checked cartridge. This protects the metadata and every mipmap once. A raw fetch returns the normalized KTX2 bytes, which can differ from your source. The player rejects nested supercompression.
 
 A texture is UASTC in a KTX2 file, one file for every GPU. The console transcodes it to what its GPU reads: `fetchArrayBuffer("picture.ktx2?info", ...)` gives a `TextureInfo` with the format, and `"picture.ktx2?level=0&layer=0"` gives that image ready for `wgpuQueueWriteTexture`. `sdk/examples/texture` shows it.
 

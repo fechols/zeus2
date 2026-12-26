@@ -43,7 +43,7 @@ Zeus 2 is an **offline game console for Windows, Linux and Raspberry Pi 5**. Eac
 ## 👨‍👩‍👧‍👦 A console for everyone
 
 - **Up to 16 player profiles**, each with favourites, play history and separate saves
-- **64 MiB of save space per game, per profile**, with backup and restore on removable drives
+- **64 MiB of save space per game, per profile**, with backup, restore and individual file recovery on removable drives
 - PIN-protected family controls with age restrictions and daily limits that count active play
 - Console-wide mono sound and a vibration switch for every game
 - Adjustable menu size, high contrast and controller stick deadzones
@@ -62,9 +62,9 @@ Zeus 2 is an **offline game console for Windows, Linux and Raspberry Pi 5**. Eac
 
 | Platform | CPU target | Player size |
 | --- | --- | ---: |
-| Windows | x86-64-v3 | **16.43 MB** |
-| Linux | x86-64-v3 | **14.42 MB** |
-| Raspberry Pi 5 | Cortex-A76, 64-bit Linux | **13.30 MB** |
+| Windows | x86-64-v3 | **15.49 MB** |
+| Linux | x86-64-v3 | **13.65 MB** |
+| Raspberry Pi 5 | Cortex-A76, 64-bit Linux | **12.63 MB** |
 
 All three builds require a **Vulkan 1.3 driver** and include SDL3. The standalone Windows executable also includes the C runtime. Linux and Pi 5 use the system C and C++ runtimes (`libstdc++.so.6`). The table shows uncompressed executable sizes in decimal MB. See the [full measurements](MEASUREMENTS.md) for exact byte counts and frame times.
 
@@ -101,10 +101,18 @@ Controller features vary by model, connection and operating system. The player r
 
 **Updating a game?** If the file changes, Zeus 2 offers new saves, sharing or cancellation. Share only with builds you trust. A game with access to existing saves can replace them. Removing a profile leaves its save files on disk and keeps other players' local saves and removable backups in place.
 
+**Recovering saves**
+
+Each named save file has its own Zstd checksum. Reading a damaged file stops that run. Other slots remain available. Open game details with F2 or Y and select the backup drive. **Restore saves** replaces the entire set only after every file verifies. If a backup contains a damaged file, confirm **Recover healthy saves** separately. This copies verified files over matching local files and keeps unrelated files and local copies of damaged slots. Recovery needs an intact backup catalog and enough room within the save quota.
+
 <details>
 <summary>Data folders and language support</summary>
 
 Zeus 2 keeps your library, settings, saves and screenshots in `%APPDATA%\Zeus 2` on Windows or `$XDG_DATA_HOME/Zeus 2` on Linux (default `~/.local/share/Zeus 2`). Use `--data DIR` to keep a separate library. Repeat `--games DIR` to browse multiple folders.
+
+Zeus stores profiles and settings in `library.json.zst` and the shelf index in `shelf/list.json.zst`. A damaged settings file stops startup and stays available for recovery. The shelf can be rebuilt from the cartridges. Cached covers use PNG's own checksums. Keep each `.zst` save catalog together with its sibling `.files` folder when moving data by hand.
+
+This development build starts fresh with the new storage format. Previous development profiles, settings, saves and backups are left in place without migration.
 
 The launcher supports English, Simplified Chinese, Russian, Spanish, Brazilian Portuguese, German, French, Japanese and Polish. Windows uses Segoe UI and looks for Yu Gothic or MS Gothic for Japanese and Microsoft YaHei or SimSun for Simplified Chinese. Linux looks for DejaVu Sans or Noto Sans, plus Noto Sans CJK, Droid Sans Fallback or WenQuanYi Zen Hei in the standard system directories.
 
@@ -116,7 +124,7 @@ The launcher hides languages that lack a supported font and falls back to Englis
 
 Start with the [C and C++ SDK guide](sdk/README.md#the-smallest-game) or explore the [seven example cartridges](sdk/examples). Try [Spin](sdk/examples/spin) for a first triangle, [Tone](sdk/examples/tone) for audio or [Stress](sdk/examples/stress) for a scene with 250 spinning cubes, shadows and multithreaded processing.
 
-A version 2 `.zcart` contains one WASM32 program, its assets and any shaders. Every game shader must match a declared SPIR-V 1.6 file byte for byte. The packer and sandboxed worker use the Khronos validator. SDL and wgpu retain their private shaders. See the [migration instructions](sdk/README.md#updating-an-existing-game) for older projects.
+A version 3 `.zcart` contains one WASM32 program, its assets and any shaders. The packer writes checked Zstd frames for the directory and every file. Zeus checks the entire cartridge before running the game, including files only accessed through `fetchRange`. Every game shader must match a declared SPIR-V 1.6 file byte for byte. The packer and sandboxed worker use the Khronos validator. SDL and wgpu retain their private shaders. See the [migration instructions](sdk/README.md#updating-an-existing-game) for older projects.
 
 Run `zeus-cart new mygame` for an animated starter. Use [developer saves](sdk/README.md#while-you-work) to carry progress across builds and [fixed frame timestamps](sdk/README.md#testing-with-no-window) to compare test runs.
 
@@ -148,7 +156,7 @@ sh tools/check-examples.sh
 sh tools/check-usability.sh
 ```
 
-The example checks exercise the actual worker, verify graphics and audio output, and use temporary profiles. The usability checks include updating a game, saving during shutdown and reopening the on-screen keyboard. For cross-builds, copy the generated cartridges to the target and run `python3 tools/check-player.py ./zeus2 path/to/carts`.
+The example checks exercise the actual worker, verify graphics and audio output, and use temporary profiles. The usability checks include updating a game, saving during shutdown and reopening the on-screen keyboard. The Python checks use system libzstd as an independent reader and writer. They use `libzstd.so.1` on Linux or Git for Windows' `mingw64/bin/libzstd.dll`. Set `ZEUS_LIBZSTD` to override the library path. For cross-builds, copy the generated cartridges and both `tools/check-player.py` and `tools/checked_zstd.py` to the target and run `python3 tools/check-player.py ./zeus2 path/to/carts`.
 
 </details>
 
@@ -157,7 +165,7 @@ The example checks exercise the actual worker, verify graphics and audio output,
 
 Run `tools/build.py` with `--opt s` and `--opt z`. The binaries are in `$CARGO_TARGET_DIR/dist-{s,z}/<target>/release/`, with `target` as the default root. A GCC version without `-Oz` uses `-Os` for C and C++ in the Rust `-Oz` candidate. Use `--opt 2` for the optional Pi performance comparison.
 
-Run the benchmark on the target machine. For the Pi commands below, copy the candidates into one directory as `zeus2-s`, `zeus2-z` and `zeus2-2` alongside [benchmark.py](tools/benchmark.py) and the `stress.zcart` built by the example check.
+Run the benchmark on the target machine. For the Pi commands below, copy the candidates into one directory as `zeus2-s`, `zeus2-z` and `zeus2-2` alongside [benchmark.py](tools/benchmark.py), [checked_zstd.py](tools/checked_zstd.py) and the `stress.zcart` built by the example check.
 
 ```sh
 python3 benchmark.py --s zeus2-s --z zeus2-z --cart stress.zcart --output size.json --stage zeus2

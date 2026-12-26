@@ -13,7 +13,7 @@ fn new(dir: &Path) -> Result<()> {
     std::fs::write(dir.join(".gitignore"), "/.zeus/\n/game/main.wasm\n")?;
     std::fs::write(dir.join("main.c"), MAIN)?;
     let manifest = format!(
-        "{{\n  \"version\": 2,\n  \"id\": \"org.example.{id}\",\n  \"title\": {},\n  \"age\": 0,\n  \"entry\": \"main.wasm\"\n}}\n",
+        "{{\n  \"version\": 3,\n  \"id\": \"org.example.{id}\",\n  \"title\": {},\n  \"age\": 0,\n  \"entry\": \"main.wasm\"\n}}\n",
         serde_json::to_string(name)?
     );
     std::fs::write(dir.join("game/manifest.json"), manifest)?;

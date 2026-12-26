@@ -117,7 +117,12 @@ pub struct Request {
     #[serde(with = "serde_bytes")]
     pub bytes: Vec<u8>,
 }
-pub type Reply = Result<serde_bytes::ByteBuf, String>;
+#[derive(Serialize, Deserialize)]
+pub enum Reply {
+    Data(serde_bytes::ByteBuf),
+    Refused,
+    Damaged(String),
+}
 pub const QUOTA: usize = 64 << 20;
 
 pub fn write<T: Serialize>(mut w: impl Write, value: &T) -> Result<()> {

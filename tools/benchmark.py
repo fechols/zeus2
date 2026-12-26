@@ -62,10 +62,11 @@ def main():
                 root = Path(tmp) / opt
                 subprocess.run([binary, args.cart.resolve(), "--headless", "--frames", "2", "--data", root],
                                check=True, timeout=90, stdout=subprocess.DEVNULL)
-                path = root / "library.json"
-                settings = json.loads(path.read_text(encoding="utf-8"))
+                from checked_zstd import read_json, write_json
+                path = root / "library.json.zst"
+                settings = read_json(path)
                 settings["console"]["fps"] = 0
-                path.write_text(json.dumps(settings), encoding="utf-8")
+                write_json(path, settings)
         for trial in range(6):
             results["order"].append("".join(order))
             for opt in order:

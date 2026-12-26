@@ -1,149 +1,369 @@
-//! The guest never supplies a host pathname. Each profile and approved game
-//! version gets an independent transactional key/value database.
-use anyhow::{Result, bail, ensure};
-use redb::{Database, ReadableDatabase, ReadableTable, TableDefinition};
-use std::path::PathBuf;
+//! The catalog names immutable blobs by broker-generated IDs. Only replacing
+//! the catalog commits a write, a recursive removal, or a whole restore.
+use crate::storage;
+use anyhow::{Context, Result, bail, ensure};
+use serde::{Deserialize, Serialize};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fs::{self, File},
+    io::Read,
+    path::{Path, PathBuf},
+};
+use zeus_cart::{valid_path, zstd};
 use zeus_runtime::ipc::{QUOTA, Request};
 
-const FILES: TableDefinition<&str, &[u8]> = TableDefinition::new("files");
-/// Read all logical entries before allowing a removable copy to replace a save.
-fn usage(db: &impl ReadableDatabase) -> Result<usize> {
-    let txn = db.begin_read()?;
-    ensure!(
-        txn.list_tables()?.count() == 1 && txn.list_multimap_tables()?.next().is_none(),
-        "unexpected save tables"
-    );
-    let files = txn.open_table(FILES)?;
+const CATALOG_LIMIT: usize = 8 << 20;
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq)]
+struct Blob {
+    id: u64,
+    len: usize,
+}
+type Catalog = BTreeMap<String, Option<Blob>>; // None represents an explicit directory.
+
+#[derive(Debug)]
+pub struct Damaged(pub String);
+impl std::fmt::Display for Damaged {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "damaged save {}", self.0)
+    }
+}
+impl std::error::Error for Damaged {}
+
+fn safe(path: &Path) -> Result<()> {
+    // Includes the "Zeus 2" folder on removable media. No guest name is a host path.
+    for entry in path.ancestors().take(5) {
+        match entry.symlink_metadata() {
+            Ok(meta) => {
+                ensure!(!meta.is_symlink(), "linked save paths are unsupported");
+                #[cfg(windows)]
+                {
+                    use std::os::windows::fs::MetadataExt;
+                    ensure!(
+                        meta.file_attributes()
+                            & windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT
+                            == 0,
+                        "linked save paths are unsupported"
+                    );
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e.into()),
+        }
+    }
+    Ok(())
+}
+
+fn validate(files: &Catalog) -> Result<usize> {
+    ensure!(files.len() <= 4096, "too many save entries");
+    let mut ids = BTreeSet::new();
     let mut size = 0usize;
-    for (index, record) in files.iter()?.enumerate() {
-        let (key, bytes) = record?;
-        let path = key.value();
-        let value = bytes.value();
-        let name = path.strip_suffix('/').unwrap_or(path);
+    for (key, entry) in files {
+        let name = key.strip_suffix('/').unwrap_or(key);
         ensure!(
-            index < 4096 && zeus_cart::valid_path(name),
+            valid_path(name) && key.ends_with('/') == entry.is_none(),
             "invalid save entry"
         );
-        if name != path {
+        if let Some(blob) = entry {
             ensure!(
-                value.is_empty() && files.get(name)?.is_none(),
-                "invalid directory"
+                ids.insert(blob.id) && blob.len <= QUOTA - size,
+                "invalid save size or duplicate blob"
             );
+            size += blob.len;
+        } else {
+            ensure!(!files.contains_key(name), "conflicting save entries");
         }
         if let Some((parent, _)) = name.rsplit_once('/') {
             ensure!(
-                files.get(format!("{parent}/").as_str())?.is_some(),
+                files.contains_key(&format!("{parent}/")),
                 "missing save directory"
             );
         }
-        size += value.len();
-        ensure!(size <= QUOTA, "save quota exceeded");
     }
     Ok(size)
 }
-pub fn validate(path: &std::path::Path) -> Result<()> {
-    let mut db = Database::open(path)?;
-    ensure!(db.check_integrity()?, "damaged save");
-    usage(&db)?;
-    Ok(())
+fn catalog(path: &Path) -> Result<Catalog> {
+    safe(path)?;
+    let files = serde_json::from_slice(&storage::read(path, CATALOG_LIMIT)?)?;
+    validate(&files)?;
+    Ok(files)
 }
-pub fn used(path: &std::path::Path) -> Result<usize> {
-    usage(&redb::ReadOnlyDatabase::open(path)?)
+pub fn used(path: &Path) -> Result<usize> {
+    Ok(usage(&catalog(path)?))
 }
-pub struct Store(Database);
+fn usage(files: &Catalog) -> usize {
+    files.values().flatten().map(|b| b.len).sum()
+}
+fn blob_path(path: &Path, id: u64) -> PathBuf {
+    path.with_extension("files").join(format!("{id:016x}.zst"))
+}
+fn read_blob(path: &Path, blob: Blob) -> Result<Vec<u8>> {
+    safe(path)?;
+    let data = storage::read(path, blob.len)?;
+    ensure!(data.len() == blob.len, "incorrect save length");
+    Ok(data)
+}
+
+pub struct Store {
+    path: PathBuf,
+    entries: Catalog,
+    _lock: File,
+}
+
 impl Store {
-    pub fn open(file: PathBuf) -> Result<Self> {
-        std::fs::create_dir_all(file.parent().unwrap())?;
-        let db = Database::create(file)?;
-        let txn = db.begin_write()?;
-        txn.open_table(FILES)?;
-        txn.commit()?;
-        Ok(Self(db))
+    fn acquire(path: PathBuf) -> Result<Self> {
+        let lock = path.with_extension("lock");
+        let dir = path.with_extension("files");
+        for p in [&path, &lock, &dir] {
+            safe(p)?;
+        }
+        fs::create_dir_all(&dir)?;
+        let lock = File::options()
+            .create(true)
+            .truncate(false)
+            .read(true)
+            .write(true)
+            .open(lock)?;
+        lock.try_lock().context("save set already in use")?;
+        Ok(Self {
+            path,
+            entries: Catalog::new(),
+            _lock: lock,
+        })
     }
-    pub fn handle(&mut self, req: Request) -> Result<Vec<u8>> {
-        let name = req.path.as_str();
-        ensure!(
-            name.is_empty() || zeus_cart::valid_path(name),
-            "TypeMismatchError"
-        );
-        let txn = self.0.begin_write()?;
-        {
-            let mut files = txn.open_table(FILES)?;
-            if req.op == "read" {
-                return Ok(files
-                    .get(name)?
-                    .ok_or_else(|| anyhow::anyhow!("NotFoundError"))?
-                    .value()
-                    .to_vec());
-            }
-            let mut entries = Vec::new();
-            let mut usage = 0;
-            for pair in files.iter()? {
-                let (k, v) = pair?;
-                let path = k.value();
-                usage += v.value().len();
-                entries.push(path.to_string());
-            }
-            let dir = if name.is_empty() {
-                String::new()
-            } else {
-                format!("{name}/")
-            };
-            let key = name.to_string();
-            match req.op.as_str() {
-                // The bytes in use; the quota is the same for every game.
-                "estimate" => return Ok((usage as u64).to_le_bytes().to_vec()),
-                // Each name and a NUL after it; a folder's ends in '/'.
-                "list" => {
-                    ensure!(name.is_empty() || entries.contains(&dir), "NotFoundError");
-                    return Ok(entries
-                        .iter()
-                        .filter_map(|k| k.strip_prefix(&dir))
-                        .filter(|k| !k.is_empty() && !k.trim_end_matches('/').contains('/'))
-                        .flat_map(|k| k.bytes().chain([0]))
-                        .collect());
-                }
-                "write" | "mkdir" => {
-                    ensure!(!name.is_empty(), "InvalidModificationError");
-                    if let Some((parent, _)) = name.rsplit_once('/') {
-                        ensure!(entries.contains(&format!("{parent}/")), "NotFoundError");
-                    }
-                    let is_dir = req.op == "mkdir";
-                    ensure!(
-                        !entries.contains(if is_dir { &key } else { &dir }),
-                        "TypeMismatchError"
-                    );
-                    let path = if is_dir { &dir } else { &key };
-                    let old = files.get(path.as_str())?.map(|v| v.value().len());
-                    ensure!(old.is_some() || entries.len() < 4096, "QuotaExceededError");
-                    let bytes = if is_dir { &[][..] } else { &req.bytes[..] };
-                    ensure!(
-                        usage - old.unwrap_or(0) + bytes.len() <= QUOTA,
-                        "QuotaExceededError"
-                    );
-                    files.insert(path.as_str(), bytes)?;
-                }
-                "remove" | "recursive" => {
-                    ensure!(
-                        !name.is_empty() && (entries.contains(&key) || entries.contains(&dir)),
-                        "NotFoundError"
-                    );
-                    for p in entries {
-                        if p == key || p.starts_with(&dir) {
-                            ensure!(
-                                p == key || p == dir || req.op == "recursive",
-                                "InvalidModificationError"
-                            );
-                            files.remove(p.as_str())?;
-                        }
-                    }
-                }
-                _ => bail!("NotSupportedError"),
+    pub fn open(path: PathBuf) -> Result<Self> {
+        let mut store = Self::acquire(path)?;
+        if store.path.try_exists()? {
+            store.entries = catalog(&store.path).context("damaged save catalog")?;
+            store.prune()?;
+        } else {
+            store.commit(Catalog::new())?;
+        }
+        Ok(store)
+    }
+
+    // Only collect our own blob filenames. Other files and links are never followed.
+    fn prune(&self) -> Result<()> {
+        let live: BTreeSet<_> = self.entries.values().flatten().map(|b| b.id).collect();
+        let dir = self.path.with_extension("files");
+        safe(&dir)?;
+        for item in fs::read_dir(&dir)? {
+            let item = item?;
+            let name = item.file_name();
+            if let Some(n) = name.to_str().and_then(|s| s.strip_suffix(".zst"))
+                && n.len() == 16
+                && n.bytes().all(|b| b.is_ascii_hexdigit())
+                && !live.contains(&u64::from_str_radix(n, 16)?)
+                && item.file_type()?.is_file()
+            {
+                fs::remove_file(item.path())?;
             }
         }
-        txn.commit()?;
+        Ok(())
+    }
+
+    fn stage(
+        &self,
+        len: usize,
+        write: impl FnOnce(&mut File, &Path) -> Result<()>,
+    ) -> Result<Blob> {
+        let id = getrandom::u64().map_err(|e| anyhow::anyhow!("{e}"))?;
+        let path = blob_path(&self.path, id);
+        safe(&path)?;
+        let mut out = File::create_new(&path)?;
+        if let Err(e) = write(&mut out, &path).and_then(|_| Ok(out.sync_all()?)) {
+            drop(out);
+            let _ = fs::remove_file(path);
+            return Err(e);
+        }
+        Ok(Blob { id, len })
+    }
+
+    fn commit(&mut self, next: Catalog) -> Result<()> {
+        validate(&next)?;
+        storage::sync_directory(&self.path.with_extension("files"))?;
+        storage::publish(&self.path, &serde_json::to_vec(&next)?, CATALOG_LIMIT)?;
+        let old = std::mem::replace(&mut self.entries, next);
+        // Keep both generations until the rename has reached durable storage.
+        storage::sync_directory(self.path.parent().context("missing save folder")?)?;
+        for (key, blob) in old {
+            if let Some(blob) = blob
+                && self.entries.get(&key) != Some(&Some(blob))
+            {
+                let _ = fs::remove_file(blob_path(&self.path, blob.id));
+            }
+        }
+        Ok(())
+    }
+
+    pub fn handle(&mut self, req: Request) -> Result<Vec<u8>> {
+        let name = req.path.as_str();
+        ensure!(name.is_empty() || valid_path(name), "TypeMismatchError");
+        let dir = if name.is_empty() {
+            String::new()
+        } else {
+            format!("{name}/")
+        };
+        let files = &self.entries;
+        match req.op.as_str() {
+            "read" => {
+                let blob = files
+                    .get(name)
+                    .copied()
+                    .flatten()
+                    .context("NotFoundError")?;
+                return read_blob(&blob_path(&self.path, blob.id), blob)
+                    .with_context(|| Damaged(name.to_owned()));
+            }
+            "estimate" => return Ok((usage(files) as u64).to_le_bytes().to_vec()),
+            "list" => {
+                ensure!(name.is_empty() || files.contains_key(&dir), "NotFoundError");
+                return Ok(files
+                    .keys()
+                    .filter_map(|k| k.strip_prefix(&dir))
+                    .filter(|k| !k.is_empty() && !k.trim_end_matches('/').contains('/'))
+                    .flat_map(|k| k.bytes().chain([0]))
+                    .collect());
+            }
+            "write" | "mkdir" => {
+                ensure!(!name.is_empty(), "InvalidModificationError");
+                if let Some((parent, _)) = name.rsplit_once('/') {
+                    ensure!(files.contains_key(&format!("{parent}/")), "NotFoundError");
+                }
+                let is_dir = req.op == "mkdir";
+                ensure!(
+                    !files.contains_key(if is_dir { name } else { &dir }),
+                    "TypeMismatchError"
+                );
+                let key = if is_dir { dir.as_str() } else { name };
+                ensure!(
+                    files.contains_key(key) || files.len() < 4096,
+                    "QuotaExceededError"
+                );
+                let mut next = files.clone();
+                let blob = if is_dir {
+                    None
+                } else {
+                    let old = files.get(name).copied().flatten().map_or(0, |b| b.len);
+                    ensure!(
+                        usage(files) - old + req.bytes.len() <= QUOTA,
+                        "QuotaExceededError"
+                    );
+                    Some(self.stage(req.bytes.len(), |out, _| Ok(zstd::write(out, &req.bytes)?))?)
+                };
+                next.insert(key.to_owned(), blob);
+                self.commit(next)?;
+            }
+            "remove" | "recursive" => {
+                ensure!(
+                    !name.is_empty() && (files.contains_key(name) || files.contains_key(&dir)),
+                    "NotFoundError"
+                );
+                ensure!(
+                    req.op == "recursive"
+                        || !files.keys().any(|k| k != &dir && k.starts_with(&dir)),
+                    "InvalidModificationError"
+                );
+                let mut next = files.clone();
+                next.retain(|key, _| key != name && !key.starts_with(&dir));
+                self.commit(next)?;
+            }
+            _ => bail!("NotSupportedError"),
+        }
         Ok(vec![])
     }
+}
+
+pub fn delete(path: &Path) -> Result<()> {
+    let store = Store::acquire(path.to_owned())?;
+    fs::remove_file(path)?;
+    storage::sync_directory(path.parent().context("missing save folder")?)?;
+    store.prune()
+}
+
+/// Normal transfers replace the complete set. Separately confirmed recovery
+/// merges verified source files and leaves skipped and unrelated paths alone.
+pub fn transfer(src: &Path, dst: &Path, recover: bool) -> Result<(usize, usize)> {
+    ensure!(src != dst, "same save location");
+    let source = catalog(src)?;
+    let mut store = Store::acquire(dst.to_owned())?;
+    if recover && dst.try_exists()? {
+        store.entries = catalog(dst)?;
+    }
+    let mut next = store.entries.clone();
+    let mut skipped = 0;
+    let mut staged_ids = Vec::new();
+    let result = (|| -> Result<()> {
+        for (key, entry) in source {
+            let Some(blob) = entry else {
+                if !recover {
+                    next.insert(key, None);
+                }
+                continue;
+            };
+            // Recovery never removes a destination directory to install a
+            // file, or replaces a file with a directory. Skip only that path.
+            if recover
+                && (next.contains_key(&format!("{key}/"))
+                    || key
+                        .match_indices('/')
+                        .any(|(i, _)| next.contains_key(&key[..i])))
+            {
+                skipped += 1;
+                continue;
+            }
+            let path = blob_path(src, blob.id);
+            safe(&path)?;
+            let staged = store.stage(blob.len, |out, staged| {
+                // Verify the staged bytes once, including any corruption during transfer.
+                if !path.try_exists()? || !path.metadata()?.is_file() {
+                    return Err(Damaged(key.clone()).into());
+                }
+                let mut input = File::open(&path)?;
+                let max = (blob.len * 2 + 65536) as u64;
+                if !input.metadata()?.is_file()
+                    || std::io::copy(&mut input.by_ref().take(max + 1), out)? > max
+                {
+                    return Err(Damaged(key.clone()).into());
+                }
+                read_blob(staged, blob).with_context(|| Damaged(key.clone()))?;
+                Ok(())
+            });
+            match staged {
+                Ok(b) => {
+                    staged_ids.push(b.id);
+                    if recover {
+                        for (i, _) in key.match_indices('/') {
+                            next.insert(key[..=i].to_owned(), None);
+                        }
+                    }
+                    next.insert(key, Some(b));
+                }
+                Err(e) if recover && e.is::<Damaged>() => {
+                    skipped += 1;
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        ensure!(
+            !recover || !staged_ids.is_empty(),
+            "no healthy save files to recover"
+        );
+        store.commit(next)
+    })();
+    if let Err(e) = result {
+        // A failed restore must leave the existing destination untouched.
+        let live: BTreeSet<_> = store.entries.values().flatten().map(|b| b.id).collect();
+        for id in staged_ids {
+            if !live.contains(&id) {
+                let _ = fs::remove_file(blob_path(dst, id));
+            }
+        }
+        return Err(e);
+    }
+    if !recover {
+        let _ = store.prune();
+    }
+    Ok((staged_ids.len(), skipped))
 }
 
 #[cfg(test)]
@@ -185,6 +405,73 @@ mod tests {
         Ok(())
     }
     #[test]
+    fn damage_is_local_and_recovery_merges_verified_files() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let local = root.path().join("local.zst");
+        let backup = root.path().join("backup.zst");
+        let mut store = Store::open(local.clone())?;
+        store.handle(request("mkdir", "slots", vec![]))?;
+        let large = vec![42; zstd::CHUNK + 1];
+        store.handle(request("write", "slots/1", large.clone()))?;
+        let one = store.entries["slots/1"].unwrap();
+        store.handle(request("write", "slots/2", vec![2]))?;
+        assert_eq!(store.entries["slots/1"], Some(one));
+        drop(store);
+        assert_eq!(transfer(&local, &backup, false)?, (2, 0));
+        let entries = catalog(&backup)?;
+        let path = blob_path(&backup, entries["slots/2"].unwrap().id);
+        let mut data = fs::read(&path)?;
+        *data.last_mut().unwrap() ^= 1;
+        fs::write(&path, &data)?;
+        let mut store = Store::open(backup.clone())?;
+        assert_eq!(store.handle(request("read", "slots/1", vec![]))?, large);
+        assert!(
+            store
+                .handle(request("read", "slots/2", vec![]))
+                .unwrap_err()
+                .is::<Damaged>()
+        );
+        assert!(
+            !store
+                .handle(request("read", "slots/3", vec![]))
+                .unwrap_err()
+                .is::<Damaged>()
+        );
+        drop(store);
+
+        let mut store = Store::open(local.clone())?;
+        store.handle(request("write", "slots/1", vec![9]))?;
+        store.handle(request("write", "slots/2", vec![8]))?;
+        store.handle(request("write", "extra", vec![]))?;
+        drop(store);
+        let before = fs::read(&local)?;
+        let before_count = fs::read_dir(local.with_extension("files"))?.count();
+        assert!(
+            transfer(&backup, &local, false)
+                .unwrap_err()
+                .is::<Damaged>()
+        );
+        assert_eq!(fs::read(&local)?, before);
+        assert_eq!(
+            fs::read_dir(local.with_extension("files"))?.count(),
+            before_count
+        );
+        assert_eq!(transfer(&backup, &local, true)?, (1, 1));
+        let mut store = Store::open(local.clone())?;
+        assert_eq!(store.handle(request("read", "slots/1", vec![]))?, large);
+        assert_eq!(store.handle(request("read", "slots/2", vec![]))?, [8]);
+        assert!(store.handle(request("read", "extra", vec![]))?.is_empty());
+        assert_eq!(fs::read(path)?, data);
+        drop(store);
+        let mut broken = fs::read(&local)?;
+        broken[4] &= !4;
+        fs::write(&local, &broken)?;
+        assert!(Store::open(local.clone()).is_err());
+        assert_eq!(fs::read(local)?, broken);
+        Ok(())
+    }
+
+    #[test]
     fn restore_is_atomic() {
         let d = tempfile::tempdir().unwrap();
         let save = d.path().join("save");
@@ -194,14 +481,14 @@ mod tests {
         drop(store);
         crate::library::copy_save(&save, &backup).unwrap();
         assert_eq!(used(&backup).unwrap(), 2);
-        let mut store=Store::open(save.clone()).unwrap();
-        store.handle(request("write","level",vec![3])).unwrap();
+        let mut store = Store::open(save.clone()).unwrap();
+        store.handle(request("write", "level", vec![3])).unwrap();
         drop(store);
-        crate::library::copy_save(&backup,&save).unwrap();
-        assert_eq!(used(&save).unwrap(),2);
-        let missing=d.path().join("unplugged").join("copy");
-        assert!(crate::library::copy_save(&missing,&save).is_err());
-        assert_eq!(used(&save).unwrap(),2);
+        crate::library::copy_save(&backup, &save).unwrap();
+        assert_eq!(used(&save).unwrap(), 2);
+        let missing = d.path().join("unplugged").join("copy");
+        assert!(crate::library::copy_save(&missing, &save).is_err());
+        assert_eq!(used(&save).unwrap(), 2);
         std::fs::write(&backup, b"truncated").unwrap();
         let old = std::fs::read(&save).unwrap();
         assert!(crate::library::copy_save(&backup, &save).is_err());
@@ -220,8 +507,14 @@ mod tests {
         store.handle(request("mkdir", "dir", vec![])).unwrap();
         store.handle(request("write", "dir/a", vec![42])).unwrap();
         store.handle(request("write", "top", vec![])).unwrap();
-        assert_eq!(store.handle(request("list", "", vec![])).unwrap(), b"dir/\0top\0");
-        assert_eq!(store.handle(request("list", "dir", vec![])).unwrap(), b"a\0");
+        assert_eq!(
+            store.handle(request("list", "", vec![])).unwrap(),
+            b"dir/\0top\0"
+        );
+        assert_eq!(
+            store.handle(request("list", "dir", vec![])).unwrap(),
+            b"a\0"
+        );
         assert!(store.handle(request("list", "none", vec![])).is_err());
         assert!(
             store

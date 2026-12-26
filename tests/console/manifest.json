@@ -1,1 +1,1 @@
-{"version":2,"id":"org.zeus.test.console","title":"Console test","entry":"main.wasm","age":7,"shaders":["answer.spv"]}
+{"version":3,"id":"org.zeus.test.console","title":"Console test","entry":"main.wasm","age":7,"shaders":["answer.spv"]}

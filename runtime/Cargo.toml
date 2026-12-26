@@ -15,9 +15,9 @@ serde_bytes = "0.11"
 postcard = { version = "1", default-features = false, features = ["use-std"] }
 memmap2 = "0.9"
 getrandom = "0.4"
-# Both are in the player already, for PNG and KTX2, with these features.
 flate2 = "1"
-ruzstd = { version = "0.9", default-features = false }
+# Distinguish Adler-32 mismatches from malformed DEFLATE data.
+miniz_oxide = "0.9"
 
 [dev-dependencies]
 wat = "1"

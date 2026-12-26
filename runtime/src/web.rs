@@ -28,7 +28,7 @@ pub(crate) fn import(ns: &str, name: &str) -> Option<Host> {
         ("web", "file_read") => file_read,
         ("web", "file_write") => file_write,
         ("web", "file_remove") => file_remove,
-        ("web", "file_mkdir") => |c, a| Ok(store(c, "mkdir", text(c, a[0], a[1])?, vec![]).is_ok() as u64),
+        ("web", "file_mkdir") => |c, a| Ok(store(c, "mkdir", text(c, a[0], a[1])?, vec![])?.is_some() as u64),
         ("web", "file_list") => file_list,
         ("web", "gamepads") => gamepads,
         ("web", "event") => event,
@@ -131,31 +131,33 @@ fn asset(c: &mut Call<'_>, a: &[u64]) -> Result<u64> {
     let url = text(c, a[0], a[1])?;
     let (name, query) = url.split_once('?').unwrap_or((&url, ""));
     let game = &c.data.game;
-    let Ok(data) = game.file(name) else {
+    let Some(size) = game.file_len(name) else {
         return Ok(u64::MAX);
     };
-    let made;
-    let data = match game.manifest.textures.get(name) {
-        Some(texture) if !query.is_empty() => {
-            // A fetch asks twice, for the size and then the bytes.
-            let mut last = c.data.fetched.lock().unwrap();
-            if last.0 != url {
-                let caps = c.data.compression;
-                let bytes = if query == "info" {
-                    let i = texture.info(data, caps)?;
-                    [format(&i.format), i.width, i.height, i.levels, i.layers, i.faces].iter().flat_map(|v| v.to_le_bytes()).collect()
-                } else {
-                    let number = |key| query.split('&').find_map(|p| p.strip_prefix(key)?.parse().ok()).unwrap_or(0);
-                    texture.image(data, caps, number("level="), number("layer="))?
-                };
-                *last = (url.clone(), bytes);
-            }
-            made = last.1.clone();
-            &made[..]
+    if let Some(texture) = game.manifest.textures.get(name).filter(|_| !query.is_empty()) {
+        // A fetch asks twice, for the size and then the bytes.
+        let mut last = c.data.fetched.lock().unwrap();
+        if last.0 != url {
+            let data = &game.file(name)?;
+            let caps = c.data.compression;
+            let bytes = if query == "info" {
+                let i = texture.info(data, caps)?;
+                [format(&i.format), i.width, i.height, i.levels, i.layers, i.faces].iter().flat_map(|v| v.to_le_bytes()).collect()
+            } else {
+                let number = |key| query.split('&').find_map(|p| p.strip_prefix(key)?.parse().ok()).unwrap_or(0);
+                texture.image(data, caps, number("level="), number("layer="))?
+            };
+            *last = (url.clone(), bytes);
         }
-        _ => data,
-    };
-    ranged(c, data, &a[2..5])
+        return ranged(c, &last.1, &a[2..5]);
+    }
+    let mut to = a[3];
+    game.read_range(name, a[2] as usize, a[4] as usize, |part| {
+        c.memory.write(to, part)?;
+        to += part.len() as u64;
+        Ok(())
+    })?;
+    Ok(size as u64)
 }
 /// At most `room` bytes of `data` from `offset` on: (offset, to, room).
 /// Answers the size of all of it.
@@ -216,7 +218,7 @@ fn compression(c: &mut Call<'_>, a: &[u64]) -> Result<u64> {
         return Ok(if op == 4 { u64::MAX } else { 0 });
     };
     let mut stream = stream.lock().unwrap();
-    Ok(match op {
+    let result = match op {
         2 => {
             let room = stream.room() as u64;
             stream.write(&bytes(c, at, size.min(room))?) as u64
@@ -230,20 +232,28 @@ fn compression(c: &mut Call<'_>, a: &[u64]) -> Result<u64> {
             None => u64::MAX,
         },
         _ => 0,
-    })
+    };
+    if let Some(message) = stream.integrity_error() {
+        anyhow::bail!("{message}");
+    }
+    Ok(result)
 }
 
 /// A save file is the broker's: it owns the paths and the quota.
-fn store(c: &Call<'_>, op: &str, path: String, bytes: Vec<u8>) -> Result<Vec<u8>> {
+fn store(c: &Call<'_>, op: &str, path: String, bytes: Vec<u8>) -> Result<Option<Vec<u8>>> {
     let mut guard = c.data.broker.lock().unwrap();
     let (tx, rx) = &mut *guard;
     ipc::write(tx, &ipc::Request { op: op.into(), path, bytes })?;
     let reply: ipc::Reply = ipc::read(rx, ipc::QUOTA + 4096)?;
-    reply.map(|b| b.into_vec()).map_err(|e| anyhow!(e))
+    match reply {
+        ipc::Reply::Data(b) => Ok(Some(b.into_vec())),
+        ipc::Reply::Refused => Ok(None),
+        ipc::Reply::Damaged(message) => Err(anyhow!(message)),
+    }
 }
 /// `navigator.storage.estimate()`: usage and quota, 8 bytes each.
 fn estimate(c: &mut Call<'_>, a: &[u64]) -> Result<u64> {
-    let mut reply = store(c, "estimate", String::new(), vec![]).unwrap_or_default();
+    let mut reply = store(c, "estimate", String::new(), vec![])?.unwrap_or_default();
     reply.resize(8, 0);
     reply.extend((ipc::QUOTA as u64).to_le_bytes());
     c.memory.write(a[0], &reply)?;
@@ -252,9 +262,9 @@ fn estimate(c: &mut Call<'_>, a: &[u64]) -> Result<u64> {
 /// Origin Private File System: read (path, length, to, room). The file's
 /// size, or -1.
 fn file_read(c: &mut Call<'_>, a: &[u64]) -> Result<u64> {
-    match store(c, "read", text(c, a[0], a[1])?, vec![]) {
-        Ok(data) => give(c, &data, a[2], a[3]),
-        Err(_) => Ok(u64::MAX),
+    match store(c, "read", text(c, a[0], a[1])?, vec![])? {
+        Some(data) => give(c, &data, a[2], a[3]),
+        None => Ok(u64::MAX),
     }
 }
 /// `createWritable`, `write` and `close` in one: (path, length, from, size).
@@ -263,18 +273,18 @@ fn file_write(c: &mut Call<'_>, a: &[u64]) -> Result<u64> {
         return Ok(0);
     }
     let data = bytes(c, a[2], a[3])?;
-    Ok(store(c, "write", text(c, a[0], a[1])?, data).is_ok() as u64)
+    Ok(store(c, "write", text(c, a[0], a[1])?, data)?.is_some() as u64)
 }
 /// `removeEntry`: (path, length, recursive).
 fn file_remove(c: &mut Call<'_>, a: &[u64]) -> Result<u64> {
     let op = if a.get(2).is_some_and(|&r| r != 0) { "recursive" } else { "remove" };
-    Ok(store(c, op, text(c, a[0], a[1])?, vec![]).is_ok() as u64)
+    Ok(store(c, op, text(c, a[0], a[1])?, vec![])?.is_some() as u64)
 }
 /// A folder's `keys()`: (path, length, to, room). Their size, or -1.
 fn file_list(c: &mut Call<'_>, a: &[u64]) -> Result<u64> {
-    match store(c, "list", text(c, a[0], a[1])?, vec![]) {
-        Ok(names) => give(c, &names, a[2], a[3]),
-        Err(_) => Ok(u64::MAX),
+    match store(c, "list", text(c, a[0], a[1])?, vec![])? {
+        Some(names) => give(c, &names, a[2], a[3]),
+        None => Ok(u64::MAX),
     }
 }
 

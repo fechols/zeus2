@@ -36,6 +36,7 @@ impl Texture {
             data.starts_with(b"\xabKTX 20\xbb\r\n\x1a\n"),
             "expected KTX2"
         );
+        ensure!(data.get(44..48) == Some(&[0; 4]), "nested KTX2 supercompression");
         let tex = Transcoder::new(data).map_err(|e| anyhow!("KTX2: {e:?}"))?;
         let expected = if self.kind == Kind::Hdr {
             SourceFormat::UastcHdr4x4
@@ -176,6 +177,28 @@ mod tests {
         }
         bytes
     }
+    #[cfg(feature = "tool")]
+    #[test]
+    fn normalized_mipmaps_have_one_layer_of_compression() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("source.ktx2");
+        let plain = fixture(false);
+        let frame = crate::zstd::encode(&plain[160..]);
+        let mut source = plain[..160].to_vec();
+        source[44] = 2;
+        source[88..96].copy_from_slice(&(frame.len() as u64).to_le_bytes());
+        source[124] = 0;
+        source.extend(frame);
+        std::fs::write(&path, &source)?;
+        assert_eq!(crate::ktx::normalize(&path)?, plain);
+        let tex = Texture { kind: Kind::Rgba, srgb: false };
+        assert!(tex.open(&source).is_err());
+        *source.last_mut().unwrap() ^= 1;
+        std::fs::write(&path, &source)?;
+        assert!(crate::ktx::normalize(&path).unwrap_err().to_string().contains("checksum"));
+        Ok(())
+    }
+
     #[test]
     fn transcode_all_families() {
         for kind in [Kind::R, Kind::Rg, Kind::Rgb, Kind::Rgba, Kind::Hdr] {

@@ -1,15 +1,15 @@
-//! A cart is a stored ZIP64 archive. All reads are slices into one immutable snapshot.
+//! Version 3 cartridges are checked Zstd frames over an immutable snapshot.
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
-use std::{
-    collections::{BTreeMap, HashMap},
-    io::{self, Cursor},
-    ops::Range,
-};
+use std::{collections::BTreeMap, sync::Arc};
 #[cfg(feature = "tool")]
 use std::{fs::File, path::Path};
 use wasmparser::{Parser, Validator};
-use zip::{CompressionMethod, ZipArchive};
+mod archive;
+#[cfg(feature = "tool")]
+mod ktx;
+pub use archive::CART_LIMIT;
+pub mod zstd;
 
 mod program;
 pub use program::IMPORTS;
@@ -131,57 +131,19 @@ pub fn program(bytes: &[u8]) -> Result<Memory> {
 }
 
 pub struct Cart<B> {
-    bytes: B,
+    archive: archive::Archive<B>,
     pub manifest: Manifest,
     pub memory: Memory,
-    files: HashMap<String, Range<usize>>,
 }
 impl<B: AsRef<[u8]>> Cart<B> {
     pub fn open(bytes: B) -> Result<Self> {
-        let data = bytes.as_ref();
-        ensure!(
-            data.starts_with(b"PK\x03\x04"),
-            "unsupported .zcart (legacy games must be rebuilt)"
-        );
-        let mut zip = ZipArchive::new(Cursor::new(data))?;
-        ensure!(
-            zip.len() <= 65536 && zip.offset() == 0 && !zip.has_overlapping_files()?,
-            "invalid archive layout"
-        );
-        let mut files = HashMap::new();
-        for i in 0..zip.len() {
-            let file = zip.by_index(i)?;
-            let name = std::str::from_utf8(file.name_raw())?;
-            ensure!(
-                valid_path(name)
-                    && file.is_file()
-                    && !file.is_symlink()
-                    && !file.encrypted()
-                    && file.compression() == CompressionMethod::Stored
-                    && file.size() == file.compressed_size(),
-                "invalid member {name}"
-            );
-            let start = usize::try_from(file.data_start().context("missing data offset")?)?;
-            let end = start
-                .checked_add(usize::try_from(file.size())?)
-                .context("entry overflow")?;
-            ensure!(
-                end <= data.len() && files.insert(name.to_owned(), start..end).is_none(),
-                "invalid entry {name}"
-            );
-        }
-        let get = |name: &str| -> Result<&[u8]> {
-            Ok(&data[files
-                .get(name)
-                .with_context(|| format!("missing {name}"))?
-                .clone()])
-        };
+        let archive = archive::Archive::open(bytes)?;
+        let get = |name: &str| archive.file(name);
         let json = get(MANIFEST)?;
-        ensure!(json.len() <= 65536, "manifest exceeds 64 KiB");
-        let m: Manifest = serde_json::from_slice(json).context("invalid manifest.json")?;
+        let m: Manifest = serde_json::from_slice(&json).context("invalid manifest.json")?;
+        ensure!(m.version == 3, "expected manifest version 3, repack with zeus-cart");
         ensure!(
-            m.version == 2
-                && m.age <= 18
+            m.age <= 18
                 && !m.id.is_empty()
                 && m.id.len() <= 128
                 && m.id
@@ -191,21 +153,20 @@ impl<B: AsRef<[u8]>> Cart<B> {
             "invalid version, id, title or age"
         );
         ensure!(m.entry.ends_with(".wasm"), "expected a .wasm entry");
-        let memory = program(get(&m.entry)?).with_context(|| format!("invalid program {}", m.entry))?;
+        let memory = program(&get(&m.entry)?).with_context(|| format!("invalid program {}", m.entry))?;
         for name in &m.shaders {
-            shader::header(get(name)?).with_context(|| format!("invalid SPIR-V shader {name}"))?;
+            shader::header(&get(name)?).with_context(|| format!("invalid SPIR-V shader {name}"))?;
         }
         if let Some(list) = &m.pipelines {
-            get(list)?;
+            archive.len(list).with_context(|| format!("missing {list}"))?;
         }
         if let Some(cover) = &m.cover {
             let tex = m
                 .textures
                 .get(cover)
                 .context("cover must be a declared KTX2 texture")?;
-            let bytes = get(cover)?;
-            ensure!(bytes.len() <= 8 << 20, "cover exceeds 8 MiB");
-            let info = tex.info(bytes, 0)?;
+            ensure!(archive.len(cover).context("missing cover")? <= 8 << 20, "cover exceeds 8 MiB");
+            let info = tex.info(&get(cover)?, 0)?;
             ensure!(
                 matches!(tex.kind, texture::Kind::Rgb | texture::Kind::Rgba)
                     && info.layers == 1
@@ -215,7 +176,7 @@ impl<B: AsRef<[u8]>> Cart<B> {
             );
         }
         // Only compiled code runs, and all of it is declared.
-        for name in files.keys() {
+        for name in archive.names() {
             ensure!(
                 !name.ends_with(".wasm") || name == &m.entry,
                 "undeclared WebAssembly module {name}"
@@ -231,28 +192,18 @@ impl<B: AsRef<[u8]>> Cart<B> {
         }
         for (name, texture) in &m.textures {
             ensure!(name.ends_with(".ktx2"), "expected .ktx2");
-            texture.open(get(name)?)?;
+            texture.open(&get(name)?).with_context(|| format!("invalid texture {name}"))?;
         }
-        Ok(Self {
-            bytes,
-            files,
-            manifest: m,
-            memory,
-        })
+        Ok(Self { archive, manifest: m, memory })
     }
-    pub fn file(&self, name: &str) -> Result<&[u8]> {
-        Ok(&self.bytes.as_ref()[self
-            .files
-            .get(name)
-            .with_context(|| format!("missing asset {name}"))?
-            .clone()])
+    pub fn file(&self, name: &str) -> Result<Arc<Vec<u8>>> {
+        self.archive.file(name)
     }
-    pub fn verify(&self) -> Result<()> {
-        let mut zip = ZipArchive::new(Cursor::new(self.bytes.as_ref()))?;
-        for i in 0..zip.len() {
-            io::copy(&mut zip.by_index(i)?, &mut io::sink())?;
-        }
-        Ok(())
+    pub fn file_len(&self, name: &str) -> Option<usize> {
+        self.archive.len(name)
+    }
+    pub fn read_range(&self, name: &str, from: usize, room: usize, sink: impl FnMut(&[u8]) -> Result<()>) -> Result<()> {
+        self.archive.range(name, from, room, sink)
     }
 }
 #[cfg(feature = "tool")]
@@ -262,8 +213,6 @@ pub fn pack(root: &Path, output: &Path) -> Result<()> {
 
 #[cfg(feature = "tool")]
 pub fn pack_with_manifest(root: &Path, output: &Path) -> Result<Manifest> {
-    use std::io::Write;
-    use zip::{ZipWriter, write::SimpleFileOptions};
     let root = root.canonicalize()?;
     ensure!(root.is_dir(), "pack a directory containing manifest.json");
     let parent = output
@@ -278,34 +227,7 @@ pub fn pack_with_manifest(root: &Path, output: &Path) -> Result<Manifest> {
         "put the output outside the cartridge directory"
     );
     let mut temp = tempfile::NamedTempFile::new_in(parent)?;
-    let mut writer = ZipWriter::new(&mut temp);
-    for entry in walkdir::WalkDir::new(&root).sort_by_file_name() {
-        let entry = entry?;
-        if entry.file_type().is_dir() {
-            continue;
-        }
-        ensure!(
-            entry.file_type().is_file(),
-            "expected a regular file at {}",
-            entry.path().display()
-        );
-        let path = entry
-            .path()
-            .strip_prefix(&root)?
-            .to_str()
-            .context("expected UTF-8")?
-            .replace(std::path::MAIN_SEPARATOR, "/");
-        ensure!(valid_path(&path), "invalid cartridge path {path}");
-        let mut src = File::open(entry.path())?;
-        writer.start_file(
-            path,
-            SimpleFileOptions::default()
-                .compression_method(CompressionMethod::Stored)
-                .large_file(src.metadata()?.len() >= u32::MAX as u64),
-        )?;
-        io::copy(&mut src, &mut writer)?;
-    }
-    writer.finish()?.flush()?;
+    archive::pack(&root, temp.as_file_mut())?;
     let manifest = validate(temp.path())?;
     temp.persist(dst)?;
     Ok(manifest)
@@ -316,9 +238,8 @@ pub fn validate(path: &Path) -> Result<Manifest> {
     let f = File::open(path)?;
     // SAFETY: the packer checks its completed temporary file or a developer's local build.
     let cart = Cart::open(unsafe { memmap2::Mmap::map(&f)? })?;
-    cart.verify()?;
     for name in &cart.manifest.shaders {
-        shader::validate(cart.file(name)?).with_context(|| format!("invalid SPIR-V shader {name}"))?;
+        shader::validate(&cart.file(name)?).with_context(|| format!("invalid SPIR-V shader {name}"))?;
     }
     Ok(cart.manifest)
 }
@@ -390,13 +311,17 @@ mod tests {
         let manifest = |shaders: &str| {
             std::fs::write(
                 src.join("manifest.json"),
-                format!(r#"{{"version":2,"id":"test","entry":"main.wasm","age":0,"title":"Test","shaders":[{shaders}]}}"#),
+                format!(r#"{{"version":3,"id":"test","entry":"main.wasm","age":0,"title":"Test","shaders":[{shaders}]}}"#),
             )
             .unwrap()
         };
         manifest("");
         let wasm = |body: &str| wat::parse_str(format!("(module {body})")).unwrap();
         std::fs::write(src.join("main.wasm"), wasm(r#"(import "env" "memory" (memory 1 10 shared))(func (export "main"))"#)).unwrap();
+        let file = src.join("manifest.json");
+        std::fs::write(&file, std::fs::read_to_string(&file).unwrap().replace(r#""version":3"#, r#""version":2"#)).unwrap();
+        assert!(pack(&src, &dest).unwrap_err().to_string().contains("version 3"));
+        manifest("");
         pack(&src, &dest).unwrap();
         assert_eq!(validate(&dest).unwrap().id, "test");
         // Code the manifest does not name is refused.

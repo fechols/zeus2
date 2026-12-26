@@ -30,7 +30,7 @@ pub static MEMORY_LIMIT: LazyLock<u64> = LazyLock::new(|| {
     s.total_memory() / 5 * 4
 });
 
-pub const CART_LIMIT: u64 = 8 << 30;
+use zeus_cart::CART_LIMIT;
 pub type Cover = Arc<(u32, u32, Vec<u8>)>;
 type Metadata = (Manifest, String, Option<Cover>);
 #[cfg(windows)]
@@ -95,7 +95,7 @@ pub fn worker() -> Result<()> {
         .cover
         .as_ref()
         .map(|name| -> Result<_> {
-            let data = game.file(name)?;
+            let data = &game.file(name)?;
             let tex = &game.manifest.textures[name];
             let info = tex.info(data, 0)?;
             let mut level = 0;
@@ -147,7 +147,7 @@ impl Drop for Session {
             let _ = self.process.kill();
         }
         let _ = self.process.wait();
-        // Release the redb writer before a restart, restore or backup.
+        // Release the save lock before a restart, restore or backup.
         if let Some(writer)=self.save_thread.take(){let _=writer.join();}
     }
 }
@@ -302,10 +302,11 @@ impl Session {
                     progress.store(request.bytes.first().map_or(0, |p| *p.min(&100)), Ordering::Relaxed);
                     continue;
                 }
-                let result: Reply = store
-                    .handle(request)
-                    .map(Into::into)
-                    .map_err(|e| e.to_string());
+                let result = match store.handle(request) {
+                    Ok(data) => Reply::Data(data.into()),
+                    Err(e) if e.is::<crate::saves::Damaged>() => Reply::Damaged(format!("{e:#}")),
+                    Err(_) => Reply::Refused,
+                };
                 if ipc::write(&mut reply, &result).is_err() {
                     break;
                 }

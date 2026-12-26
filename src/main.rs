@@ -6,6 +6,7 @@ mod input;
 mod library;
 mod sandbox;
 mod saves;
+mod storage;
 mod shell;
 mod vulkan;
 use anyhow::{Context, Result, bail, ensure};
@@ -283,8 +284,14 @@ fn save_png(path: &std::path::Path, width: u32, height: u32, data: &[u8]) -> Res
 }
 /// A PNG of 8-bit RGBA: its size and pixels.
 fn read_png(from: impl std::io::BufRead + std::io::Seek) -> Option<(u32, u32, Vec<u8>)> {
-    let mut png = png::Decoder::new(from).read_info().ok()?;
+    let mut options = png::DecodeOptions::default();
+    options.set_skip_ancillary_crc_failures(false);
+    let mut png = png::Decoder::new_with_options(from, options).read_info().ok()?;
+    if png.info().width > 1024 || png.info().height > 1024 {
+        return None;
+    }
     let mut rgba = vec![0; png.output_buffer_size()?];
     let info = png.next_frame(&mut rgba).ok()?;
+    png.finish().ok()?; // Includes the last IDAT and IEND checksums.
     (info.color_type == png::ColorType::Rgba && info.bit_depth == png::BitDepth::Eight).then_some((info.width, info.height, rgba))
 }

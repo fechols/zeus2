@@ -47,7 +47,7 @@ size_t navigatorLanguage(char *to, size_t room) {
 void *fetchArrayBuffer(const char *url, size_t *byteLength) {
     const size_t name = strlen(url);
     const int64_t size = web_asset(url, name, 0, NULL, 0);
-    void *data = size < 0 ? NULL : malloc(size ? (size_t)size : 1);
+    void *data = size < 0 || (uint64_t)size > SIZE_MAX ? NULL : malloc(size ? (size_t)size : 1);
     if (data) web_asset(url, name, 0, data, (size_t)size);
     if (byteLength) *byteLength = data ? (size_t)size : 0;
     return data;
