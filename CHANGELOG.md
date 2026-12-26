@@ -17,7 +17,10 @@ What changed since the last development build:
 - Sound files are FLAC, Vorbis or Opus only.
 - A screenshot says where it was saved. When the day's play time ends the shelf says so, and covers stay visible.
 - A new console starts in the system's language. Start returns from the pause menu to the game. The mouse pointer hides until the mouse moves. On the on-screen keyboard the left face button erases, Start accepts, and up and down stay in their column.
-- A pen taps as a finger does.
+- A pen taps as a finger does. On a touch screen a finger that moves scrolls the shelf and the lists, and three fingers open the console's menu in a game.
+- Settings and the pause menu name the buttons that leave them. F12 saves the shelf's own screen when no game is on.
+- Backing up, restoring and deleting saves no longer stop the picture on a slow drive.
+- A display that refuses a mode says so, and the console stays in a window.
 - Zeus 2 says in a window why it could not start, and on a processor without AVX2 says that instead of crashing.
 - Translations: corrected German, Russian, Polish and French strings; "Favourites" and "Recent" tabs.
 
@@ -41,4 +44,7 @@ What changed since the last development build:
 - `zeus2 --version` and `--help`.
 - `tools/build.py --out` writes `THIRD-PARTY.txt` with the licences of everything compiled in, and with `--cart` stages the SDK.
 - Render pipelines with pipeline constants are refused, as compute pipelines were.
+- `wgpuTextureGetFormat`, `wgpuTextureGetDimension`, `wgpuTextureGetUsage` and `wgpuBufferGetUsage` answer.
+- An AudioParam released by the game and asked for again is a new handle, not the stale one.
+- A ninth example, `save`, shows progress kept between runs.
 - A rejected cartridge is inspected once, not at every scan; the shelf index is written only when it changes.

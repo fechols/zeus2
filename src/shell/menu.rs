@@ -169,6 +169,9 @@ pub struct Menu {
     ask: Option<Ask>,
     /// A new PIN typed once, until it is typed again the same.
     new_pin: Option<String>,
+    /// Saves being copied, on a thread of their own: a slow drive does not
+    /// stop the picture. What it has to say when it is done.
+    work: Option<std::thread::JoinHandle<String>>,
 }
 pub enum Action {
     /// Which, and whether it shares the saves of the version before it.
@@ -192,7 +195,7 @@ pub struct Library<'a> {
 impl Menu {
     /// Forget all but the place on the shelf.
     pub fn reset(&mut self) {
-        *self = Self { tab: self.tab, index: self.index, scroll: self.scroll, query: std::mem::take(&mut self.query), drive: self.drive, ..Default::default() }
+        *self = Self { tab: self.tab, index: self.index, scroll: self.scroll, query: std::mem::take(&mut self.query), drive: self.drive, work: self.work.take(), ..Default::default() }
     }
     /// The shelf has changed under the menu: what was open on it is put
     /// away, but not text being typed, a question being asked or the
@@ -343,6 +346,15 @@ impl Menu {
     pub fn draw(&mut self, ui: &mut Ui, s: &mut Settings, strings: &Strings, lib: Library<'_>, mut k: Keys) -> Option<Action> {
         let t = &strings[&s.locale];
         let mut action = None;
+        // While saves are copied nothing else is asked of the console.
+        if let Some(work) = self.work.take_if(|w| w.is_finished()) {
+            self.message = work.join().unwrap_or_else(|_| "the copy stopped".into());
+            self.usage = None;
+        }
+        if self.work.is_some() {
+            ui.busy(ui.w / 2. - 22., ui.h / 2. - 5., 10.);
+            return None;
+        }
         if let Some(kb) = &mut self.keyboard {
             if k.on(BACK) {
                 self.keyboard = None;
@@ -425,22 +437,24 @@ impl Menu {
                     self.nav = Nav::default();
                 }
                 Pending::Saves(slot, a, b, label) if slot == s.player().slot => {
-                    // What is on the console now can be brought back, once.
-                    let local = if label == "delete" { &a } else { &b };
-                    if matches!(label, "delete" | "restoreSaves" | "recoverSaves")
-                        && let Err(e) = crate::saves::keep(local)
-                    {
-                        eprintln!("zeus2: the saves being replaced were not kept: {e:#}")
-                    }
-                    let result = match label {
-                        "undoSaves" => crate::saves::undo(&b).map(|_| t["done"].clone()),
-                        "delete" => crate::saves::delete(&a).map(|_| t["done"].clone()),
-                        "recoverSaves" => crate::saves::transfer(&a, &b, true)
-                            .map(|(n, skipped)| format!("{} {n}/{}", t["done"], n + skipped)),
-                        _ => library::copy_save(&a, &b).map(|_| t["done"].clone()),
-                    };
-                    self.message = result.unwrap_or_else(|e| format!("{e:#}"));
-                    self.usage = None;
+                    let done = t["done"].clone();
+                    self.message.clear();
+                    self.work = Some(std::thread::spawn(move || {
+                        // What is on the console now can be brought back, once.
+                        let local = if label == "delete" { &a } else { &b };
+                        if matches!(label, "delete" | "restoreSaves" | "recoverSaves")
+                            && let Err(e) = crate::saves::keep(local)
+                        {
+                            eprintln!("zeus2: the saves being replaced were not kept: {e:#}")
+                        }
+                        let result = match label {
+                            "undoSaves" => crate::saves::undo(&b).map(|_| done.clone()),
+                            "delete" => crate::saves::delete(&a).map(|_| done.clone()),
+                            "recoverSaves" => crate::saves::transfer(&a, &b, true).map(|(n, skipped)| format!("{done} {n}/{}", n + skipped)),
+                            _ => library::copy_save(&a, &b).map(|_| done.clone()),
+                        };
+                        result.unwrap_or_else(|e| format!("{e:#}"))
+                    }));
                 }
                 Pending::Saves(..) => {}
             }
@@ -514,7 +528,12 @@ impl Menu {
             if wide {
                 self.controllers(ui, t, lib.pads, 720., top + 6.);
             }
-            self.nav.begin(ui, k, 28., top + 6., 660f32.min(ui.w - 64.), ui.h - 16.);
+            // What the buttons do here, as on the shelf.
+            let [tabs, .., back] = if lib.gamepad_hints { lib.prompts } else { ["PgUp/PgDn", "F2", "F3", "Enter", "Esc"] };
+            let hint = format!("{tabs}  {}    ·    {back}  {}", t["tabs"], t["allGames"]);
+            let size = 14f32.min(14. * (ui.w - 110.) / ui.width(&hint, 14.));
+            ui.text(&hint, 28., ui.h - 32., size, ui.dim());
+            self.nav.begin(ui, k, 28., top + 6., 660f32.min(ui.w - 64.), ui.h - 44.);
             self.settings(ui, s, t);
             if !wide {
                 self.nav.y = self.controllers(ui, t, lib.pads, 28., self.nav.y + 10.);

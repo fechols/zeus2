@@ -62,7 +62,7 @@ zeus-cart pack game -o hello.zcart
 zeus2 hello.zcart
 ```
 
-`sdk/examples` has more: `spin` (a triangle), `texture`, `input`, `tone` (sound), `orbit` (3D sound, for headphones), `compress`, and `stress` (shadows, many pipelines, a pipeline list).
+`sdk/examples` has more: `spin` (a triangle), `texture`, `input`, `save` (progress kept between runs), `tone` (sound), `orbit` (3D sound, for headphones), `compress`, and `stress` (shadows, many pipelines, a pipeline list).
 
 ## The interfaces
 

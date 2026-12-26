@@ -62,9 +62,9 @@ Zeus 2 is a **retro game console for Windows, Linux and Raspberry Pi 5**. Each g
 
 | Platform | CPU target | Player size |
 | --- | --- | ---: |
-| Windows | x86-64-v3 | **15.49 MB** |
-| Linux | x86-64-v3 | **13.65 MB** |
-| Raspberry Pi 5 | Cortex-A76, 64-bit Linux | **12.63 MB** |
+| Windows | x86-64-v3 | **13.99 MB** |
+| Linux | x86-64-v3 | **12.12 MB** |
+| Raspberry Pi 5 | Cortex-A76, 64-bit Linux | **11.26 MB** |
 
 All three builds require a **Vulkan 1.3 driver** and include SDL3. The Windows and Linux players need a processor with AVX2, FMA and BMI2 (x86-64-v3: Intel Haswell or AMD Excavator and later); on an older one Zeus 2 says so and exits. The standalone Windows executable also includes the C runtime. Linux and Pi 5 use the system C and C++ runtimes (`libstdc++.so.6`). The table shows uncompressed executable sizes in decimal MB. See the [full measurements](MEASUREMENTS.md) for exact byte counts and frame times.
 
@@ -87,7 +87,7 @@ zeus2 game.zcart
 
 | Action | Controls |
 | --- | --- |
-| Open the in-game menu | Press Guide or Esc, press Start + Select on the same controller, or hold Start for one second |
+| Open the in-game menu | Touch the screen with three fingers, press Guide or Esc, press Start + Select on the same controller, or hold Start for one second |
 | Return to the game from its menu | Start, Esc or Guide |
 | Switch shelf tabs | Page Up / Page Down or LB / RB |
 | Game details and saves | F2 or Y |
@@ -147,7 +147,7 @@ The launcher hides languages that lack a supported font and falls back to Englis
 
 ## Making a game
 
-Start with the [C and C++ SDK guide](sdk/README.md#the-smallest-game) or explore the [eight example cartridges](sdk/examples). Try [Spin](sdk/examples/spin) for a first triangle, [Tone](sdk/examples/tone) for audio, [Orbit](sdk/examples/orbit) for 3D sound on headphones or [Stress](sdk/examples/stress) for a scene with 250 spinning cubes, shadows and multithreaded processing.
+Start with the [C and C++ SDK guide](sdk/README.md#the-smallest-game) or explore the [nine example cartridges](sdk/examples). Try [Spin](sdk/examples/spin) for a first triangle, [Tone](sdk/examples/tone) for audio, [Orbit](sdk/examples/orbit) for 3D sound on headphones or [Stress](sdk/examples/stress) for a scene with 250 spinning cubes, shadows and multithreaded processing.
 
 A version 3 `.zcart` contains one WASM32 program, its assets and any shaders. The packer writes checked Zstd frames for the directory and every file. Zeus checks the entire cartridge before running the game, including files only accessed through `fetchRange`. Every game shader must match a declared SPIR-V 1.6 file byte for byte. The packer and sandboxed worker use the Khronos validator. SDL and wgpu retain their private shaders. See the [migration instructions](sdk/README.md#updating-an-existing-game) for older projects.
 
@@ -173,7 +173,7 @@ Native Pi builds automatically select Cortex-A76. For a Pi 5 cross-build on x64 
 
 The pinned nightly rebuilds the Rust standard library with the target CPU and optimization flags. [The build script](tools/build.py) uses one codegen unit, fat LTO, symbol stripping and panic unwinding. It checks direct imports, the embedded outline and the active player dependency tree. It enforces a **30,000,000-byte limit** on the Windows player.
 
-Run the workspace tests with Cargo. To build and play all eight examples, install the [SDK prerequisites](sdk/README.md#what-you-need) and run the example check in a POSIX shell such as Git Bash on Windows.
+Run the workspace tests with Cargo. To build and play all nine examples, install the [SDK prerequisites](sdk/README.md#what-you-need) and run the example check in a POSIX shell such as Git Bash on Windows.
 
 ```sh
 cargo test --locked --profile checks --workspace --features zeus-cart/tool

@@ -52,7 +52,7 @@ def exercise(player, carts, root):
                     check(r["fixed_step_ms"] == 16.666667, log)
         return r, log
 
-    for game in ("hello", "input", "compress", "tone", "orbit", "spin", "texture", "stress"):
+    for game in ("hello", "save", "input", "compress", "tone", "orbit", "spin", "texture", "stress"):
         assets = read_cart(carts / (game + ".zcart"))
         meta = json.loads(assets["manifest.json"])
         check(meta["version"] == 3, f"{game} needs a v3 manifest")
@@ -78,6 +78,11 @@ def exercise(player, carts, root):
             check("effect: pad 0" in log and "pointerdown touch" in log, log)
         if game == "compress":
             check("compression: all well" in log, log)
+        if game == "save":
+            check("played 1 times" in log and "saved on pagehide: yes" in log, log)
+            # The second run reads what the first one wrote as it closed.
+            _, log = run(game, *flags)
+            check("played 2 times" in log, log)
         if game == "hello":
             check("frame 1 at 0.0 ms" in log and r["end_reason"] == "game_exit", log)
         print(f"{game} passed", flush=True)

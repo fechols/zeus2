@@ -35,4 +35,5 @@ jobs:
       - run: cargo test --locked --profile checks --workspace --features zeus-cart/tool
       - name: Licences of what is compiled in
         shell: bash
-        run: python tools/notices.py --target "$(rustc -vV | sed -n 's/^host: //p')" -o THIRD-PARTY.txt
+        run: |
+          python tools/notices.py --target "$(rustc -vV | sed -n 's/^host: //p')" -o THIRD-PARTY.txt

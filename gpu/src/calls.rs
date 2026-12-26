@@ -940,6 +940,24 @@ impl Calls for Engine {
             call::TEXTURE_GET_DEPTH_OR_ARRAY_LAYERS => Ok(self.texture(a(0)?)?.depth_or_array_layers() as u64),
             call::TEXTURE_GET_MIP_LEVEL_COUNT => Ok(self.texture(a(0)?)?.mip_level_count() as u64),
             call::TEXTURE_GET_SAMPLE_COUNT => Ok(self.texture(a(0)?)?.sample_count() as u64),
+            // What the texture was made with, as WebGPU names it: the name
+            // that this console reads as the same thing.
+            call::TEXTURE_GET_FORMAT => {
+                let format = self.texture(a(0)?)?.format();
+                Ok((1..512u32).find(|&v| conv::format(v).is_ok_and(|f| f == format)).unwrap_or(0) as u64)
+            }
+            call::TEXTURE_GET_DIMENSION => {
+                let dimension = self.texture(a(0)?)?.dimension();
+                Ok((1..=3u32).find(|&v| conv::dimension(v).is_ok_and(|d| d == dimension)).unwrap_or(0) as u64)
+            }
+            call::TEXTURE_GET_USAGE => {
+                let usage = self.texture(a(0)?)?.usage();
+                Ok((0..32).map(|bit| 1u64 << bit).filter(|&v| conv::texture_usage(v).is_ok_and(|u| !u.is_empty() && usage.contains(u))).sum())
+            }
+            call::BUFFER_GET_USAGE => {
+                let usage = self.buffer(a(0)?)?.usage();
+                Ok((0..32).map(|bit| 1u64 << bit).filter(|&v| conv::buffer_usage(v).is_ok_and(|u| !u.is_empty() && usage.contains(u))).sum())
+            }
 
             call::COMMAND_ENCODER_CLEAR_BUFFER => {
                 let buffer = self.buffer(a(1)?)?;

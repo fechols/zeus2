@@ -460,6 +460,9 @@ impl State {
         if let Some(port) = lock(&shared.ports).remove(&handle) {
             port.gone.store(true, Ordering::Relaxed);
         }
+        // A parameter the program let go of itself is asked for anew: its
+        // old handle may by then be another object's.
+        self.params.retain(|_, param| *param != handle);
         let params: Vec<u64> = self.params.extract_if(|(owner, _), _| *owner == handle).map(|(_, param)| param).collect();
         for param in params {
             let _ = self.remove(shared, param);

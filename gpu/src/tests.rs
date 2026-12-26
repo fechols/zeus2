@@ -703,6 +703,11 @@ fn a_cartridge_holds_no_more_of_the_gpus_memory_than_its_budget() {
     });
     let texture = e.call(&ram, call::DEVICE_CREATE_TEXTURE, &[device, texture]);
     assert_eq!(e.vram_held(), (768 << 10) + (64 * 64 + 32 * 32) * 4);
+    // It says what it was made with.
+    assert_eq!(e.call(&ram, call::TEXTURE_GET_FORMAT, &[texture]), abi::enums::texture_format::RGBA8_UNORM as u64);
+    assert_eq!(e.call(&ram, call::TEXTURE_GET_DIMENSION, &[texture]), abi::enums::texture_dimension::_2D as u64);
+    assert_eq!(e.call(&ram, call::TEXTURE_GET_USAGE, &[texture]), flags::texture_usage::TEXTURE_BINDING);
+    assert_eq!(e.call(&ram, call::BUFFER_GET_USAGE, &[small]), flags::buffer_usage::VERTEX);
     e.call(&ram, call::TEXTURE_DESTROY, &[texture]);
     e.call(&ram, call::BUFFER_RELEASE, &[small]);
     assert_eq!(e.vram_held(), 0);

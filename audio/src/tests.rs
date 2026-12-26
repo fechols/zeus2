@@ -212,6 +212,13 @@ fn parameters_are_automated() {
         assert!(start.elapsed() < Duration::from_secs(5));
         std::thread::sleep(Duration::from_millis(5));
     }
+    // A parameter let go of is asked for anew, not found again where
+    // something else may by then be.
+    rig.ok(F::Release, &[offset]);
+    let other = rig.ok(F::BaseAudioContextCreateGain, &[rig.context]);
+    let again = rig.ok(F::ConstantSourceNodeGetOffset, &[constant]);
+    assert_ne!(again, other);
+    assert_eq!(f32::from_bits(rig.ok(F::AudioParamGetValue, &[again]) as u32), 0.75);
     // A node's parameters go with it.
     rig.ok(F::Release, &[gain]);
     rig.refused(F::AudioParamGetValue, &[param]);

@@ -392,7 +392,7 @@ impl Player {
         Ok(false)
     }
     /// The game's picture, and over it the pause menu, the loading screen or the frame rate.
-    fn draw(&mut self, ui: &mut Ui, k: Keys, pad: Keys, input: &mut Input, t: &T, c: &mut Console, root: &Path) -> (Option<Control>, View) {
+    fn draw(&mut self, ui: &mut Ui, k: Keys, pad: Keys, input: &mut Input, t: &T, c: &mut Console, root: &Path, back: &str) -> (Option<Control>, View) {
         let mut action = None;
         let view = ui.game();
         // A screenshot is of the game: it is taken before anything of the
@@ -445,7 +445,9 @@ impl Player {
         }
         if let Some((_, nav, message)) = &mut self.paused {
             ui.shade(0., 0., ui.w, ui.h, if c.contrast { (0, 0, 0) } else { INK }, 225);
-            nav.begin(ui, k, (ui.w - 540.) / 2., 56., 540., ui.h - 24.);
+            // The way back to the game, as the controller in hand names it.
+            ui.text(&format!("{back}  {}", t["resume"]), 28., ui.h - 32., 14., ui.dim());
+            nav.begin(ui, k, (ui.w - 540.) / 2., 56., 540., ui.h - 44.);
             nav.label(ui, &self.session.manifest.title, 28., CYAN);
             if !message.is_empty() {
                 nav.label(ui, message, 14., AMBER)
@@ -760,6 +762,8 @@ pub fn run(cart: Option<PathBuf>, mut roots: Vec<PathBuf>, script: Option<String
     let (mut buttons, mut repeat) = (0, Instant::now());
     // When the mouse last did anything: its pointer is shown a while after.
     let mut pointed = None::<Instant>;
+    // The fingers on a touch screen: where each is, and whether it has moved.
+    let mut fingers = Vec::<(u64, f32, f32, bool)>::new();
     let mut desktop = None::<crate::display::Desktop>;
     // F11 goes back to whichever full screen the player last chose.
     let mut last_fullscreen = 2;
@@ -771,29 +775,42 @@ pub fn run(cart: Option<PathBuf>, mut roots: Vec<PathBuf>, script: Option<String
         if applied != Some(c) {
             let window = ui.canvas.window_mut();
             if applied.is_none_or(|old: Console| old.mode != c.mode || old.resolution != c.resolution) {
-                if c.mode >= 2 || bench.fullscreen {
-                    desktop = None;
-                    if c.mode == 3 {
-                        // The desktop's own mode: the game is scaled to it.
-                        window.set_display_mode(None)?
+                // A display that refuses is no reason to end the console, or
+                // a game with it: the window stays as it was and says so.
+                let changed = (|| -> Result<(), String> {
+                    if c.mode >= 2 || bench.fullscreen {
+                        desktop = None;
+                        if c.mode == 3 {
+                            // The desktop's own mode: the game is scaled to it.
+                            window.set_display_mode(None).map_err(|e| e.to_string())?
+                        } else {
+                            // A display that will not change its mode still shows the game, scaled.
+                            desktop = crate::display::enter(&video, window).unwrap_or_else(|e| {
+                                eprintln!("zeus2: keeping the desktop's display mode: {e:#}");
+                                None
+                            })
+                        }
+                        window.set_fullscreen(true).map_err(|e| e.to_string())?
                     } else {
-                        // A display that will not change its mode still shows the game, scaled.
-                        desktop = crate::display::enter(&video, window).unwrap_or_else(|e| {
-                            eprintln!("zeus2: keeping the desktop's display mode: {e:#}");
-                            None
-                        })
+                        window.set_fullscreen(false).map_err(|e| e.to_string())?;
+                        desktop = None;
+                        window.set_bordered(c.mode == 0);
+                        let (w, h) = library::RESOLUTIONS[c.resolution];
+                        let (w, h) = (w.max(960), h.max(540));
+                        // A picture larger than the desktop is shown in a window that fits it.
+                        let room = window.get_display().and_then(|d| d.get_usable_bounds()).map_or((w, h), |b| (b.width(), b.height()));
+                        let (w, h) = library::fit((w, h), room);
+                        window.set_size(w, h).map_err(|e| e.to_string())?;
                     }
-                    window.set_fullscreen(true)?
-                } else {
-                    window.set_fullscreen(false)?;
-                    desktop = None;
-                    window.set_bordered(c.mode == 0);
-                    let (w, h) = library::RESOLUTIONS[c.resolution];
-                    let (w, h) = (w.max(960), h.max(540));
-                    // A picture larger than the desktop is shown in a window that fits it.
-                    let room = window.get_display().and_then(|d| d.get_usable_bounds()).map_or((w, h), |b| (b.width(), b.height()));
-                    let (w, h) = library::fit((w, h), room);
-                    window.set_size(w, h)?;
+                    Ok(())
+                })();
+                if let Err(e) = changed {
+                    eprintln!("zeus2: the display mode stays as it was: {e}");
+                    menu.message = e;
+                    if c.mode != 0 {
+                        desktop = None;
+                        settings.console.mode = 0;
+                    }
                 }
             }
             // A picture waits for the display and is never torn, unless
@@ -837,7 +854,38 @@ pub fn run(cart: Option<PathBuf>, mut roots: Vec<PathBuf>, script: Option<String
                 Event::KeyDown { keycode: Some(k), repeat, .. } => keys.key(k, repeat),
                 Event::TextInput { text, .. } => ui.typed += &text,
                 Event::MouseButtonDown { mouse_btn: MouseButton::Left, x, y, .. } => ui.click = Some((x * points, y * points)),
-                Event::FingerDown { x, y, .. } => ui.click = Some((x * ui.w, y * ui.h)),
+                // A finger that moves scrolls what is under it, as the wheel
+                // does; one that is lifted where it was put down is the press.
+                // Three at once ask for the console's menu: a touch screen
+                // has no Guide button.
+                Event::FingerDown { finger_id, x, y, .. } => {
+                    fingers.retain(|f| f.0 != finger_id);
+                    fingers.push((finger_id, x * ui.w, y * ui.h, false));
+                    if fingers.len() == 3 && player.as_ref().is_some_and(|p| p.paused.is_none()) {
+                        toggled = true;
+                    }
+                }
+                Event::FingerMotion { finger_id, x, y, .. } => {
+                    let many = fingers.len() > 1;
+                    if let Some(f) = fingers.iter_mut().find(|f| f.0 == finger_id) {
+                        let (px, py) = (x * ui.w, y * ui.h);
+                        if !f.3 && (px - f.1).hypot(py - f.2) > 14. {
+                            (f.1, f.2, f.3) = (px, py, true);
+                        } else if f.3 && !many {
+                            ui.wheel = (px, py, ui.wheel.2 + (py - f.2) / 54.);
+                            (f.1, f.2) = (px, py);
+                        }
+                    }
+                }
+                Event::FingerUp { finger_id, .. } | Event::FingerCanceled { finger_id, .. } => {
+                    let lifted = matches!(e, Event::FingerUp { .. });
+                    if let Some(at) = fingers.iter().position(|f| f.0 == finger_id) {
+                        let f = fingers.remove(at);
+                        if lifted && !f.3 && fingers.is_empty() {
+                            ui.click = Some((f.1, f.2));
+                        }
+                    }
+                }
                 // A pen is no mouse to SDL here (`input::hints`): its touch is the press.
                 Event::PenDown { x, y, .. } => ui.click = Some((x * points, y * points)),
                 Event::MouseWheel { y, mouse_x, mouse_y, .. } => ui.wheel = (mouse_x * points, mouse_y * points, y),
@@ -891,6 +939,7 @@ pub fn run(cart: Option<PathBuf>, mut roots: Vec<PathBuf>, script: Option<String
             match step.split_once(':').unwrap_or((&step, "")) {
                 ("pause", _) => toggled = true,
                 ("f11", _) => settings.console.mode = other,
+                ("f12", _) => shot = true,
                 ("type", text) => ui.typed += text,
                 ("wait", ms) => *due = now + Duration::from_millis(ms.parse()?),
                 ("shot", name) => snap = Some(root.join("shots").join(format!("{name}.png"))),
@@ -925,7 +974,7 @@ pub fn run(cart: Option<PathBuf>, mut roots: Vec<PathBuf>, script: Option<String
                 }
             };
             let control;
-            (control, view) = p.draw(&mut ui, keys, pad, &mut input, &strings[&settings.locale], &mut settings.console, &root);
+            (control, view) = p.draw(&mut ui, keys, pad, &mut input, &strings[&settings.locale], &mut settings.console, &root, if gamepad_hints { prompts[4] } else { "Esc" });
             // The last five minutes of a day's play are counted down in the corner.
             let today = settings.player();
             let left = (u64::from(today.minutes) * 60).saturating_sub(today.seconds);
@@ -1113,6 +1162,15 @@ pub fn run(cart: Option<PathBuf>, mut roots: Vec<PathBuf>, script: Option<String
         if lock != locked {
             locked = lock;
             sdl.mouse().set_relative_mouse_mode(ui.canvas.window(), lock);
+        }
+        // With no game on, F12 saves the console's own screen.
+        if shot && player.is_none() {
+            let dir = root.join("screenshots");
+            let path = dir.join(format!("zeus-{}.png", std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis())));
+            menu.message = match std::fs::create_dir_all(&dir).map_err(anyhow::Error::from).and_then(|()| capture(&ui, &path)) {
+                Ok(()) => format!("{} — {}", strings[&settings.locale]["shotSaved"], path.display()),
+                Err(e) => format!("{e:#}"),
+            };
         }
         if let Some(path) = snap {
             std::fs::create_dir_all(path.parent().unwrap())?;
