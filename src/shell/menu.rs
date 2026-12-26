@@ -105,6 +105,11 @@ enum Pending {
     /// A player's slot, from, to and which of the saves' actions.
     Saves(u64, PathBuf, PathBuf, &'static str),
 }
+enum SaveResult {
+    Message(String),
+    Failed(String),
+    ConfirmDamaged(Pending, String),
+}
 struct Ask {
     what: Pending,
     /// What it is done to, and the action as its row says it.
@@ -184,7 +189,7 @@ pub struct Menu {
     new_pin: Option<String>,
     /// Saves being copied, on a thread of their own: a slow drive does not
     /// stop the picture. What it has to say when it is done.
-    work: Option<std::thread::JoinHandle<Result<String, String>>>,
+    work: Option<std::thread::JoinHandle<SaveResult>>,
 }
 pub enum Action {
     /// Which, and whether it shares the saves of the version before it.
@@ -206,6 +211,12 @@ pub struct Library<'a> {
     pub scanning: bool,
 }
 impl Menu {
+    /// A system close can arrive while a drive is still being written.
+    pub fn finish_saves(&mut self) {
+        if let Some(work) = self.work.take() {
+            let _ = work.join();
+        }
+    }
     /// Forget all but the place on the shelf.
     pub fn reset(&mut self) {
         *self = Self { tab: self.tab, index: self.index, scroll: self.scroll, query: std::mem::take(&mut self.query), drive: self.drive, work: self.work.take(), ..Default::default() }
@@ -361,13 +372,16 @@ impl Menu {
         let mut action = None;
         // While saves are copied nothing else is asked of the console.
         if let Some(work) = self.work.take_if(|w| w.is_finished()) {
-            // Said in the player's language, with what the console knows of it.
-            self.message = match work.join() {
-                Ok(Ok(done)) => done,
-                Ok(Err(e)) => format!("{} ({e})", t["savesFailed"]),
-                Err(_) => t["savesFailed"].clone(),
-            };
             self.usage = None;
+            match work.join() {
+                Ok(SaveResult::Message(text)) => self.message = text,
+                Ok(SaveResult::ConfirmDamaged(what, title)) => {
+                    self.ask(what, format!("{title}\n{}", t["replaceDamaged"]), &t["restoreSaves"]);
+                    return None;
+                }
+                Ok(SaveResult::Failed(e)) => self.message = format!("{} ({e})", t["savesFailed"]),
+                Err(_) => self.message = t["savesFailed"].clone(),
+            }
         }
         if self.work.is_some() {
             ui.busy(ui.w / 2. - 22., ui.h / 2. - 5., 10.);
@@ -458,20 +472,24 @@ impl Menu {
                     let done = t["done"].clone();
                     self.message.clear();
                     self.work = Some(std::thread::spawn(move || {
-                        // What is on the console now can be brought back, once.
-                        let local = if label == "delete" { &a } else { &b };
-                        if matches!(label, "delete" | "restoreSaves" | "recoverSaves")
-                            && let Err(e) = crate::saves::keep(local)
-                        {
-                            eprintln!("zeus2: the saves being replaced were not kept: {e:#}")
-                        }
+                        use crate::saves::{self, Transfer};
                         let result = match label {
-                            "undoSaves" => crate::saves::undo(&b).map(|_| done.clone()),
-                            "delete" => crate::saves::delete(&a).map(|_| done.clone()),
-                            "recoverSaves" => crate::saves::transfer(&a, &b, true).map(|(n, skipped)| format!("{done} {n}/{}", n + skipped)),
-                            _ => library::copy_save(&a, &b).map(|_| done.clone()),
+                            "undoSaves" => saves::undo(&b).map(|_| done),
+                            "delete" => saves::delete(&a).map(|_| done),
+                            "recoverSaves" => saves::transfer(&a, &b, Transfer::Recover)
+                                .map(|(n, skipped)| format!("{done} {n}/{}", n + skipped)),
+                            "restoreSaves" => saves::transfer(&a, &b, Transfer::Restore).map(|_| done),
+                            "replaceDamaged" => saves::transfer(&a, &b, Transfer::ReplaceDamaged).map(|_| done),
+                            "backUp" => library::copy_save(&a, &b).map(|_| done),
+                            _ => unreachable!(),
                         };
-                        result.map_err(|e| format!("{e:#}"))
+                        if label == "restoreSaves" && result.as_ref().is_err_and(|e| e.is::<saves::LocalDamage>()) {
+                            return SaveResult::ConfirmDamaged(Pending::Saves(slot, a, b, "replaceDamaged"), ask.title);
+                        }
+                        match result {
+                            Ok(message) => SaveResult::Message(message),
+                            Err(e) => SaveResult::Failed(format!("{e:#}")),
+                        }
                     }));
                 }
                 Pending::Saves(..) => {}

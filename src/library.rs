@@ -14,7 +14,7 @@ use zeus_cart::Manifest;
 // Only libraries written before permanent slots lack both fields.
 fn missing_slot() -> u64 { u64::MAX }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct Profile {
     #[serde(default = "missing_slot")]
     pub slot: u64,
@@ -97,7 +97,7 @@ impl Profile {
     }
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct Settings {
     #[serde(default)]
     next_slot: u64,
@@ -293,6 +293,15 @@ impl Settings {
     }
     pub fn locked(&self) -> bool {
         self.pin.is_some()
+    }
+    /// Make the approval visible only once the previous saves have been
+    /// protected. A failed attempt must ask again, including on restart.
+    pub fn approve_shared(&mut self, root: &Path, id: &str, digest: &str) -> Result<()> {
+        let mut next = self.clone();
+        next.active().launch(id, digest, true);
+        crate::saves::keep_then(&next.store(root, digest), || next.save(root))?;
+        *self = next;
+        Ok(())
     }
     fn verify(&self, pin: &str) -> bool {
         self.pin.as_ref().is_none_or(|s| {
@@ -506,7 +515,7 @@ pub fn remember(root: &Path, items: &[Item]) -> Result<()> {
     Ok(())
 }
 pub fn copy_save(src: &Path, dst: &Path) -> Result<()> {
-    crate::saves::transfer(src, dst, false).map(drop)
+    crate::saves::transfer(src, dst, crate::saves::Transfer::Copy).map(drop)
 }
 
 #[cfg(test)]

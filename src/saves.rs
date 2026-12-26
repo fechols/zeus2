@@ -84,7 +84,7 @@ fn validate(files: &Catalog) -> Result<usize> {
 fn catalog(path: &Path) -> Result<Catalog> {
     safe(path)?;
     let files = serde_json::from_slice(&storage::read(path, CATALOG_LIMIT)?)?;
-    validate(&files)?;
+    validate(&files).context(Damaged("catalog".into()))?;
     Ok(files)
 }
 pub fn used(path: &Path) -> Result<usize> {
@@ -99,7 +99,9 @@ fn blob_path(path: &Path, id: u64) -> PathBuf {
 fn read_blob(path: &Path, blob: Blob) -> Result<Vec<u8>> {
     safe(path)?;
     let data = storage::read(path, blob.len)?;
-    ensure!(data.len() == blob.len, "incorrect save length");
+    if data.len() != blob.len {
+        return Err(Damaged("incorrect save length".into()).into());
+    }
     Ok(data)
 }
 
@@ -179,9 +181,22 @@ impl Store {
     }
 
     fn commit(&mut self, next: Catalog) -> Result<()> {
+        self.commit_with_undo(next, false)
+    }
+
+    fn commit_with_undo(&mut self, next: Catalog, preserve: bool) -> Result<()> {
         validate(&next)?;
         storage::sync_directory(&self.path.with_extension("files"))?;
-        storage::publish(&self.path, &serde_json::to_vec(&next)?, CATALOG_LIMIT)?;
+        let catalog = storage::prepare(&self.path, &serde_json::to_vec(&next)?, CATALOG_LIMIT)?;
+        let publish = || {
+            catalog.persist(&self.path)?;
+            Ok(())
+        };
+        if preserve {
+            keep_then(&self.path, publish)?;
+        } else {
+            publish()?;
+        }
         let old = std::mem::replace(&mut self.entries, next);
         // Keep both generations until the rename has reached durable storage.
         storage::sync_directory(self.path.parent().context("missing save folder")?)?;
@@ -274,8 +289,15 @@ impl Store {
 }
 
 pub fn delete(path: &Path) -> Result<()> {
+    remove(path, true)
+}
+fn remove(path: &Path, preserve: bool) -> Result<()> {
     let store = Store::acquire(path.to_owned())?;
-    fs::remove_file(path)?;
+    if preserve {
+        keep_then(path, || Ok(fs::remove_file(path)?))?;
+    } else {
+        fs::remove_file(path)?;
+    }
     storage::sync_directory(path.parent().context("missing save folder")?)?;
     store.prune()
 }
@@ -285,28 +307,111 @@ pub fn delete(path: &Path) -> Result<()> {
 pub fn previous(path: &Path) -> PathBuf {
     path.with_extension("undo.zst")
 }
-/// Keep what is at `path` before it is replaced. Nothing there is no fault.
-pub fn keep(path: &Path) -> Result<()> {
-    if path.try_exists()? {
-        transfer(path, &previous(path), false)?;
+/// Only confirmed damage to the *local* set can justify a separate offer
+/// to replace it without an undo copy. In particular, I/O errors cannot.
+#[derive(Debug)]
+pub struct LocalDamage;
+impl std::fmt::Display for LocalDamage {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("damaged local saves")
     }
+}
+impl std::error::Error for LocalDamage {}
+
+fn damaged(path: &Path) -> Result<bool> {
+    let files = match catalog(path) {
+        Ok(c) => c,
+        Err(e) if e.is::<zstd::Error>() || e.is::<serde_json::Error>() || e.is::<Damaged>() => return Ok(true),
+        Err(e) => return Err(e),
+    };
+    for blob in files.values().flatten() {
+        let file = blob_path(path, blob.id);
+        safe(&file)?;
+        if !file.try_exists()? {
+            return Ok(true);
+        }
+        match read_blob(&file, *blob) {
+            Err(e) if e.is::<zstd::Error>() || e.is::<Damaged>() => return Ok(true),
+            Err(e) => return Err(e),
+            Ok(_) => {}
+        }
+    }
+    Ok(false)
+}
+
+/// Stage and verify the current set before a destructive change. Retain
+/// the old undo blobs until the change has actually been published.
+pub fn keep_then(path: &Path, change: impl FnOnce() -> Result<()>) -> Result<()> {
+    safe(path)?;
+    if !path.try_exists()? {
+        return change();
+    }
+    let mut undo = Store::acquire(previous(path))?;
+    let rollback = if undo.path.try_exists()? {
+        // A small copy of the index suffices: the blobs are immutable.
+        let mut file = tempfile::NamedTempFile::new_in(undo.path.parent().unwrap())?;
+        let max = (CATALOG_LIMIT * 2 + 65536) as u64;
+        ensure!(undo.path.is_file(), "invalid undo catalog");
+        let n = std::io::copy(&mut File::open(&undo.path)?.take(max + 1), &mut file)?;
+        ensure!(n <= max, "oversized undo catalog");
+        file.as_file().sync_all()?;
+        Some(file)
+    } else {
+        None
+    };
+    if let Err(e) = copy_into(path, &mut undo, Transfer::Copy) {
+        if damaged(path)? {
+            return Err(e.context(LocalDamage));
+        }
+        return Err(e.context("could not keep the previous saves"));
+    }
+    if let Err(e) = change() {
+        match rollback {
+            Some(file) => { file.persist(&undo.path)?; }
+            None => fs::remove_file(&undo.path)?,
+        }
+        storage::sync_directory(undo.path.parent().unwrap())?;
+        for blob in undo.entries.values().flatten() {
+            let _ = fs::remove_file(blob_path(&undo.path, blob.id));
+        }
+        return Err(e);
+    }
+    let _ = undo.prune();
     Ok(())
 }
-/// Put back what `keep` kept, in place of what is there now.
+/// Restore the last preserved set, consuming it only after a successful copy.
 pub fn undo(path: &Path) -> Result<()> {
     let kept = previous(path);
-    transfer(&kept, path, false)?;
-    delete(&kept)
+    transfer(&kept, path, Transfer::Copy)?;
+    remove(&kept, false)
+}
+
+#[derive(Clone, Copy, PartialEq)]
+pub enum Transfer {
+    Copy,
+    Restore,
+    Recover,
+    ReplaceDamaged,
 }
 
 /// Normal transfers replace the complete set. Separately confirmed recovery
 /// merges verified source files and leaves skipped and unrelated paths alone.
-pub fn transfer(src: &Path, dst: &Path, recover: bool) -> Result<(usize, usize)> {
+pub fn transfer(src: &Path, dst: &Path, mode: Transfer) -> Result<(usize, usize)> {
     ensure!(src != dst, "same save location");
-    let source = catalog(src)?;
     let mut store = Store::acquire(dst.to_owned())?;
-    if recover && dst.try_exists()? {
-        store.entries = catalog(dst)?;
+    if mode == Transfer::ReplaceDamaged {
+        ensure!(damaged(dst)?, "the local saves have changed");
+    }
+    let counts = copy_into(src, &mut store, mode)?;
+    let _ = store.prune();
+    Ok(counts)
+}
+
+fn copy_into(src: &Path, store: &mut Store, mode: Transfer) -> Result<(usize, usize)> {
+    let source = catalog(src)?;
+    let recover = mode == Transfer::Recover;
+    if recover && store.path.try_exists()? {
+        store.entries = catalog(&store.path)?;
     }
     let mut next = store.entries.clone();
     let mut skipped = 0;
@@ -344,7 +449,13 @@ pub fn transfer(src: &Path, dst: &Path, recover: bool) -> Result<(usize, usize)>
                 {
                     return Err(Damaged(key.clone()).into());
                 }
-                read_blob(staged, blob).with_context(|| Damaged(key.clone()))?;
+                if let Err(e) = read_blob(staged, blob) {
+                    // Recovery may skip a corrupt slot, never a drive I/O error.
+                    if e.is::<zstd::Error>() || e.is::<Damaged>() {
+                        return Err(e.context(Damaged(key.clone())));
+                    }
+                    return Err(e);
+                }
                 Ok(())
             });
             match staged {
@@ -367,20 +478,17 @@ pub fn transfer(src: &Path, dst: &Path, recover: bool) -> Result<(usize, usize)>
             !recover || !staged_ids.is_empty(),
             "no healthy save files to recover"
         );
-        store.commit(next)
+        store.commit_with_undo(next, matches!(mode, Transfer::Restore | Transfer::Recover))
     })();
     if let Err(e) = result {
         // A failed restore must leave the existing destination untouched.
         let live: BTreeSet<_> = store.entries.values().flatten().map(|b| b.id).collect();
         for id in staged_ids {
             if !live.contains(&id) {
-                let _ = fs::remove_file(blob_path(dst, id));
+                let _ = fs::remove_file(blob_path(&store.path, id));
             }
         }
         return Err(e);
-    }
-    if !recover {
-        let _ = store.prune();
     }
     Ok((staged_ids.len(), skipped))
 }
@@ -427,19 +535,18 @@ mod tests {
     fn a_replaced_or_deleted_set_comes_back_once() -> Result<()> {
         let root = tempfile::tempdir()?;
         let local = root.path().join("local.zst");
-        keep(&local)?;
+        keep_then(&local, || Ok(()))?;
         assert!(!previous(&local).exists());
         let mut store = Store::open(local.clone())?;
         store.handle(request("write", "level", vec![1, 2, 3]))?;
         drop(store);
-        keep(&local)?;
+        keep_then(&local, || Ok(()))?;
         let mut store = Store::open(local.clone())?;
         store.handle(request("write", "level", vec![9]))?;
         drop(store);
         undo(&local)?;
         assert_eq!(used(&local)?, 3);
         assert!(!previous(&local).exists() && undo(&local).is_err());
-        keep(&local)?;
         delete(&local)?;
         undo(&local)?;
         assert_eq!(Store::open(local)?.handle(request("read", "level", vec![]))?, [1, 2, 3]);
@@ -458,7 +565,7 @@ mod tests {
         store.handle(request("write", "slots/2", vec![2]))?;
         assert_eq!(store.entries["slots/1"], Some(one));
         drop(store);
-        assert_eq!(transfer(&local, &backup, false)?, (2, 0));
+        assert_eq!(transfer(&local, &backup, Transfer::Copy)?, (2, 0));
         let entries = catalog(&backup)?;
         let path = blob_path(&backup, entries["slots/2"].unwrap().id);
         let mut data = fs::read(&path)?;
@@ -488,7 +595,7 @@ mod tests {
         let before = fs::read(&local)?;
         let before_count = fs::read_dir(local.with_extension("files"))?.count();
         assert!(
-            transfer(&backup, &local, false)
+            transfer(&backup, &local, Transfer::Restore)
                 .unwrap_err()
                 .is::<Damaged>()
         );
@@ -497,7 +604,7 @@ mod tests {
             fs::read_dir(local.with_extension("files"))?.count(),
             before_count
         );
-        assert_eq!(transfer(&backup, &local, true)?, (1, 1));
+        assert_eq!(transfer(&backup, &local, Transfer::Recover)?, (1, 1));
         let mut store = Store::open(local.clone())?;
         assert_eq!(store.handle(request("read", "slots/1", vec![]))?, large);
         assert_eq!(store.handle(request("read", "slots/2", vec![]))?, [8]);
@@ -512,6 +619,79 @@ mod tests {
         Ok(())
     }
 
+    #[test]
+    fn preservation_failure_blocks_all_destructive_actions_and_approval() -> Result<()> {
+        use crate::library::Settings;
+        let dir = tempfile::tempdir()?;
+        let root = dir.path();
+        let mut settings = Settings::load(root)?;
+        let (old, new) = ("ab".repeat(32), "cd".repeat(32));
+        settings.active().launch("game", &old, false);
+        settings.save(root)?;
+        let local = settings.store(root, &old);
+        let backup = root.join("backup.zst");
+        Store::open(local.clone())?.handle(request("write", "level", vec![3]))?;
+        Store::open(backup.clone())?.handle(request("write", "level", vec![4]))?;
+        let before = fs::read(&local)?;
+        // Keep the undo store locked while the primary store remains writable.
+        let busy = Store::acquire(previous(&local))?;
+        assert!(delete(&local).is_err());
+        for mode in [Transfer::Restore, Transfer::Recover, Transfer::ReplaceDamaged] {
+            let err = transfer(&backup, &local, mode).unwrap_err();
+            assert!(!err.is::<LocalDamage>());
+        }
+        assert!(settings.approve_shared(root, "game", &new).is_err());
+        assert!(settings.player().changed("game", &new));
+        assert!(Settings::load(root)?.player().changed("game", &new));
+        assert_eq!(fs::read(&local)?, before);
+        assert_eq!(fs::read_dir(local.with_extension("files"))?.count(), 1);
+        drop(busy);
+        settings.approve_shared(root, "game", &new)?;
+        assert_eq!(Settings::load(root)?.store(root, &new), local);
+        assert_eq!(used(&previous(&local))?, 1);
+        Ok(())
+    }
+    #[test]
+    fn failed_restore_preserves_both_generations() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let file = |name: &str| dir.path().join(name);
+        let local = file("local.zst");
+        let backup = file("backup.zst");
+        Store::open(local.clone())?.handle(request("write", "slot", vec![1]))?;
+        Store::open(backup.clone())?.handle(request("write", "slot", vec![2]))?;
+        transfer(&backup, &local, Transfer::Restore)?;
+        let before = (fs::read(&local)?, fs::read(previous(&local))?);
+        fs::write(&backup, b"bad backup")?;
+        assert!(transfer(&backup, &local, Transfer::Restore).is_err());
+        assert!(keep_then(&local, || bail!("simulated publication failure")).is_err());
+        assert_eq!((fs::read(&local)?, fs::read(previous(&local))?), before);
+        undo(&local)?;
+        assert_eq!(Store::open(local)?.handle(request("read", "slot", vec![]))?, [1]);
+        Ok(())
+    }
+    #[test]
+    fn replacing_damaged_local_saves_requires_a_separate_verified_restore() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let local = dir.path().join("local.zst");
+        let backup = dir.path().join("backup.zst");
+        Store::open(backup.clone())?.handle(request("write", "slot", vec![7]))?;
+        for broken_catalog in [false, true] {
+            let mut store = Store::open(local.clone())?;
+            store.handle(request("write", "slot", vec![1]))?;
+            let blob = blob_path(&local, store.entries["slot"].unwrap().id);
+            drop(store);
+            let broken = if broken_catalog { &local } else { &blob };
+            fs::write(broken, b"broken")?;
+            assert!(transfer(&backup, &local, Transfer::Restore).unwrap_err().is::<LocalDamage>());
+            assert_eq!(fs::read(broken)?, b"broken");
+            assert!(transfer(&dir.path().join("missing"), &local, Transfer::ReplaceDamaged).is_err());
+            assert_eq!(fs::read(broken)?, b"broken");
+            transfer(&backup, &local, Transfer::ReplaceDamaged)?;
+            assert_eq!(Store::open(local.clone())?.handle(request("read", "slot", vec![]))?, [7]);
+            assert!(transfer(&backup, &local, Transfer::ReplaceDamaged).is_err());
+        }
+        Ok(())
+    }
     #[test]
     fn restore_is_atomic() {
         let d = tempfile::tempdir().unwrap();

@@ -616,19 +616,19 @@ fn start(mut session: Session, path: &Path, expected: Option<&str>, share: bool,
     let p = settings.active();
     p.reset_day();
     ensure!(p.can_play(&session.manifest), "profile restricted");
-    let trusted = share && p.changed(&session.manifest.id, &session.digest);
-    if !bench.dev_saves && !(bench.watch && p.changed(&session.manifest.id, &session.digest)) {
-        p.launch(&session.manifest.id, &session.digest, share);
-        settings.save(root)?;
+    let changed = p.changed(&session.manifest.id, &session.digest);
+    if !bench.dev_saves && !(bench.watch && changed) {
+        if share && changed {
+            settings.approve_shared(root, &session.manifest.id, &session.digest)?;
+        } else {
+            p.launch(&session.manifest.id, &session.digest, false);
+            settings.save(root)?;
+        }
     }
     let mut launch = settings.launch_options();
     launch.share = ui.gpu.map(|g| g.uuid);
     launch.layout = crate::input::layout();
     let store = settings.play_store(root, &session.digest, &session.manifest.id, bench.dev_saves);
-    // A build newly given the earlier saves could replace them: they can be brought back.
-    if trusted && let Err(e) = crate::saves::keep(&store) {
-        eprintln!("zeus2: the earlier saves were not kept: {e:#}")
-    }
     session.start(store, launch)?;
     ui.forget();
     let (start, path, pixels) = (Instant::now(), path.into(), (0, 0, vec![]));
@@ -1191,6 +1191,7 @@ pub fn run(cart: Option<PathBuf>, mut roots: Vec<PathBuf>, script: Option<String
     let finish = player.take().map(|p| p.finish(&mut settings, &root, &ui, &bench, report, "quit"));
     input.silence();
     drop(desktop);
+    menu.finish_saves();
     run?;
     finish.transpose()?;
     settings.save(&root)
