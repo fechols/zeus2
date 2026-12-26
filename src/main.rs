@@ -182,10 +182,9 @@ fn execute(opts: Options, report: &mut serde_json::Value) -> Result<()> {
         None => data_dir()?,
     };
     std::fs::create_dir_all(&root)?;
-    // One console to a library: two would each count the day's play time
-    // from the start and write over each other's settings. (Held until the
-    // process ends. A developer's run with saves of its own is no console.)
-    let _one = if opts.headless || opts.dev_saves { None } else { Some(only(&root)?) };
+    // Every mode writes library.json.zst, even headless runs and developers
+    // with their own saves: play time still belongs to the same profile.
+    let _one = only(&root)?;
     let _ = sandbox::CACHE.set(root.join("cache"));
     sandbox::tidy();
     let settings = library::Settings::load(&root)?;
@@ -202,8 +201,7 @@ fn only(root: &std::path::Path) -> Result<std::fs::File> {
     match file.try_lock() {
         Ok(()) => Ok(file),
         Err(std::fs::TryLockError::WouldBlock) => bail!("Zeus 2 is already running. Close it first, or switch to its window."),
-        // A filesystem with no locks (some network shares) is no reason not to play.
-        Err(std::fs::TryLockError::Error(_)) => Ok(file),
+        Err(std::fs::TryLockError::Error(e)) => Err(e).with_context(|| format!("cannot lock the library in {}", root.display())),
     }
 }
 /// The `n`th percentile of sorted `v`, or 0 of none.
