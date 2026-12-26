@@ -923,15 +923,17 @@ pub fn run(cart: Option<PathBuf>, mut roots: Vec<PathBuf>, script: Option<String
         }
         buttons = bits;
         keys.0 |= fresh & 0xf23f;
+        // The on-screen keyboard uses controller buttons only. A short Start
+        // is known on release, once it cannot turn into a pause gesture.
+        let mut pad = Keys(fresh & 0xf03f);
         if let Some(p) = &mut player {
-            let playing = p.paused.is_none() && !p.typing();
-            toggled |= p.gestures.poll(&pads, now, playing);
+            toggled |= p.gestures.poll(&pads, now, p.paused.is_none());
+            if p.typing() && p.gestures.keyboard_start() {
+                pad.0 |= draw::START;
+            }
             // In the menu Start is the way back to the game, as it was the way in.
             toggled |= p.paused.is_some() && fresh & draw::START != 0 && bits & 1 << 8 == 0;
         }
-        // The on-screen keyboard is the controller's (and the pointer's): a
-        // real keyboard's own keys go to the game.
-        let mut pad = Keys(fresh & 0xf03f);
         if let Some((steps, due)) = &mut script
             && now >= *due
         {

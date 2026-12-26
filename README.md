@@ -104,7 +104,9 @@ The hints at the bottom of the shelf name the buttons of the controller last use
 
 **Fullscreen** switches the display to 1920 × 1080 where it has that mode. **Fullscreen windowed** keeps the desktop's resolution and scales the game to fit, with black bars where the shapes differ. Choose it on ultrawide, 1440p and 4K displays. F11 and Alt+Enter return to whichever of the two you used last.
 
-Press Back twice on the first shelf tab to close Zeus 2. Shelf hints use the button names of the controller in use. A screenshot taken during play shows where it was saved. If Zeus 2 cannot start, or a game opened directly stops with a fault, the reason is shown on screen.
+To exit, press Back on the first shelf tab or choose **Close Zeus**. Select **Close Zeus** in the confirmation dialog to exit. Back cancels. Closing the window from the operating system still exits directly.
+
+If Zeus 2 cannot start, or a game opened directly stops with a fault, the reason is shown on screen.
 
 Controller features vary by model, connection and operating system. The player reads motion data from the first connected controller that supports each requested sensor.
 
@@ -112,7 +114,7 @@ Controller features vary by model, connection and operating system. The player r
 
 **Family controls.** A PIN of 4 to 12 digits locks the age and daily time limits. It is typed twice when set, and after five wrong tries each further try waits, from 30 seconds up to an hour. With a PIN set, the shelf still lets a player switch to any profile that is no less restricted than the current one. Setting the clock back does not start a new day. These controls are for children using the console, not a barrier against someone who can reach its files: deleting or replacing the data folder, or starting Zeus 2 with another `--data` folder, removes them. Use a separate operating system account if that matters.
 
-Only one Zeus 2 runs on a library at a time. A second one says so and exits.
+Only one Zeus 2 runs on a library at a time, including headless and developer sessions. Use separate `--data` folders to run them in parallel. The data folder must support file locking.
 
 **Updating a game?** If the file changes, Zeus 2 offers new saves, sharing or cancellation. Share only with builds you trust. A game with access to existing saves can replace them. Removing a profile leaves its save files on disk and keeps other players' local saves and removable backups in place.
 
@@ -120,7 +122,9 @@ Only one Zeus 2 runs on a library at a time. A second one says so and exits.
 
 Each named save file has its own Zstd checksum. Reading a damaged file stops that run. Other slots remain available. Open game details with F2 or Y and select the backup drive. Backing up, restoring and deleting each ask first, and name the day of the copy they would replace: a drive that has been in another console may hold that console's saves of the same game. **Restore saves** replaces the entire set only after every file verifies. If a backup contains a damaged file, confirm **Recover healthy saves** separately. This copies verified files over matching local files and keeps unrelated files and local copies of damaged slots. Recovery needs an intact backup catalog and enough room within the save quota.
 
-Zeus keeps one earlier copy of a game's saves on the console before **Restore saves**, **Recover healthy saves** or **Delete** changes them, and before a new build first shares them. **Bring back previous saves** in game details swaps that copy back in. Only the most recent copy is kept.
+Zeus keeps one earlier copy of a game's saves on the console before **Restore saves**, **Recover healthy saves** or **Delete** changes them, and before a new build first shares them. **Bring back previous saves** in game details restores that copy once.
+
+If Zeus cannot keep that copy, it stops the operation. If the local saves are damaged, **Restore saves** offers a separate confirmation to replace them with a verified backup. This replacement cannot be undone.
 
 <details>
 <summary>Data folders and language support</summary>

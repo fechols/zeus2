@@ -77,6 +77,7 @@ impl Osk {
         let chosen = grid(ui, k, &mut self.index, &keys, Self::COLS, place.1 + 16., size);
         // The left face button erases, as it does on a console.
         let typed = match chosen.map(|i| keys[i].as_str()) {
+            _ if k.on(START) => Some(Typed::Enter),
             _ if k.on(SEARCH) => Some(Typed::Erase),
             Some("‹×") => Some(Typed::Erase),
             Some("OK") => Some(Typed::Enter),
@@ -542,7 +543,8 @@ impl Menu {
         ui.plate(close, 20., w, 36., false);
         ui.text(&t["close"], close + 14., 27., 16., WHITE);
         if ui.hit(close, 20., w, 36.) {
-            action = Some(Action::Exit)
+            self.ask(Pending::Exit, "Zeus 2".into(), &t["close"]);
+            return None;
         }
         let w = ui.width(&s.player().name, 16.);
         if close - 16. - w > (if dy > 0. { brand } else { x }) {
@@ -576,7 +578,7 @@ impl Menu {
             }
             self.nav.y += 10.;
             if self.nav.press(ui, &t["close"]) {
-                action = Some(Action::Exit)
+                self.ask(Pending::Exit, "Zeus 2".into(), &t["close"]);
             }
             self.nav.end(ui);
             return action;

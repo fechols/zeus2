@@ -129,6 +129,28 @@ expect '"mono": true' "$out/settings.json"
 expect '"vibration": false' "$out/settings.json"
 echo "Console accessibility settings passed"
 
+# Getting back to the shelf by canceling a close must work for every
+# in-app exit, and accepting the dialog must actually stop the script.
+mkdir -p "$out/empty"
+check_close() {
+    "$bin/zeus2" --copy --games "$out/empty" --data "$out/close" \
+        --shell-script "wait:300 $1 ok shot:$2 $1 back shot:${2}_back $1 down ok shot:unexpected" \
+        >"$report" 2>"$log" || fail "$2"
+    for name in "$2" "${2}_back"; do
+        test -s "$out/close/shots/$name.png" || fail "cancel $name"
+    done
+    test ! -e "$out/close/shots/unexpected.png" || fail "confirm $2"
+}
+check_close back shelf
+check_close click:1220,36 close_button
+# Up from the first row wraps to Close. Cancel leaves that row selected.
+"$bin/zeus2" --copy --games "$out/empty" --data "$out/close" \
+    --shell-script "wait:300 lb up ok back shot:settings ok down ok shot:unexpected" \
+    >"$report" 2>"$log" || fail "settings close"
+test -s "$out/close/shots/settings.png" || fail "cancel settings close"
+test ! -e "$out/close/shots/unexpected.png" || fail "confirm settings close"
+echo "In-app exit confirmations passed"
+
 # Build, play, break and mend a project with the development script. The
 # player it starts is this one, with no window and an end.
 wrap="$out/wrap"

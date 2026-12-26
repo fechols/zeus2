@@ -64,6 +64,15 @@ impl Gestures {
         toggle
     }
 
+    /// Consume all reserved taps while typing, even on simultaneous pads.
+    pub fn keyboard_start(&mut self) -> bool {
+        let mut accept = false;
+        for pad in &mut self.0 {
+            accept |= std::mem::take(&mut pad.taps) & START != 0;
+        }
+        accept
+    }
+
     pub fn progress(&self) -> f32 {
         self.0
             .iter()
@@ -147,6 +156,27 @@ mod tests {
         assert_eq!(taps[112 + 9 * 16], 1);
         assert_eq!(taps[GAMEPAD_BYTES + 112 + 8 * 16], 1);
         assert_eq!(g.frame(&zero), zero);
+    }
+
+    #[test]
+    fn keyboard_accepts_only_a_short_start_once() {
+        let t = Instant::now();
+        let zero = sample(0, 0);
+        let mut g = Gestures::default();
+        g.poll(&zero, t, true);
+        assert!(!g.poll(&sample(START, START), t, true));
+        assert!(!g.keyboard_start());
+        assert!(!g.poll(&zero, t, true));
+        assert!(g.keyboard_start());
+        assert!(!g.keyboard_start());
+        assert_eq!(g.frame(&zero), zero);
+        for buttons in [START, START | SELECT] {
+            g.poll(&zero, t, true);
+            let toggle = g.poll(&sample(buttons, 0), t, true);
+            assert!(toggle || g.poll(&sample(buttons, 0), t + HOLD, true));
+            g.poll(&zero, t + HOLD, true);
+            assert!(!g.keyboard_start());
+        }
     }
 
     #[test]
