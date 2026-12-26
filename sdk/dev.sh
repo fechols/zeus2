@@ -2,13 +2,17 @@
 # Build, pack and play a game, and again whenever a file of it is saved.
 # Run in a POSIX shell with GNU find (Git Bash on Windows).
 #   sdk/dev.sh mygame [extra sources or compiler flags ...]
-# ZEUS_BIN is where zeus2 and zeus-cart are, by default target/release.
+# ZEUS_BIN overrides the packaged tools or the source tree's target/release.
 set -eu
 here=$(cd "${0%/*}" && pwd)
 project=${1:?usage: sdk/dev.sh PROJECT [compiler arguments ...]}
 shift
 project=$(cd "$project" && pwd)
 bin=${ZEUS_BIN:-${CARGO_TARGET_DIR:-$here/../target}/release}
+if [ -z "${ZEUS_BIN:-}" ] && [ -z "${CARGO_TARGET_DIR:-}" ] &&
+    [ -x "$here/../zeus-cart" ] && [ -x "$here/../zeus2" ]; then
+    bin=$here/..
+fi
 out=$project/.zeus
 for tool in zeus-cart zeus2; do
     [ -x "$bin/$tool" ] || { echo "Missing $bin/$tool. Build the player and zeus-cart as described in README.md." >&2; exit 1; }

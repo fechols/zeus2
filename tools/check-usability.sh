@@ -153,11 +153,13 @@ echo "In-app exit confirmations passed"
 
 # Build, play, break and mend a project with the development script. The
 # player it starts is this one, with no window and an end.
-wrap="$out/wrap"
-mkdir -p "$wrap"
+wrap="$out/Developer Kit"
+mkdir -p "$wrap/sdk"
 printf '#!/bin/sh\nexec "%s/zeus-cart" "$@"\n' "$bin" >"$wrap/zeus-cart"
 printf '#!/bin/sh\nexec "%s/zeus2" "$@" --copy --shell-script wait:9000\n' "$bin" >"$wrap/zeus2"
 chmod +x "$wrap"/*
+# Match the packaged layout, with the tools beside the SDK.
+cp -R sdk/build.sh sdk/dev.sh sdk/include sdk/lib "$wrap/sdk/"
 edit() {
     sed "s/BUILD/$1/g" tools/usability.c >"$project/main.c"
 }
@@ -180,7 +182,7 @@ rm -rf "$project/.zeus"
 ) &
 editor=$!
 trap 'kill "$editor" 2>/dev/null || true; rm -rf "$out"' EXIT
-ZEUS_BIN="$wrap" timeout 60 sh sdk/dev.sh "$project" -Itools >"$report" 2>"$log" || fail "sdk/dev.sh"
+ZEUS_BIN= CARGO_TARGET_DIR= timeout 60 sh "$wrap/sdk/dev.sh" "$project" -Itools >"$report" 2>"$log" || fail "packaged sdk/dev.sh"
 wait "$editor" || fail "the development script did not see the edit"
 trap 'rm -rf "$out"' EXIT
 expect 'Build failed'

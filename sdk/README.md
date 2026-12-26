@@ -19,7 +19,9 @@ zeus-cart new mygame
 sh sdk/dev.sh mygame
 ```
 
-`sdk/dev.sh` builds and packs the project, starts it with `--watch --dev-saves` and rebuilds whenever you save a file in the project or the SDK. A build that fails leaves the previous cartridge running. It looks for `main.c`, `main.cpp`, `main.cc` or `main.cxx`, passes any further arguments to the compiler (`sh sdk/dev.sh mygame mygame/world.c -g`) and keeps its cartridge and data in `mygame/.zeus`. It expects `zeus2` and `zeus-cart` in `target/release`. Set `ZEUS_BIN` if they are elsewhere. It needs GNU `find`, which Git Bash includes.
+`sdk/dev.sh` builds and packs the project, starts it with `--watch --dev-saves` and rebuilds whenever you save a file in the project or the SDK. A build that fails leaves the previous cartridge running. It looks for `main.c`, `main.cpp`, `main.cc` or `main.cxx`, passes any further arguments to the compiler (`sh sdk/dev.sh mygame mygame/world.c -g`) and keeps its cartridge and data in `mygame/.zeus`. It needs GNU `find`, which Git Bash includes.
+
+Keep `zeus2` and `zeus-cart` together beside the packaged `sdk` folder. In a source checkout the script uses `target/release`. Set `ZEUS_BIN` to choose the folder explicitly. It takes precedence over `$CARGO_TARGET_DIR/release` and both default locations.
 
 The same steps by hand:
 
