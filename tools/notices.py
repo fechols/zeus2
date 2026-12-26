@@ -3,9 +3,8 @@ package that is compiled into the executable, with its text.
 
     python tools/notices.py --target x86_64-pc-windows-msvc -o THIRD-PARTY.txt
 
-Reads only what Cargo has already downloaded. A package with no licence
-text in its source is listed with its declared licence, and named at the
-end of the run so that a release is not made without looking at it."""
+Uses only local sources. Packages without licence text are listed with
+their declared licence and named at the end for review."""
 import argparse
 import json
 from pathlib import Path
@@ -14,10 +13,23 @@ import subprocess
 import sys
 
 ROOT = Path(__file__).resolve().parents[1]
+APACHE = ROOT / "vendor/spirv-tools/LICENSE"
+# These published crates leave licence files at the workspace root. Use the
+# exact revisions in .cargo_vcs_info.json. The last two Apache texts match
+# SPIRV-Tools after the same whitespace normalization used by hold().
+WORKSPACE_TEXTS = {
+    # https://github.com/RustAudio/dasp/tree/97c3bb9b2363c0b46ac1633858bf1054fd02a980
+    "dasp_sample 0.11.0": [ROOT / "assets/dasp_sample-LICENSE-MIT.txt",
+                           ROOT / "assets/dasp_sample-LICENSE-APACHE.txt", APACHE],
+    # https://github.com/aclysma/profiling/tree/8271551172eb6fa4cba47369aedd93790c623df9
+    "profiling 1.0.18": [ROOT / "assets/profiling-LICENSE-MIT.txt", APACHE],
+    # https://github.com/gfx-rs/rspirv/tree/8afc3d0ac8e158128cd1410bb2e4b4c26ab11bb4
+    "spirv 0.4.0+sdk-1.4.341.0": [APACHE],
+}
 # Compiled in from source that is not a Cargo package's own.
 NATIVE = [
     ("SDL 3 (built by sdl3-sys)", "Zlib", None),
-    ("SPIRV-Tools", "Apache-2.0", ROOT / "vendor/spirv-tools/LICENSE"),
+    ("SPIRV-Tools", "Apache-2.0", APACHE),
     ("SPIRV-Headers", "MIT", ROOT / "vendor/spirv-headers/LICENSE"),
     ("Noto Sans", "OFL-1.1", ROOT / "assets/NotoSans-OFL.txt"),
     ("web-audio-api 1.8.0 (vendor/web-audio-api)", "MIT", ROOT / "vendor/web-audio-api/LICENSE"),
@@ -106,7 +118,7 @@ def write(package, target, out, cargo=("cargo",), *, upx=None):
     for p in packages:
         name, licence = f"{p['name']} {p['version']}", p.get("license") or "see its licence file"
         lines.append(f"  {name}  ({licence})  {p.get('repository') or ''}".rstrip())
-        files = texts(Path(p["manifest_path"]).parent)
+        files = texts(Path(p["manifest_path"]).parent) or WORKSPACE_TEXTS.get(name, [])
         if not files:
             bare.append(f"{name} ({licence})")
         for f in files:
@@ -122,12 +134,15 @@ def main():
     args = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     args.add_argument("--package", default="zeus2")
     args.add_argument("--target", required=True)
+    args.add_argument("--require-text", action="store_true", help="fail if a licence needs review")
     args.add_argument("-o", "--out", default="THIRD-PARTY.txt")
     o = args.parse_args()
     count, bare = write(o.package, o.target, o.out)
     print(f"{o.out}: {count} packages")
     for name in bare:
         print("  no licence text in its source:", name, file=sys.stderr)
+    if o.require_text and bare:
+        sys.exit(1)
 
 
 if __name__ == "__main__":

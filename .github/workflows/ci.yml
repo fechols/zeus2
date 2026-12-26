@@ -40,8 +40,8 @@ jobs:
         run: |
           target="$(rustc -vV | sed -n 's/^host: //p')"
           if [ "$RUNNER_OS" = Windows ]; then py=python; else py=python3; fi
-          "$py" tools/notices.py --target "$target" -o THIRD-PARTY.txt
-          "$py" tools/notices.py --target "$target" --package zeus-cart -o THIRD-PARTY-zeus-cart.txt
+          "$py" tools/notices.py --require-text --target "$target" -o THIRD-PARTY.txt
+          "$py" tools/notices.py --require-text --target "$target" --package zeus-cart -o THIRD-PARTY-zeus-cart.txt
           # These dependencies belong to the packer, not the cartridge reader.
           for package in walkdir memmap2 tempfile; do
             grep -q "^  $package " THIRD-PARTY-zeus-cart.txt
