@@ -62,13 +62,13 @@ Zeus 2 is a **retro game console for Windows, Linux and Raspberry Pi 5**. Each g
 
 | Platform | CPU target | Packed player |
 | --- | --- | ---: |
-| Windows | x86-64-v3 | **5.32 MB** |
-| Linux | x86-64-v3 | **4.99 MB** |
-| Raspberry Pi 5 | Cortex-A76, 64-bit Linux | **4.75 MB** |
+| Windows | x86-64-v3 | **5.33 MB** |
+| Linux | x86-64-v3 | **5.00 MB** |
+| Raspberry Pi 5 | Cortex-A76, 64-bit Linux | **4.76 MB** |
 
 All three builds require a **Vulkan 1.3 driver** and include SDL3. The Windows and Linux players need a processor with AVX2, FMA and BMI2 (x86-64-v3: Intel Haswell or AMD Excavator and later); on an older one Zeus 2 says so and exits. The standalone Windows executable also includes the C runtime. Linux and Pi 5 use the system C and C++ runtimes (`libstdc++.so.6`).
 
-Sizes are in decimal MB for the [measured builds](MEASUREMENTS.md) from `3e635b0`. The player unpacks itself in memory at launch. On the Pi 5 this adds about **59 ms per process**, once for the console and again for each game worker.
+Sizes are in decimal MB for the [measured builds](MEASUREMENTS.md) from `1429f1e`. The player unpacks itself in memory at launch. On the earlier Pi 5 build at `3e635b0`, this added about **59 ms per process**, once for the console and again for each game worker.
 
 <p align="center">
   <strong>No cloud. No subscriptions. No networking. Just games.</strong><br>
@@ -96,11 +96,11 @@ zeus2 game.zcart
 | Search | F3 or X |
 | Retry a library scan | F5 or select the retry button |
 | Toggle fullscreen | F11 or Alt+Enter |
-| Save a screenshot | F12 (the game shows where it was saved) |
+| Save a screenshot | F12 on the shelf or in a game |
 | Close Zeus 2 | Back on the first shelf tab, then confirm |
 | On-screen keyboard | The left face button erases and Start accepts |
 
-The hints at the bottom of the shelf name the buttons of the controller last used (Xbox, PlayStation or Nintendo), or the keys.
+The hints at the bottom of the shelf name the buttons of the controller last used (Xbox, PlayStation or Nintendo), or the keys. A game without cover art gets a pixel-art cartridge based on its ID. It keeps the same design across updates and language changes.
 
 **Fullscreen** switches the display to 1920 × 1080 where it has that mode. **Fullscreen windowed** keeps the desktop's resolution and scales the game to fit, with black bars where the shapes differ. Choose it on ultrawide, 1440p and 4K displays. F11 and Alt+Enter return to whichever of the two you used last.
 
@@ -192,7 +192,7 @@ sh tools/check-examples.sh
 sh tools/check-usability.sh
 ```
 
-[CI](.github/workflows/ci.yml) runs the workspace tests on Windows and Linux for every push. It also packs the checks-profile player and isolation test, checks the player version and runs the sandboxed worker.
+[CI](.github/workflows/ci.yml) runs the workspace tests on Windows and Linux for every push. It also packs the checks-profile player and isolation test, checks the player version, runs the sandboxed worker and checks the player and packer notices for missing licence texts.
 
 The example checks exercise the actual worker, verify graphics and audio output, and use temporary profiles. The usability checks include updating a game, saving during shutdown and reopening the on-screen keyboard. The Python checks use system libzstd as an independent reader and writer. They use `libzstd.so.1` on Linux or Git for Windows' `mingw64/bin/libzstd.dll`. Set `ZEUS_LIBZSTD` to override the library path. For cross-builds, copy the generated cartridges and both `tools/check-player.py` and `tools/checked_zstd.py` to the target and run `python3 tools/check-player.py ./zeus2 path/to/carts`.
 
@@ -241,4 +241,4 @@ Each candidate warms up once. Five measured rounds rotate the order. The script 
 
 ## Licence
 
-Zeus 2 uses the [MIT licence](LICENSE). The executable also contains other people's work: SDL 3, SPIRV-Tools, Opus, Noto Sans and some 200 Rust packages, most under MIT or Apache-2.0 and the Symphonia FLAC and Vorbis decoders under MPL-2.0. `python tools/build.py --out DIR` writes their licences and notices to `THIRD-PARTY.txt` beside the executable. For packed players this includes the [UPX stub licence and special exception](https://github.com/upx/upx/blob/v5.3.1/LICENSE). Give the matching notices, [LICENSE](LICENSE) and [the SIL Open Font License](assets/NotoSans-OFL.txt) with every copy of Zeus 2.
+Zeus 2 uses the [MIT licence](LICENSE). It includes SDL 3, SPIRV-Tools, Opus, Noto Sans and some 200 Rust packages, most under MIT or Apache-2.0 and the Symphonia FLAC and Vorbis decoders under MPL-2.0. `python tools/build.py --out DIR` writes their licences and notices to `THIRD-PARTY.txt` beside the executable. For packed players this includes the [UPX stub licence and special exception](https://github.com/upx/upx/blob/v5.3.1/LICENSE). Give the matching notices, [LICENSE](LICENSE) and [the SIL Open Font License](assets/NotoSans-OFL.txt) with every copy of Zeus 2. The `--cart` build stages the SDK and the packer's separate `THIRD-PARTY-zeus-cart.txt`. Keep that file with the packer.

@@ -1,5 +1,30 @@
 # Zeus 2 release measurements
 
+## Release review, December 26, 2026
+
+The [release review](RELEASE_REVIEW.md) lists the fixes and remaining hardware checks. The baseline is `ad8f308`. The candidate at `1429f1e` includes the changes through `803e329` as well as the review fixes. Both players were built with `-Os` and packed with the same UPX 5.3.1 settings described below. Each unpacked copy matched its original byte for byte.
+
+| Target | Baseline packed bytes | Candidate packed bytes | Candidate linked bytes | Packer bytes |
+| --- | ---: | ---: | ---: | ---: |
+| Windows x86-64-v3 | 5,316,608 | **5,334,016** | 14,026,240 | 3,260,928 |
+| Linux x86-64-v3 | 4,982,244 | **4,999,740** | 12,154,032 | 2,203,256 |
+| Linux AArch64, Cortex-A76 cross-build | 4,750,408 | **4,764,092** | 11,294,696 | 2,143,696 |
+
+The linked Windows player leaves 15,973,760 bytes under the 30,000,000-byte limit. ARM64 staging used a local sysroot. The Pi 5 timings in the following sections belong to older binaries.
+
+### Packed player comparison
+
+Each cell shows the baseline followed by the candidate in milliseconds. The [benchmark script](tools/benchmark.py) warmed up each player once, then alternated order over five measured pairs. Each statistic is the median of five runs. Elapsed time comes from the player. Wall time includes process launch and shutdown.
+
+| Host | Startup | Elapsed | Wall | Frame p50 | Frame p95 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Windows, RTX 5080 | 454 → 446 | 914 → 913 | 1,105.56 → 1,091.20 | 3.040 → 3.048 | 3.457 → 3.479 |
+| Ubuntu 22.04 under WSL, llvmpipe | 317 → 315 | 7,815 → 7,812 | 7,899.08 → 7,892.19 | 62.618 → 62.619 | 67.799 → 68.387 |
+
+Both hosts used the same Stress cartridge, SHA-256 `ae75e0a066d454b16134c39ee49b547f200cc91c513ebb05a7148b59ab61ce24`. The runs used `--headless --frames 120 --fixed-step 16.666667 --dev-saves` with private data folders. Each host matched the baseline's first and final images. All runs presented 120 frames, produced audio and reported zero game errors or undeclared pipelines. Median elapsed times differed by less than 0.2% and both frame p95 values rose by less than 1%. WSL used software rendering, and some desktop checks ran concurrently. These short runs do not establish a performance improvement.
+
+An earlier unpacked comparison before the UPX and localization changes used variable frame times. On Windows, elapsed time went from 1,360 to 1,451 ms during concurrent checks and from 822 to 814 ms in a quieter repeat. WSL went from 11,537 to 11,514 ms. The change in direction on Windows illustrates the sensitivity to background load. Use the packed comparison above for this candidate.
+
 ## UPX release players, December 26, 2026
 
 All three players use **UPX 5.3.1 `--nrv2d -8 --no-filter`**. On the 2 GB Pi 5, level 8 saves **1,449,348 bytes** over the fastest setting for **4.95 ms** more per launch. The builds used the `-Os` player sources at `3e635b0`. Windows also uses `--exact` to retain the original PE layout.

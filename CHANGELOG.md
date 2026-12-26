@@ -8,12 +8,16 @@ What changed since the last development build:
 
 ### For players
 
-- Closing Zeus 2, removing a player and backing up, restoring, recovering or deleting saves each ask first. A backup or restore names the day of the copy it replaces.
+- Every in-app Close command asks first, with Cancel selected. Back cancels. Closing the window from the operating system skips this prompt.
+- Removing a player and backing up, restoring, recovering or deleting saves each ask first. A backup or restore names the day of the copy it replaces.
 - A wrong PIN says so. A new PIN is 4 to 12 digits and typed twice; after five wrong tries each further try waits, from 30 seconds to an hour.
 - With a PIN set, the shelf still lets a player switch to a profile that is no less restricted.
 - Button hints name the buttons of the controller in use (Xbox, PlayStation, Nintendo) or the keys.
 - "Fullscreen windowed" keeps the desktop's resolution and scales the game to fit. F11 and Alt+Enter switch between a window and whichever fullscreen was used last.
-- Saves that a delete, restore or recovery replaced can be brought back once. A game that stops says why.
+- Delete, restore, recovery and sharing with a new build stop if Zeus cannot keep an undo copy. A verified backup can replace damaged local saves after a separate confirmation.
+- Zeus checks for a missing drive or a changed backup before it starts copying. Closing the window waits for a save operation already in progress.
+- Games without cover art have individual pixel-art cartridges. Changing tabs or searching starts at the top of the results.
+- A game that stops says why. Zeus keeps its last five game reports and leaves other files in the reports folder alone.
 - Sound files are FLAC, Vorbis or Opus only.
 - A screenshot says where it was saved. When the day's play time ends the shelf says so, and covers stay visible.
 - A new console starts in the system's language. Start returns from the pause menu to the game. The mouse pointer hides until the mouse moves. On the on-screen keyboard the left face button erases, Start accepts, and up and down stay in their column.
@@ -35,7 +39,7 @@ What changed since the last development build:
 - The GPU memory budget counts what the driver really holds, so a released texture kept alive by a view is still counted.
 - Shared pictures are limited to 4096 pixels a side and to sRGB views of the same format; a submission with one bad command buffer consumes none.
 - Windows: the game's job has no access to the clipboard, the display settings, other windows or the session's end, and profiles left by a console that did not end in order are removed at the next start.
-- Only one console runs on a library. Setting the clock back does not give a second day of play time.
+- Only one console runs on a library, including headless runs and developer sessions. Setting the clock back does not give a second day of play time.
 - A cartridge's title and descriptions are limited in length and may not contain control or direction-changing characters.
 - `random_get` fills requests of any length.
 - Raspberry Pi: compiled code is flushed from the instruction cache before it runs.
@@ -45,8 +49,9 @@ What changed since the last development build:
 - `tools/build.py --out` packs release players with UPX 5.3.1 on Windows, Linux and Pi 5. Use `--no-upx` for an unpacked copy. The SDK tool stays unpacked.
 - `zeus-cart --help` and `--version`; errors name the file; a packed cartridge is readable by everyone on Linux; `.DS_Store`, `Thumbs.db` and `desktop.ini` are not packed.
 - `sdk/build.sh` works from a path with spaces, finds the WASI SDK on macOS and arm64 hosts, and says when it is missing.
+- `sdk/dev.sh` finds both executables beside the packaged SDK. A failed build keeps the last working game running.
 - `zeus2 --version` and `--help`.
-- `tools/build.py --out` writes `THIRD-PARTY.txt` with the licences of everything compiled in, and with `--cart` stages the SDK.
+- `tools/build.py --out` writes `THIRD-PARTY.txt` for the player. With `--cart` it stages the SDK and `THIRD-PARTY-zeus-cart.txt`, including the packer's optional dependencies.
 - Render pipelines with pipeline constants are refused, as compute pipelines were.
 - `wgpuTextureGetFormat`, `wgpuTextureGetDimension`, `wgpuTextureGetUsage` and `wgpuBufferGetUsage` answer.
 - An AudioParam released by the game and asked for again is a new handle, not the stale one.
