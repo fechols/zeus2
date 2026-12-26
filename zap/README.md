@@ -1,0 +1,57 @@
+# Zap
+
+Zap validates and compiles a wasm32 module before play. It uses `wasmparser` and its own machine code emitters, linker and runtime. Zeus 2 targets Windows and Linux on x86-64-v3 and Linux on the Pi 5's Cortex-A76.
+
+## Embedding
+
+Use the workspace copy in `zap` as a path dependency. Use a release build for the compiler itself. The following host accepts a module with an imported memory and a `zeus.cpu` function. Adapt the import names and signatures to the guest.
+
+```rust
+use zap::{Engine, Instance, Linker, SharedMemory};
+
+fn load(engine: &Engine, wasm: &[u8], cpu: u32) -> zap::Result<Instance<u32>> {
+    let module = engine.compile(wasm)?;
+    let mut linker = Linker::<u32>::new();
+    if module.memory_import().is_some() {
+        linker.memory(SharedMemory::for_type(module.memory_type().unwrap())?);
+    }
+    linker.func_wrap("zeus", "cpu", |caller, (): ()| Ok(*caller.data));
+    linker.instantiate(&module, cpu)
+}
+```
+
+Create one `Engine::new(Default::default())?` and keep its worker pool alive. Call `instance.call::<_, ()>("_start", ())?` for an SDK command module. Instantiation runs the Wasm start section if present. The exported `_start` is a separate guest entry point. The [crate example](src/lib.rs) is tested with `cargo test`.
+
+- `compile_with_progress` runs a callback on the calling thread after each batch. Return `false` to cancel. Call it from a loader thread if the main thread draws the loading screen. Use `CompileStats::body_bytes` for progress and `mb_per_sec()` for throughput.
+- To run several guest CPUs, compile once, bind a clone of the same `SharedMemory` for the imported memory and instantiate once per CPU. Each instance owns its globals, tables, stack and host state. Coordinate any repeated guest initialization in the host.
+- `Module::imports`, `memory_import`, `exports` and `export_type` describe the guest. Use `Linker::func` and `Instance::call_values` for dynamic signatures. The typed API accepts numeric and v128 scalars, tuples of up to nine values, and `()`. Host calls can access application state and checked memory through `Caller`.
+- The console host lives in [runtime](../runtime/src/lib.rs). The [SDK](../sdk/README.md) describes cartridge entry points.
+
+## Compilation and storage
+
+Functions are validated while lowering to machine instructions. The compiler reuses parser allocations, keeps frequently used locals in registers, folds integer constants and fuses some comparisons with their consumers. It emits scalar arithmetic, SIMD and atomic data operations inline, using the host CPU's available instructions. Bulk operations, allocation, thread waits, notifications and exceptions use dedicated runtime routines. Calls use an indexed array of resolved addresses, so large AArch64 images can call across the branch range without relinking whole modules.
+
+Workers compile independent groups of functions. One writer copies the previous group into its final memory location in Wasm order while the next group compiles. Output is deterministic across worker counts. `Config::threads` defaults to the physical core count. `working_bytes` defaults to 192 MiB and guides batching and maximum function size. It is a scheduling budget. The input, native image, module metadata, individual large code expansions and runtime memory require additional space.
+
+- **Program lifetime.** `compile` creates a private anonymous mapping and returns a ready-to-link module. The compiler reserves virtual space for 32-bit code offsets and commits only the pages it fills. The host removes write access before sharing the module. Dropping the last reference releases the mapping.
+- **Cross-compilation.** Set `Config::target` to `Target::Aarch64Linux`, `X64Linux` or `X64Windows`. A foreign image is readable for inspection but cannot be instantiated. `Module::code_range` maps a Wasm function index, including imports, into `native_code()`.
+
+## Current limits
+
+Zeus 2 supports a single wasm32 linear memory of up to 65,536 pages (4 GiB), threads, shared memory, numeric types, multi-value functions, 32-bit funcref tables, bulk operations, standard and relaxed SIMD, and exception tags with `try_table`. Imports are functions and memory. Native code uses 32-bit offsets. The per-instance value stack defaults to 16 MiB.
+
+Components, GC, tail calls, multiple memories and references crossing the host API are outside this profile. Zap is experimental and has not completed the full WebAssembly conformance suite or a sandbox security review. Zeus 2 keeps game execution in a separate, restricted process.
+
+## Development
+
+Run from the Zeus workspace root.
+
+```sh
+cargo test -p zap --locked --release
+cargo clippy -p zap --locked --release --all-targets -- -D warnings
+cargo test -p zeus-runtime --locked --release
+```
+
+Tests exercise native execution, host imports, traps, threads, tables,
+exceptions, SIMD, cancellation and deterministic compilation. The game tests also
+cover page faults, simultaneous VMs and resumed execution after a trap.

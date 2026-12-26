@@ -1,0 +1,201 @@
+//! A cartridge's shader modules: SPIR-V 1.6, which goes to the host's
+//! driver as the cartridge has it (wgpu's passthrough), never through a
+//! shader compiler. What is checked here first (`spirv`): that the module
+//! is inside the console's profile, that each binding an entry point uses
+//! is in the pipeline's layout as the kind the shader declares, that a
+//! vertex shader's inputs have attributes, and that a compute shader's
+//! workgroup is within the device's limits. Not checked, and a driver's to
+//! answer for: the module's validity, indices and texel coordinates out of
+//! range, a fragment shader's outputs against the pass's targets.
+//!
+//! One thing is changed in the words: binding numbers. wgpu's Vulkan
+//! numbers a bind group layout's entries from 0 in the order of their
+//! binding numbers, so each `Binding` decoration is given its entry's
+//! place, per pipeline layout (a module is made for each numbering it is
+//! used with, which is one for nearly every module).
+//!
+//! A pipeline with no layout of its own has the one its shaders imply
+//! (`implied`), read from the same words.
+
+use crate::abi::enums::buffer_binding_type as buffer;
+use crate::recipe;
+use crate::spirv::{self, Bound, Entry, Kind};
+pub use crate::spirv::Stage;
+use std::borrow::Cow;
+use std::collections::HashMap;
+use std::sync::Mutex;
+
+type R<T> = Result<T, String>;
+
+pub struct Shader {
+    words: Vec<u32>,
+    bound: Vec<Bound>,
+    entries: Vec<Entry>,
+    /// A module for each numbering of its bindings.
+    made: Mutex<HashMap<Vec<u32>, wgpu::ShaderModule>>,
+}
+
+fn layout_kind(b: &recipe::Binding) -> Kind {
+    if b.buffer[0] != 0 {
+        if b.buffer[0] == buffer::STORAGE || b.buffer[0] == buffer::READ_ONLY_STORAGE { Kind::Storage } else { Kind::Uniform }
+    } else if b.sampler != 0 {
+        Kind::Sampler
+    } else if b.texture[0] != 0 {
+        Kind::Texture
+    } else {
+        Kind::StorageTexture
+    }
+}
+
+/// Whether a compute shader's workgroup is within the device's limits.
+fn workgroup_within(e: &Entry, limits: &wgpu::Limits) -> R<()> {
+    let [x, y, z] = e.workgroup_size;
+    let most = [limits.max_compute_workgroup_size_x, limits.max_compute_workgroup_size_y, limits.max_compute_workgroup_size_z];
+    if x > most[0] || y > most[1] || z > most[2] || x == 0 || y == 0 || z == 0 {
+        return Err(format!("the compute shader's workgroup is {x}x{y}x{z}, and the GPU's largest is {}x{}x{}", most[0], most[1], most[2]));
+    }
+    let invocations = u64::from(x) * u64::from(y) * u64::from(z);
+    if invocations > u64::from(limits.max_compute_invocations_per_workgroup) {
+        return Err(format!("the compute shader's workgroup has {invocations} invocations, and the GPU's most is {}", limits.max_compute_invocations_per_workgroup));
+    }
+    if e.workgroup_bytes > u64::from(limits.max_compute_workgroup_storage_size) {
+        return Err(format!("the compute shader uses {} bytes of workgroup memory, and the GPU's most is {}", e.workgroup_bytes, limits.max_compute_workgroup_storage_size));
+    }
+    Ok(())
+}
+
+/// The layout a pipeline's stages imply (WebGPU's `layout: auto`): the
+/// bindings each stage's entry point uses, visible to the stages that use
+/// them. An error for what the shaders do not say enough of.
+pub fn implied(stages: &[(&Shader, Stage, Option<&str>)], max_groups: u32) -> R<recipe::Layout> {
+    let mut groups: Vec<Option<Vec<recipe::Binding>>> = Vec::new();
+    for &(shader, stage, name) in stages {
+        let e = shader.entry(stage, name)?;
+        if e.immediates {
+            return Err("the shader uses immediates, whose size a pipeline's layout says: give the pipeline a layout".into());
+        }
+        let visibility = match stage {
+            Stage::Vertex => crate::abi::flags::shader_stage::VERTEX,
+            Stage::Fragment => crate::abi::flags::shader_stage::FRAGMENT,
+            Stage::Compute => crate::abi::flags::shader_stage::COMPUTE,
+        };
+        for b in shader.bound.iter().filter(|b| e.uses.contains(&b.var)) {
+            if b.group >= max_groups {
+                return Err(format!("the shader's binding {} is of group {}, and a pipeline has {max_groups} groups", b.binding, b.group));
+            }
+            let entry = b.auto.clone()?;
+            if groups.len() <= b.group as usize {
+                groups.resize(b.group as usize + 1, Some(Vec::new()));
+            }
+            let group = groups[b.group as usize].as_mut().unwrap();
+            match group.iter_mut().find(|have| have.binding == b.binding) {
+                Some(have) if recipe::Binding { visibility: 0, ..*have } == entry => have.visibility |= visibility,
+                Some(_) => return Err(format!("the pipeline's shaders differ on what binding {} of group {} is", b.binding, b.group)),
+                None => group.push(recipe::Binding { visibility, ..entry }),
+            }
+        }
+    }
+    Ok(recipe::Layout { groups, immediate_size: 0 })
+}
+
+/// A module for a pipeline, and its entry point's name.
+pub struct StageModule {
+    pub module: wgpu::ShaderModule,
+    pub entry: String,
+}
+
+impl Shader {
+    /// A module of SPIR-V, read and found inside the console's profile.
+    /// Nothing is made yet: a pipeline's layout says how it is numbered.
+    pub fn new(device: &wgpu::Device, words: Vec<u32>) -> R<Shader> {
+        let module = spirv::read(&words)?;
+        let mut required = wgpu::Features::empty();
+        required.set(wgpu::Features::SUBGROUP, module.subgroups);
+        required.set(wgpu::Features::CLIP_DISTANCES, module.clip_distance);
+        if !device.features().contains(required) {
+            return Err(format!("the device lacks shader features {:?}", required - device.features()));
+        }
+        Ok(Shader { words, bound: module.bound, entries: module.entries, made: Mutex::new(HashMap::new()) })
+    }
+
+    /// The module with its bindings numbered as wgpu's Vulkan numbers the
+    /// layout's.
+    fn module(&self, device: &wgpu::Device, numbers: Vec<u32>) -> wgpu::ShaderModule {
+        let mut made = self.made.lock().unwrap();
+        if let Some(m) = made.get(&numbers) {
+            return m.clone();
+        }
+        let mut words = self.words.clone();
+        for (b, &n) in self.bound.iter().zip(&numbers) {
+            words[b.at] = n;
+        }
+        let entry_points: Vec<_> =
+            self.entries.iter().map(|e| wgpu::PassthroughShaderEntryPoint { name: Cow::Owned(e.name.clone()), workgroup_size: (0, 0, 0) }).collect();
+        // SAFETY: the words are the cartridge's module, inside the
+        // console's profile, with only the numbers of Binding decorations
+        // changed; a module that is not valid is the driver's to refuse.
+        let module = unsafe {
+            device.create_shader_module_passthrough(wgpu::ShaderModuleDescriptorPassthrough {
+                label: None,
+                entry_points: Cow::Owned(entry_points),
+                spirv: Some(Cow::Owned(words)),
+                ..Default::default()
+            })
+        };
+        made.insert(numbers, module.clone());
+        module
+    }
+
+    /// The number each Binding decoration takes under a layout: its
+    /// entry's place among its group's, in the order of their binding
+    /// numbers. What the entry point uses and the layout has not, or has
+    /// as something else, is said.
+    fn numbers(&self, layout: &recipe::Layout, e: &Entry) -> R<Vec<u32>> {
+        let mut numbers = Vec::with_capacity(self.bound.len());
+        for b in &self.bound {
+            let used = e.uses.contains(&b.var);
+            let group = layout.groups.get(b.group as usize).and_then(Option::as_ref);
+            let mut sorted: Vec<&recipe::Binding> = group.map(|g| g.iter().collect()).unwrap_or_default();
+            sorted.sort_by_key(|e| e.binding);
+            match sorted.iter().position(|e| e.binding == b.binding) {
+                Some(place) => {
+                    let has = layout_kind(sorted[place]);
+                    if used && has != b.kind {
+                        return Err(format!("the shader's binding {} of group {} is {}, and the pipeline's layout has {} there", b.binding, b.group, b.kind.name(), has.name()));
+                    }
+                    numbers.push(place as u32);
+                }
+                None if used => return Err(format!("the shader uses binding {} of group {}, which the pipeline's layout does not have", b.binding, b.group)),
+                // Not used: any number past the layout's.
+                None => numbers.push((sorted.len() as u32).wrapping_add(b.binding)),
+            }
+        }
+        Ok(numbers)
+    }
+
+    /// The entry point of a stage: the one named, or the only one.
+    fn entry(&self, stage: Stage, name: Option<&str>) -> R<&Entry> {
+        let mut of_stage = self.entries.iter().filter(|e| e.stage == stage && name.is_none_or(|n| n == e.name));
+        match (of_stage.next(), of_stage.next(), name) {
+            (Some(e), None, _) => Ok(e),
+            (None, _, Some(n)) => Err(format!("the shader module has no {stage:?} entry point \"{n}\"")),
+            (None, _, None) => Err(format!("the shader module has no {stage:?} entry point")),
+            (Some(_), Some(_), _) => Err(format!("the shader module has several {stage:?} entry points: name one")),
+        }
+    }
+
+    /// The module and entry point for a stage of a pipeline with `layout`.
+    /// `attributes` are the shader locations a vertex stage is given.
+    pub fn stage(&self, device: &wgpu::Device, layout: &recipe::Layout, stage: Stage, entry: Option<&str>, attributes: Option<&[u32]>) -> R<StageModule> {
+        let e = self.entry(stage, entry)?;
+        if let Some(given) = attributes {
+            if let Some(missing) = e.inputs.iter().find(|l| !given.contains(l)) {
+                return Err(format!("the vertex shader reads location {missing}, which no vertex buffer's attributes give"));
+            }
+        }
+        if stage == Stage::Compute {
+            workgroup_within(e, &device.limits())?;
+        }
+        Ok(StageModule { module: self.module(device, self.numbers(layout, e)?), entry: e.name.clone() })
+    }
+}

@@ -1,0 +1,13 @@
+[package]
+name = "zeus-gpu"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+
+[dependencies]
+zeus-gpu-abi = { path = "../gpu-abi" }
+# Vulkan only, and no shader compiler's front end: SPIR-V goes to the driver.
+wgpu = { version = "31", default-features = false, features = ["std", "vulkan"] }
+# The same Vulkan bindings wgpu uses, for the pictures shared between processes.
+ash = "0.38"
+pollster = "0.4"

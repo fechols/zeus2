@@ -1,0 +1,106 @@
+"""Compare release builds with the same Stress cartridge on the target machine."""
+import argparse
+import json
+from pathlib import Path
+import shutil
+from statistics import median
+import subprocess
+import tempfile
+import time
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    for flag in ("s", "z", "cart", "output"):
+        parser.add_argument("--" + flag, type=Path, required=True)
+    parser.add_argument("--o2", type=Path, help="include the optional -O2 comparison")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--frames", type=int, default=120)
+    mode.add_argument("--seconds", type=int, help="measure windowed play instead of headless throughput")
+    parser.add_argument("--uncapped", action="store_true", help="disable the frame cap in temporary windowed settings")
+    parser.add_argument("--stage", type=Path, help="copy the winning executable here")
+    args = parser.parse_args()
+    if args.uncapped and not args.seconds:
+        parser.error("--uncapped requires --seconds")
+    candidates = {"s": args.s.resolve(), "z": args.z.resolve()}
+    if args.o2:
+        candidates["2"] = args.o2.resolve()
+    if args.frames < 2 or (args.seconds is not None and args.seconds <= 2):
+        parser.error("Use at least two frames or more than two seconds.")
+    samples = {opt: [] for opt in candidates}
+    results = {"samples": samples, "builds": {}}
+    if args.seconds:
+        results["seconds"] = args.seconds
+        results["uncapped"] = args.uncapped
+        options = ["--seconds", str(args.seconds)]
+        metrics = ("fps", "interval_p50_us", "interval_p95_us", "render_p50_us",
+                   "readback_p50_us", "upload_p50_us", "audio_underruns")
+        identity = ("driver", "picture", "output")
+    else:
+        results["frames"] = args.frames
+        options = ["--headless", "--frames", str(args.frames)]
+        metrics = ("startup_ms", "elapsed_ms", "frame_p50_us", "frame_p95_us")
+        identity = ("driver", "sha256", "first_image_sha256")
+    order = list(candidates)
+    results["order"] = []
+    for binary in candidates.values():
+        if binary.suffix == ".exe" and binary.stat().st_size > 30_000_000:
+            parser.error(f"{binary} exceeds 30,000,000 bytes")
+    with tempfile.TemporaryDirectory() as tmp:
+        report = Path(tmp) / "report.json"
+        if args.uncapped:
+            for opt, binary in candidates.items():
+                root = Path(tmp) / opt
+                subprocess.run([binary, args.cart.resolve(), "--headless", "--frames", "2", "--data", root],
+                               check=True, timeout=90, stdout=subprocess.DEVNULL)
+                path = root / "library.json"
+                settings = json.loads(path.read_text(encoding="utf-8"))
+                settings["console"]["fps"] = 0
+                path.write_text(json.dumps(settings), encoding="utf-8")
+        for trial in range(6):
+            results["order"].append("".join(order))
+            for opt in order:
+                report.unlink(missing_ok=True)
+                start = time.perf_counter()
+                subprocess.run([candidates[opt], args.cart.resolve(), *options,
+                                "--data", Path(tmp) / opt, "--report", report],
+                               check=True, timeout=300, stdout=subprocess.DEVNULL)
+                wall = (time.perf_counter() - start) * 1000
+                run = json.loads(report.read_text(encoding="utf-8"))
+                failed = run["errors"] or run["undeclared_pipelines"] or not run["presented"]
+                if not args.seconds:
+                    failed |= (run["presented"] != args.frames or not run["first_image_sha256"] or
+                               not run["audio_frames"] or not run["audio_peak"])
+                if failed:
+                    raise SystemExit(f"Stress run failed for -O{opt} {run}")
+                for key in identity:
+                    if results.setdefault(key, run[key]) != run[key]:
+                        raise SystemExit(f"Stress runs disagree on {key}")
+                if trial:  # exclude one warm-up per binary
+                    item = {k: run[k] for k in metrics}
+                    item["wall_ms"] = round(wall, 2)
+                    samples[opt].append(item)
+            order = order[1:] + order[:1]
+
+    for opt, runs in samples.items():
+        stats = {key: median(run[key] for run in runs) for key in runs[0]}
+        stats["bytes"] = candidates[opt].stat().st_size
+        results["builds"][opt] = stats
+        print(f"-O{opt}", stats)
+
+    def score(opt):
+        stats = results["builds"][opt]
+        return (-stats["fps"] if args.seconds else stats["elapsed_ms"], stats["bytes"])
+
+    winner = min(candidates, key=score)
+    results["winner"] = winner
+    args.output.parent.mkdir(parents=True, exist_ok=True)
+    args.output.write_text(json.dumps(results, indent=2) + "\n", encoding="utf-8")
+    if args.stage:
+        args.stage.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(candidates[winner], args.stage)
+    print(f"Selected -O{winner} on {results['driver']}")
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,148 @@
+"""Build the standalone player (or the separate developer packer)."""
+import argparse
+import os
+from pathlib import Path
+import platform
+import re
+import shutil
+import subprocess
+import sys
+
+ROOT = Path(__file__).resolve().parents[1]
+TARGETS = {
+    "windows": "x86_64-pc-windows-msvc",
+    "linux": "x86_64-unknown-linux-gnu",
+    "pi": "aarch64-unknown-linux-gnu",
+}
+LIMIT = 30_000_000
+NIGHTLY = "nightly-2026-11-09"
+
+
+def native(env, system, opt):
+    target = TARGETS[system]
+    key = target.replace("-", "_")
+    if system == "windows":
+        # Use clang-cl to select v3 precisely. Ninja avoids VS overriding CMake flags.
+        compiler = shutil.which("clang-cl")
+        if not compiler:
+            compiler = next(Path.home().glob("opt/llvm-*/*/bin/clang-cl.exe"), None)
+        if not compiler or not shutil.which("ninja"):
+            sys.exit("Install clang-cl and Ninja or put them on PATH.")
+        env["PATH"] = str(Path(compiler).parent) + os.pathsep + env["PATH"]
+        env["CC_" + key] = env["CXX_" + key] = str(compiler)
+        env["CMAKE_GENERATOR_" + key] = "Ninja"
+        flags = f"/clang:-march=x86-64-v3 /clang:-O{opt} /MT"
+    else:
+        cross = system == "pi" and platform.machine() != "aarch64"
+        prefix = "aarch64-linux-gnu-" if cross else ""
+        cc = env.setdefault("CC_" + key, prefix + "gcc")
+        env.setdefault("CXX_" + key, prefix + "g++")
+        if opt == "z" and subprocess.run(
+            [cc, "-Oz", "-x", "c", "-c", "/dev/null", "-o", "/dev/null"],
+            stderr=subprocess.DEVNULL
+        ).returncode:
+            print(f"{cc} lacks -Oz, using -Os for native dependencies", flush=True)
+            opt = "s"
+        cpu = "-mcpu=cortex-a76" if system == "pi" else "-march=x86-64-v3"
+        flags = f"-O{opt} {cpu} -ffunction-sections -fdata-sections"
+        if cross:
+            root = Path(env.get("PI_SYSROOT", Path.home() / "pi-sysroot")).resolve()
+            if not (root / "usr/include/vulkan").is_dir():
+                sys.exit("Set PI_SYSROOT to the extracted Raspberry Pi 5 sysroot.")
+            env["PI_SYSROOT"] = str(root)
+            env["AR_" + key] = prefix + "ar"
+            env["CARGO_TARGET_" + key.upper() + "_LINKER"] = cc
+            env["CARGO_TARGET_" + key.upper() + "_RUSTFLAGS"] = (
+                f"-Ctarget-cpu=cortex-a76 -Clink-arg=--sysroot={root}"
+            )
+            flags += f" --sysroot={root}"
+            env["PKG_CONFIG_ALLOW_CROSS"] = "1"
+            env["PKG_CONFIG_SYSROOT_DIR"] = str(root)
+            env["PKG_CONFIG_LIBDIR"] = (
+                f"{root}/usr/lib/aarch64-linux-gnu/pkgconfig:{root}/usr/share/pkgconfig"
+            )
+            env.pop("PKG_CONFIG_PATH", None)
+    env["ZEUS_NATIVE_OPT"] = "-O" + opt
+    env["CFLAGS_" + key] = env["CXXFLAGS_" + key] = flags
+
+
+def audit(path, system, env):
+    """Verify the shipped bytes, runtime imports and active Cargo dependencies."""
+    data = path.read_bytes()
+    if system == "windows" and len(data) > LIMIT:
+        sys.exit(f"Windows player exceeds {LIMIT:,} bytes")
+    font = (ROOT / "assets/NotoSans-Regular.ttf.zlib").read_bytes()
+    if data.count(font) != 1 or (ROOT / "assets/NotoSans-Regular.ttf").read_bytes() in data:
+        sys.exit("Expected exactly one compressed Noto Sans outline")
+
+    def output(*cmd):
+        return subprocess.check_output(cmd, env=env, text=True, errors="replace")
+
+    if system == "windows":
+        if shutil.which("dumpbin", path=env["PATH"]):
+            imports = output("dumpbin", "/dependents", path)
+        else:
+            imports = output("llvm-readobj", "--coff-imports", path)
+        libs = set(re.findall(r"[\w.-]+\.dll", imports.lower()))
+        forbidden = {"ws2_32.dll", "wsock32.dll", "wininet.dll", "winhttp.dll", "ucrtbase.dll"}
+        os_lib = Path(os.environ["SystemRoot"]) / "System32"
+        unexpected = {lib for lib in libs if lib in forbidden or
+                      lib.startswith(("sdl", "vcruntime", "msvcp", "api-ms-win-crt")) or
+                      not (lib.startswith("api-ms-win-") or (os_lib / lib).exists())}
+    else:
+        libs = set(re.findall(r"NEEDED.*?\[([^]]+)\]", output("readelf", "-d", path)))
+        unexpected = {lib for lib in libs if lib.lower().startswith("libsdl")}
+    if not libs or unexpected:
+        sys.exit(f"Check executable imports in {path}: {sorted(unexpected)}")
+    print("Direct imports", ", ".join(sorted(libs)))
+    tree = output("cargo", "+" + NIGHTLY, "tree", "--locked", "-p", "zeus2",
+                  "--target", TARGETS[system], "--prefix", "none", "-e", "normal,no-proc-macro")
+    packages = {line.split()[0] for line in tree.splitlines() if line.strip()}
+    network = packages & {"iroh", "reqwest", "tokio", "socket2", "mio", "quinn", "rustls",
+                          "hyper", "tungstenite", "ureq", "openssl", "libp2p", "webrtc"}
+    if network:
+        sys.exit(f"Network dependencies in player: {sorted(network)}")
+    print(f"Checked {len(packages)} active package names and the {len(font):,}-byte font payload")
+
+
+def main():
+    host = "windows" if os.name == "nt" else "pi" if platform.machine() == "aarch64" else "linux"
+    args = argparse.ArgumentParser(description=__doc__)
+    args.add_argument("--platform", choices=TARGETS, default=host)
+    args.add_argument("--opt", choices=("s", "z", "2"), default="s",
+                      help="optimize for size (s, z) or build an -O2 comparison (2)")
+    args.add_argument("--cart", action="store_true", help="build zeus-cart separately")
+    args.add_argument("--out", type=Path, help="also stage the executable in this directory")
+    options = args.parse_args()
+    system, opt = options.platform, options.opt
+    target = TARGETS[system]
+    os.chdir(ROOT)
+    env = os.environ.copy()
+    for key in ("RUSTFLAGS", "CARGO_ENCODED_RUSTFLAGS", "CARGO_BUILD_RUSTFLAGS"):
+        env.pop(key, None)
+    env.pop("CARGO_TARGET_" + target.replace("-", "_").upper() + "_RUSTFLAGS", None)
+    env["CARGO_PROFILE_RELEASE_OPT_LEVEL"] = opt
+    env["CARGO_PROFILE_RELEASE_BUILD_OVERRIDE_OPT_LEVEL"] = opt
+    native(env, system, opt)
+    folder = Path(env.get("CARGO_TARGET_DIR", "target")) / ("dist-" + opt)
+    env["CARGO_TARGET_DIR"] = str(folder.resolve())
+    name = "zeus-cart" if options.cart else "zeus2"
+    flags = ["--features", "tool"] if options.cart else []
+    subprocess.run(["cargo", "+" + NIGHTLY, "build", "--locked", "--release",
+                    "--target", target, "-Zbuild-std=std,panic_unwind",
+                    "-p", name, *flags], env=env, check=True)
+    path = folder / target / "release" / (name + (".exe" if system == "windows" else ""))
+    size = path.stat().st_size
+    print(f"{path}: {size:,} bytes  Rust -O{opt}  native {env['ZEUS_NATIVE_OPT']}")
+    if not options.cart:
+        audit(path, system, env)
+    if options.out:
+        options.out.mkdir(exist_ok=True, parents=True)
+        shutil.copy2(path, options.out)
+        shutil.copy2(ROOT / "LICENSE", options.out)
+        if not options.cart:
+            shutil.copy2(ROOT / "assets/NotoSans-OFL.txt", options.out)
+
+
+if __name__ == "__main__":
+    main()

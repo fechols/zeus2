@@ -1,0 +1,43 @@
+#!/bin/sh
+# Build, pack and play all examples. Use "record" when shader sources change.
+set -eu
+cd "$(dirname "$0")/.."
+bin=${ZEUS_BIN:-target/release}
+out=${ZEUS_GAMES:-target/games}
+mkdir -p "$out"
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT
+for dir in sdk/examples/*/; do
+    name=$(basename "$dir")
+    game="$tmp/$name"
+    cp -R "$dir/game" "$game"
+    sh sdk/build.sh -o "$game/main.wasm" "$dir/main.c"
+    cart="$out/$name.zcart"
+    if [ "${1:-}" = record ]; then
+        for shader in "$dir"*.vert "$dir"*.frag; do
+            [ -f "$shader" ] || continue
+            file=$(basename "$shader").spv
+            "${GLSLC:-glslc}" --target-env=vulkan1.3 --target-spv=spv1.6 -Os -o "$game/$file" "$shader"
+            spirv-val --target-env vulkan1.3 "$game/$file"
+            cp "$game/$file" "$dir/game/$file"
+        done
+        if grep -q '"pipelines"' "$game/manifest.json"; then
+            rm -f "$game/pipelines.bin"
+            sed 's/,"pipelines":"pipelines.bin"//' "$dir/game/manifest.json" > "$game/manifest.json"
+            "$bin/zeus-cart" pack "$game" -o "$tmp/record.zcart"
+            "$bin/zeus2" "$tmp/record.zcart" --headless --frames 60 --data "$tmp/data" \
+                --record-pipelines "$game/pipelines.bin" --report "$tmp/report" >/dev/null
+            grep -q '"errors": 0,' "$tmp/report"
+            test -s "$game/pipelines.bin"
+            cp "$game/pipelines.bin" "$dir/game/"
+            cp "$dir/game/manifest.json" "$game/"
+        fi
+    fi
+    "$bin/zeus-cart" pack "$game" -o "$cart"
+    input=
+    if [ "$name" = input ]; then input=--test-input; fi
+    "$bin/zeus2" "$cart" --headless --frames 20 $input --data "$tmp/data" --report "$tmp/report" >/dev/null
+    grep -q '"errors": 0,' "$tmp/report"
+    grep -q '"undeclared_pipelines": 0' "$tmp/report"
+    echo "$name passed"
+done

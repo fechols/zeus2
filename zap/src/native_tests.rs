@@ -1,0 +1,844 @@
+//! Execute generated code against the independent scalar, vector and atomic
+//! models. The test emitter also rejects unexpected runtime calls per operator.
+use crate::{code::Cpu, *};
+use ValType::*;
+use wasm_encoder as enc;
+use wasmparser::{BinaryReader, Operator, OperatorsReader};
+
+macro_rules! inventory {
+    ($( @$proposal:ident $op:ident $({ $($arg:ident: $argty:ty),* })? => $visit:ident ($($ann:tt)*))*) => {
+        fn arity(op:&Operator<'_>)->usize {
+            match op {
+                $( Operator::$op $({$($arg:_),*})? => inventory!(@arity $($ann)*), )*
+                _=>unreachable!()
+            }
+        }
+        fn op_name(op:&Operator<'_>)->&'static str{
+            match op{
+                $(Operator::$op $({$($arg:_),*})? => stringify!($op),)*
+                _=>unreachable!()
+            }
+        }
+        const ALL:&[(&str,&str,&str,usize)]=&[$((stringify!($proposal),stringify!($op),stringify!($visit),inventory!(@arity $($ann)*)),)*];
+    };
+    (@arity arity $n:literal -> $r:literal)=>{$n};
+    (@arity arity $kind:ident $n:literal -> $r:literal)=>{$n};
+    (@arity $($other:tt)*)=>{usize::MAX};
+}
+wasmparser::for_each_operator!(inventory);
+
+#[test]
+fn supported_surface() {
+    let mut n = 0;
+    for &(proposal, name, ..) in ALL {
+        match proposal {
+            "mvp"
+            | "simd"
+            | "relaxed_simd"
+            | "saturating_float_to_int"
+            | "sign_extension"
+            | "threads"
+            | "bulk_memory"
+            | "exceptions"
+            | "reference_types" => n += usize::from(name != "TypedSelectMulti"),
+            "gc"
+            | "custom_descriptors"
+            | "tail_call"
+            | "function_references"
+            | "memory_control"
+            | "legacy_exceptions"
+            | "shared_everything_threads"
+            | "stack_switching"
+            | "wide_arithmetic"
+            | "acquire_release_atomics" => {}
+            _ => panic!("classify proposal {proposal}"),
+        }
+    }
+    assert_eq!(
+        n, 527,
+        "classify new operators and extend differential tests"
+    );
+}
+
+fn engines() -> Vec<Engine> {
+    let mut engines = vec![];
+    for i in 0..4 {
+        let mut e = Engine::new(Config {
+            threads: 1,
+            guard_pages: i != 1,
+            debug: i == 3,
+            metered: i == 3,
+            ..Default::default()
+        })
+        .unwrap();
+        if i == 1 {
+            e.cpu = Cpu::default()
+        }
+        if i == 2 {
+            e.cpu = Cpu {
+                ssse3: e.cpu.ssse3,
+                sse41: e.cpu.sse41,
+                sse42: e.cpu.sse42,
+                ..Cpu::default()
+            }
+        }
+        engines.push(e)
+    }
+    engines
+}
+
+fn ty(t: ValType) -> enc::ValType {
+    match t {
+        I32 => enc::ValType::I32,
+        I64 => enc::ValType::I64,
+        F32 => enc::ValType::F32,
+        F64 => enc::ValType::F64,
+        V128 => enc::ValType::V128,
+        _ => unreachable!(),
+    }
+}
+
+// A loop with live locals exercises register allocation and spill/reload paths.
+fn module(params: &[ValType], result: Option<ValType>, op: &[u8]) -> Vec<u8> {
+    use enc::{BlockType, Instruction::*};
+    let mut m = enc::Module::new();
+    let mut types = enc::TypeSection::new();
+    types
+        .ty()
+        .function(params.iter().copied().map(ty), result.map(ty));
+    m.section(&types);
+    m.section(enc::FunctionSection::new().function(0));
+    m.section(enc::MemorySection::new().memory(enc::MemoryType {
+        minimum: 1,
+        maximum: Some(1),
+        shared: true,
+        memory64: false,
+        page_size_log2: None,
+    }));
+    m.section(enc::ExportSection::new().export("x", enc::ExportKind::Func, 0));
+    let mut f = enc::Function::new([]);
+    f.instruction(&Loop(BlockType::Empty));
+    for _ in 0..18 {
+        f.instruction(&Nop);
+    }
+    f.instruction(&End);
+    for (i, t) in params.iter().enumerate() {
+        f.instruction(&LocalGet(i as u32));
+        if i == 0 && *t == V128 {
+            // Force a computed left operand in the scratch register.
+            f.instruction(&V128Not).instruction(&V128Not);
+        }
+    }
+    f.raw(op.iter().copied());
+    f.instruction(&End);
+    m.section(enc::CodeSection::new().function(&f));
+    m.finish()
+}
+
+fn random(x: &mut u128) -> u128 {
+    *x ^= *x << 23;
+    *x ^= *x >> 17;
+    *x ^= *x << 26;
+    *x
+}
+fn cases() -> Vec<[u128; 3]> {
+    let mut seed = 0xf00dfadeba5ecafe1234;
+    let mut out = vec![];
+    for a in [
+        0,
+        1,
+        2,
+        0x80000000,
+        0x8000000000000000,
+        u128::MAX,
+        0x80808080808080808080808080808080,
+        0x80008000800080008000800080008000,
+        0x01010101010101010101010101010101,
+    ] {
+        for b in [0, 1, 31, 32, 63, 64, u128::MAX, a] {
+            out.push([a, b, random(&mut seed)])
+        }
+    }
+    for v in [
+        0.,
+        -0.,
+        -0.9,
+        -1.,
+        0.5,
+        -0.5,
+        1.5,
+        -2.5,
+        2147483647.,
+        2147483648.,
+        -2147483648.75,
+        -2147483649.,
+        4294967296.,
+        -9223372036854775808.,
+        9223372036854775808.,
+        18446744073709551616.,
+        f64::INFINITY,
+        f64::NEG_INFINITY,
+        f64::NAN,
+    ] {
+        for a in [
+            (v.to_bits() as u128) * 0x10000000000000001,
+            ((v as f32).to_bits() as u128) * 0x1000000010000000100000001,
+        ] {
+            out.push([a, 0, 0]);
+            out.push([a, random(&mut seed), a]);
+        }
+    }
+    for _ in 0..100 {
+        out.push([random(&mut seed), random(&mut seed), random(&mut seed)])
+    }
+    out
+}
+fn nan_equal(a: u128, b: u128, width: u32) -> bool {
+    if a == b {
+        return true;
+    }
+    if width == 0 {
+        return false;
+    }
+    (0..128 / width).all(|i| {
+        let x = a >> (width * i);
+        let y = b >> (width * i);
+        if width == 32 {
+            x as u32 == y as u32
+                || f32::from_bits(x as u32).is_nan() && f32::from_bits(y as u32).is_nan()
+        } else {
+            x as u64 == y as u64
+                || f64::from_bits(x as u64).is_nan() && f64::from_bits(y as u64).is_nan()
+        }
+    })
+}
+fn args(tys: &[ValType], data: [u128; 3]) -> Vec<Value> {
+    tys.iter()
+        .zip(data)
+        .map(|(&t, b)| Value::from_bits(t, b).unwrap())
+        .collect()
+}
+fn result(i: &mut Instance<()>, args: &[Value]) -> Result<u128> {
+    Ok(i.call_values("x", args)?.first().map_or(0, |v| v.bits()))
+}
+fn instantiate(e: &Engine, bytes: &[u8]) -> Instance<()> {
+    let m = e
+        .compile(bytes)
+        .unwrap_or_else(|err| panic!("{bytes:x?}: {err:#}"));
+    Linker::new().instantiate(&m, ()).unwrap()
+}
+
+#[test]
+fn every_simd_operation() {
+    let tests = cases();
+    let engines = engines();
+    let mem = SharedMemory::new(1, 1).unwrap();
+    let mut count = 0;
+    for k in 0u32..=0x113 {
+        let mut bytes = vec![0xfd];
+        enc::Encode::encode(&k, &mut bytes);
+        let lane = match k {
+            21..=23 | 84 | 88 => 15,
+            24..=26 | 85 | 89 => 7,
+            27 | 28 | 31 | 32 | 86 | 90 => 3,
+            29 | 30 | 33 | 34 | 87 | 91 => 1,
+            _ => 0,
+        };
+        let memory = k <= 11 || (84..=93).contains(&k);
+        if memory {
+            bytes.extend([0, 5])
+        }
+        if lane != 0 {
+            bytes.push(lane)
+        }
+        let shuffle = [3, 31, 1, 23, 7, 29, 8, 0, 19, 13, 4, 5, 27, 18, 6, 6];
+        if k == 12 {
+            bytes.extend([0x5a; 16])
+        }
+        if k == 13 {
+            bytes.extend(shuffle)
+        }
+        let mut reader = OperatorsReader::new(BinaryReader::new(&bytes, 0));
+        let Ok(op) = reader.read() else { continue };
+        count += 1;
+        let mut params = vec![V128; arity(&op)];
+        let st = matches!(k, 11 | 88..=91);
+        let scalar = match k {
+            18 | 29 | 30 => I64,
+            19 | 31 | 32 => F32,
+            20 | 33 | 34 => F64,
+            _ => I32,
+        };
+        if memory {
+            params[0] = I32
+        }
+        if matches!(k, 15..=20) {
+            params[0] = scalar
+        }
+        if matches!(k,23|26|28|30|32|34|0x6b..=0x6d|0x8b..=0x8d|0xab..=0xad|0xcb..=0xcd) {
+            params[1] = scalar
+        }
+        let r = if st {
+            None
+        } else if matches!(
+            k,
+            21 | 22
+                | 24
+                | 25
+                | 27
+                | 29
+                | 31
+                | 33
+                | 0x53
+                | 0x63
+                | 0x64
+                | 0x83
+                | 0x84
+                | 0xa3
+                | 0xa4
+                | 0xc3
+                | 0xc4
+        ) {
+            Some(scalar)
+        } else {
+            Some(V128)
+        };
+        let wasm = module(&params, r, &bytes);
+        let width = match k {
+            0x5e | 0x67..=0x6a | 0xe3..=0xe9 | 0x105 | 0x106 | 0x10d | 0x10e => 32,
+            0x5f | 0x74 | 0x75 | 0x7a | 0x94 | 0xef..=0xf5 | 0x107 | 0x108 | 0x10f | 0x110 => 64,
+            _ => 0,
+        };
+        for (tier, engine) in engines.iter().enumerate() {
+            let mut i = instantiate(engine, &wasm);
+            for &input in &tests {
+                let mut data = input;
+                if memory {
+                    i.memory().write(6, &input[0].to_le_bytes()).unwrap();
+                    mem.write(6, &input[0].to_le_bytes()).unwrap();
+                    data[0] = 1;
+                }
+                let a = args(&params, data);
+                if k == 13 {
+                    data[2] = u128::from_le_bytes(shuffle)
+                }
+                let expected = match k {
+                    0 => input[0],
+                    11 => input[1],
+                    12 => u128::from_le_bytes([0x5a; 16]),
+                    _ => {
+                        let imm = if memory {
+                            5 | ((lane as u64) << 56)
+                        } else {
+                            lane as u64
+                        };
+                        simd::eval(k, &mut data, imm, &mem).unwrap();
+                        if st {
+                            let mut buf = [0; 16];
+                            mem.read(6, &mut buf).unwrap();
+                            u128::from_le_bytes(buf)
+                        } else {
+                            data[0]
+                        }
+                    }
+                };
+                let mut actual = result(&mut i, &a).unwrap();
+                if st {
+                    let mut buf = [0; 16];
+                    i.memory().read(6, &mut buf).unwrap();
+                    actual = u128::from_le_bytes(buf)
+                }
+                assert!(
+                    nan_equal(actual, expected, width),
+                    "{op:?} tier {tier} {input:x?} got {actual:x}, expected {expected:x}"
+                );
+            }
+            if memory {
+                let n = match k {
+                    0 | 11 => 16,
+                    1..=6 | 93 => 8,
+                    7..=10 => 1 << (k - 7),
+                    92 => 4,
+                    _ => 1 << (k & 3),
+                };
+                let mut a = args(&params, [0; 3]);
+                a[0] = Value::I32(65536 - n - 5);
+                result(&mut i, &a).unwrap();
+                a[0] = Value::I32(65536 - n - 4);
+                assert!(result(&mut i, &a).is_err(), "{op:?}");
+            }
+        }
+    }
+    assert_eq!(count, 256)
+}
+
+#[test]
+fn scalar_edges() {
+    let engines = engines();
+    let inputs = cases();
+    for k in 0x5bu8..=0xcc {
+        if matches!(k,0x6a..=0x6c|0x71..=0x78|0x7c..=0x7e|0x83..=0x8a|0x92..=0x95|0xa0..=0xa3) {
+            continue;
+        }
+        let bytes = if k >= 0xc5 {
+            vec![0xfc, k - 0xc5]
+        } else {
+            vec![k]
+        };
+        let n = arity(
+            &OperatorsReader::new(BinaryReader::new(&bytes, 0))
+                .read()
+                .unwrap(),
+        );
+        let ty = match k {
+            0x5b..=0x60
+            | 0x8b..=0x98
+            | 0xa8
+            | 0xa9
+            | 0xae
+            | 0xaf
+            | 0xbb
+            | 0xbc
+            | 0xc5
+            | 0xc6
+            | 0xc9
+            | 0xca => F32,
+            0x61..=0x66
+            | 0x99..=0xa6
+            | 0xaa
+            | 0xab
+            | 0xb0
+            | 0xb1
+            | 0xb6
+            | 0xbd
+            | 0xc7
+            | 0xc8
+            | 0xcb
+            | 0xcc => F64,
+            0x79..=0x82 | 0xa7 | 0xb4 | 0xb5 | 0xb9 | 0xba | 0xbf | 0xc2..=0xc4 => I64,
+            _ => I32,
+        };
+        let r = match k {
+            0x79..=0x82 | 0xac..=0xb1 | 0xbd | 0xc2..=0xc4 | 0xc9..=0xcc => I64,
+            0x8b..=0x98 | 0xb2..=0xb6 | 0xbe => F32,
+            0x99..=0xa6 | 0xb7..=0xbb | 0xbf => F64,
+            _ => I32,
+        };
+        let p = vec![ty; n];
+        let wasm = module(&p, Some(r), &bytes);
+        for (tier, engine) in engines.iter().enumerate() {
+            let mut i = instantiate(engine, &wasm);
+            for &input in &inputs {
+                let mut data = input;
+                let status = helpers::reference::number(k as u32, &mut data);
+                let actual = result(&mut i, &args(&p, input));
+                if status != 0 {
+                    assert!(actual.is_err(), "0x{k:x} {input:x?} should trap");
+                    continue;
+                }
+                let x = actual.unwrap();
+                let width = match k {
+                    0x8d..=0x97 | 0xb6 => 32,
+                    0x9b..=0xa5 | 0xbb => 64,
+                    _ => 0,
+                };
+                assert!(
+                    nan_equal(x, data[0], width),
+                    "op 0x{k:x} tier {tier}, {input:x?} got {x:x}, expected {:x}",
+                    data[0]
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn all_atomic_widths() {
+    let engines = engines();
+    let mem = SharedMemory::new(1, 1).unwrap();
+    for k in 16..=78 {
+        let op = (k - 16) / 7;
+        let j = (k - 16) % 7;
+        let ty = if matches!(j, 1 | 4..=6) { I64 } else { I32 };
+        let bits = [2, 3, 0, 1, 0, 1, 2][j as usize];
+        let mut p = vec![I32];
+        if op > 0 {
+            p.push(ty)
+        }
+        if op == 8 {
+            p.push(ty)
+        }
+        let bytes = module(&p, (op != 1).then_some(ty), &[0xfe, k, bits, 3]);
+        for e in &engines {
+            let mut i = instantiate(e, &bytes);
+            for addr in (8..16u64).step_by(1 << bits) {
+                for &x in &[
+                    0,
+                    0xabababababababab,
+                    0xffffffffffffffff,
+                    0x0123456789abcdef,
+                ] {
+                    let y = 0x8000010203ff7788;
+                    let mut buf = [0xab; 16];
+                    i.memory().write(8, &buf).unwrap();
+                    mem.write(8, &buf).unwrap();
+                    let old = mem.atomic(k as u32, addr, x, y).unwrap();
+                    let got = result(
+                        &mut i,
+                        &args(&p, [(addr - 3) as u128, x as u128, y as u128]),
+                    )
+                    .unwrap();
+                    if op != 1 {
+                        assert_eq!(got, old as u128, "atomic {k:x}")
+                    }
+                    let mut expected = [0; 16];
+                    mem.read(8, &mut expected).unwrap();
+                    i.memory().read(8, &mut buf).unwrap();
+                    assert_eq!(buf, expected, "atomic {k:x}");
+                }
+            }
+            if bits != 0 {
+                assert!(result(&mut i, &args(&p, [0; 3])).is_err())
+            }
+            assert!(result(&mut i, &args(&p, [65533, 0, 0])).is_err());
+        }
+    }
+}
+
+#[test]
+fn shuffle_preserves_pending_store_address() -> Result<()> {
+    let bytes = wat::parse_str(
+        r#"(module (memory 1)
+        (func (export "x") (param i32 v128 v128) (result i32)
+            local.get 0 i32.const 16 i32.add
+            local.get 1 local.get 2
+            i8x16.shuffle 16 17 2 3 20 21 22 23 8 9 10 11 28 29 14 15
+            v128.store
+            i32.const 32 i32.load))"#,
+    )?;
+    for engine in engines() {
+        let mut i = instantiate(&engine, &bytes);
+        let values = args(&[ValType::I32, ValType::V128, ValType::V128], [16, 0x11223344, 0x55667788]);
+        assert_eq!(result(&mut i, &values)?, 0x11227788);
+    }
+    Ok(())
+}
+
+#[test]
+fn grow_relocates_table_and_preserves_structural_calls() -> Result<()> {
+    let bytes = wat::parse_str(
+        r#"(module
+        (type $a (func (param i32) (result i32)))
+        (type $b (func (param i32) (result i32)))
+        (func $f (type $a) local.get 0 i32.const 1 i32.add)
+        (table 1 2048 funcref) (table 2 funcref)
+        (elem $e func $f)
+        (func (export "grow") (result i32)
+            ref.null func i32.const 1023 table.grow 0 drop
+            i32.const 1023 ref.func $f table.set 0
+            i32.const 0 i32.const 0 i32.const 1 table.init 1 $e
+            elem.drop $e
+            i32.const 1 i32.const 0 i32.const 1 table.copy 0 1
+            i32.const 2 i32.const 1 table.get 0 i32.const 1 table.fill 0
+            table.size 0)
+        (func (export "call") (param i32) (result i32)
+            i32.const 41 local.get 0 call_indirect (type $b))
+        (func (export "bounds") (param i32) local.get 0 table.get 0 drop)
+    )"#,
+    )?;
+    for e in engines() {
+        let mut i = instantiate(&e, &bytes);
+        assert_eq!(i.call::<_, u32>("grow", ())?, 1024);
+        for x in [1u32, 2, 1023] {
+            assert_eq!(i.call::<_, u32>("call", x)?, 42)
+        }
+        assert!(i.call::<_, u32>("call", 0u32).is_err());
+        assert!(i.call::<_, ()>("bounds", 1024u32).is_err());
+        assert!(i.call::<_, u32>("grow", ()).is_err());
+    }
+    Ok(())
+}
+
+#[test]
+fn bulk_alignment_overlap_and_sentinels() -> Result<()> {
+    let memory = SharedMemory::new(1, 1)?;
+    let original = std::array::from_fn::<_, 192, _>(|n| n as u8);
+    let mut actual = [0; 192];
+    for from in 0..16 {
+        for to in 0..16 {
+            for n in [0, 1, 7, 8, 9, 15, 24, 31, 32, 33, 87, 128] {
+                memory.write(0, &original)?;
+                let mut expected = original;
+                memory.copy(to, from, n)?;
+                expected.copy_within(from..from + n, to);
+                memory.read(0, &mut actual)?;
+                assert_eq!(actual, expected);
+                memory.fill(to, 0xaa, n)?;
+                expected[to..to + n].fill(0xaa);
+                memory.read(0, &mut actual)?;
+                assert_eq!(actual, expected);
+            }
+        }
+    }
+    assert!(memory.copy(0, 65535, 2).is_err());
+    memory.read(0, &mut actual)?;
+    Ok(())
+}
+
+#[test]
+fn wasm32_vector_addressing_and_atomic_fence() -> Result<()> {
+    let bytes = wat::parse_str(
+        r#"(module (memory 1 2 shared)
+        (func (export "load") (param i32) (result v128)
+            local.get 0 v128.load8_splat offset=17)
+        (func (export "store") (param i32 v128)
+            local.get 0 local.get 1 v128.store16_lane offset=300 6)
+        (func (export "overflow") (param i32) (result v128)
+            local.get 0 v128.load32_zero offset=4294967295)
+        (func (export "atomic") (param i32) (result i64)
+            atomic.fence local.get 0 i64.atomic.load offset=8)
+        (func (export "size") (result i32) memory.size)
+    )"#,
+    )?;
+    for e in engines() {
+        let mut i = instantiate(&e, &bytes);
+        i.call::<_, ()>("store", (65234u32, 0xaabb_u128 << 96))?;
+        assert_eq!(
+            i.call::<_, u128>("load", 65518u32)?,
+            u128::from_le_bytes([0xaa; 16])
+        );
+        assert_eq!(i.call::<_, u64>("atomic", 65520u32)?, 0xaabb << 48);
+        for x in [65519u32, u32::MAX, u32::MAX - 16] {
+            assert!(i.call::<_, u128>("load", x).is_err());
+            assert!(i.call::<_, u128>("overflow", x).is_err());
+        }
+        assert!(i.call::<_, ()>("store", (65235u32, 0u128)).is_err());
+        assert!(i.call::<_, u64>("atomic", u32::MAX - 7).is_err());
+        assert_eq!(i.call::<_, u32>("size", ())?, 1);
+        i.memory().grow(1).unwrap();
+        assert_eq!(i.call::<_, u32>("size", ())?, 2);
+    }
+    Ok(())
+}
+
+#[test]
+fn concurrent_atomic_contention() -> Result<()> {
+    let bytes = wat::parse_str(
+        r#"(module (import "env" "mem" (memory 1 1 shared))
+        (func (export "run") (param i32)
+            (loop $l
+             i32.const 0 i32.const 1 i32.atomic.rmw.add drop
+             i32.const 4 i32.const 1 i32.atomic.rmw16.add_u drop
+             local.get 0 i32.const 1 i32.sub local.tee 0 br_if $l))
+    )"#,
+    )?;
+    let shared = SharedMemory::new(1, 1)?;
+    let mut workers = vec![];
+    for e in engines() {
+        let m = e.compile(&bytes)?;
+        let mem = shared.clone();
+        workers.push(std::thread::spawn(move || {
+            let mut i = Linker::new().memory(mem).instantiate(&m, ()).unwrap();
+            i.call::<_, ()>("run", 25_000u32).unwrap();
+        }));
+    }
+    for t in workers {
+        t.join().unwrap()
+    }
+    assert_eq!(shared.load32(0)?, 100_000);
+    assert_eq!(shared.load32(4)?, 100_000 & 65535);
+    Ok(())
+}
+
+// Compile a reachable example of each remaining operator on all three ABIs.
+// The SIMD and RMW families are checked individually by the tests below.
+#[test]
+fn complete_core_lowering() -> Result<()> {
+    use std::collections::BTreeSet;
+    use wasmparser::{Parser, Payload};
+    let mut wat = String::from(
+        r#"(module
+        (type $void (func))
+        (import "test" "host" (func $host))
+        (memory 1 2 shared) (table 4 8 funcref)
+        (global $g (mut i32) (i32.const 0))
+        (tag $tag)
+        (elem $e func $host) (data $d "a")
+        (func unreachable)
+        (func throw $tag)
+        (func (param exnref) local.get 0 throw_ref)
+        (func (param i32 i64 f32 f64)
+            loop nop end
+            block local.get 0 br_if 0 br 0 end
+            block local.get 0 br_table 0 0 end
+            block try_table (catch $tag 0) call $host end end
+            local.get 0 if nop else nop end
+            i32.const 0 call_indirect (type $void)
+            i32.const 0 local.tee 0 local.set 0
+            local.get 0 global.set $g global.get $g drop
+            local.get 0 local.get 0 local.get 0 select drop
+            ref.func $host ref.null func local.get 0 select (result funcref) ref.is_null drop
+            local.get 0 table.get 0 drop
+            i32.const 0 ref.func $host table.set 0
+            table.size 0 drop ref.null func i32.const 0 table.grow 0 drop
+            i32.const 0 ref.null func i32.const 0 table.fill 0
+            i32.const 0 i32.const 0 i32.const 0 table.copy
+            i32.const 0 i32.const 0 i32.const 1 table.init $e elem.drop $e
+            memory.size drop i32.const 0 memory.grow drop
+            i32.const 0 i32.const 0 i32.const 1 memory.init $d data.drop $d
+            i32.const 0 i32.const 0 i32.const 1 memory.copy
+            i32.const 0 i32.const 0 i32.const 1 memory.fill
+            i32.const 0 i32.const 0 memory.atomic.notify drop
+            i32.const 0 i32.const 0 i64.const 0 memory.atomic.wait32 drop
+            i32.const 0 i64.const 0 i64.const 0 memory.atomic.wait64 drop
+            atomic.fence
+            f32.const 0 drop f64.const 0 drop
+    "#,
+    );
+    // Generate the simple numeric and memory instructions from the actual
+    // parser's spelling and arity rather than duplicating opcode ranges.
+    for &(proposal, _, visit, n) in ALL {
+        let name = visit.trim_start_matches("visit_").replacen('_', ".", 1);
+        if !matches!(
+            proposal,
+            "mvp" | "saturating_float_to_int" | "sign_extension"
+        ) || !["i32.", "i64.", "f32.", "f64."]
+            .iter()
+            .any(|p| name.starts_with(p))
+            || name.ends_with(".const")
+        {
+            continue;
+        }
+        let index = |s: &str| {
+            ["i32", "i64", "f32", "f64"]
+                .iter()
+                .position(|t| s.starts_with(t))
+                .unwrap()
+        };
+        if name.contains(".load") || name.contains(".store") {
+            wat.push_str(" local.get 0");
+            if name.contains(".store") {
+                wat.push_str(&format!(" local.get {}", index(&name)))
+            }
+        } else {
+            let src = name
+                .split('_')
+                .skip(1)
+                .find(|s| matches!(*s, "i32" | "i64" | "f32" | "f64"))
+                .unwrap_or(&name);
+            assert!(n <= 2, "{name}");
+            for _ in 0..n {
+                wat.push_str(&format!(" local.get {}", index(src)))
+            }
+        }
+        wat.push(' ');
+        wat.push_str(&name);
+        if !name.contains(".store") {
+            wat.push_str(" drop")
+        }
+    }
+    wat.push_str(" return))");
+    let bytes = wat::parse_str(wat)?;
+    let mut covered = BTreeSet::new();
+    for p in Parser::new(0).parse_all(&bytes) {
+        if let Payload::CodeSectionEntry(body) = p? {
+            for op in body.get_operators_reader()? {
+                covered.insert(op_name(&op?));
+            }
+        }
+    }
+    // 256 vector operations, 9 atomic groups of seven widths, and this module.
+    assert_eq!(covered.len() + 256 + 63, 527);
+    for target in [Target::Aarch64Linux, Target::X64Linux, Target::X64Windows] {
+        for (debug, metered) in [(false, false), (true, false), (false, true), (true, true)] {
+            let mut e = Engine::new(Config {
+                target,
+                threads: 1,
+                debug,
+                metered,
+                address_map: true,
+                ..Default::default()
+            })?;
+            e.cpu = Cpu::default();
+            e.compile(&bytes)?;
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn arithmetic_nan_and_zero_signs() -> Result<()> {
+    let wasm = wat::parse_str(
+        r#"(module
+      (func (export "min") (param f32 f32)(result f32)
+        local.get 0 local.get 1 f32.min)
+      (func (export "max") (param f64 f64)(result f64)
+        local.get 0 local.get 1 f64.max))"#,
+    )?;
+    for e in engines() {
+        let mut i = instantiate(&e, &wasm);
+        for (a, b) in [(0f32, -0f32), (-0f32, 0f32)] {
+            assert_eq!(
+                i.call::<_, f32>("min", (a, b))?.to_bits(),
+                (-0f32).to_bits()
+            );
+            assert_eq!(i.call::<_, f64>("max", (a as f64, b as f64))?.to_bits(), 0);
+        }
+        assert_eq!(
+            i.call::<_, f32>("min", (f32::NAN, 0f32))?.abs().to_bits(),
+            f32::NAN.to_bits()
+        );
+        assert_eq!(
+            i.call::<_, f64>("max", (0f64, f64::NAN))?.abs().to_bits(),
+            f64::NAN.to_bits()
+        );
+    }
+    Ok(())
+}
+
+// Inspect optional instruction encodings on machines that cannot execute them.
+// Synthetic CPU flags are only used on the byte emitter, never on an instance.
+#[test]
+fn feature_selection() {
+    use code::{Arg::Slot, Code};
+    fn contains(bytes: &[u8], ins: &[u8]) -> bool {
+        bytes.windows(ins.len()).any(|w| w == ins)
+    }
+    for target in [Target::X64Windows, Target::X64Linux] {
+        for enabled in [false, true] {
+            let mut code = Code::new(target);
+            code.cpu = Cpu {
+                ssse3: enabled,
+                sse41: enabled,
+                sse42: enabled,
+                avx: enabled,
+                avx2: enabled,
+                avx512vl: enabled,
+                avx512dq: enabled,
+                bitalg: enabled,
+                vbmi: enabled,
+                ..Cpu::default()
+            };
+            for (id, expected) in [
+                (0x62, &[0x62, 0xf2, 0x7d, 0x08, 0x54, 0xc0][..]), // vpopcntb
+                (0xd5, &[0x62, 0xf2, 0xfd, 0x08, 0x40, 0xc1]),     // vpmullq
+                (
+                    0x52,
+                    &[0x62, 0xf3, 0x75, 0x08, 0x25, 0x83, 32, 0, 0, 0, 0xe4],
+                ), // vpternlogd
+                (0xcc, &[0x62, 0xf1, 0xfd, 0x08, 0xe2, 0xc1]),     // vpsraq
+                (0x10, &[0xc4, 0xe2, 0x79, 0x79, 0xc0]),           // vpbroadcastw
+            ] {
+                code.bytes.clear();
+                code.simd(id, [Slot(0), Slot(1), Slot(2)], 0, 0, 0, 0);
+                assert_eq!(contains(&code.bytes, expected), enabled, "{id:x}");
+            }
+            code.bytes.clear();
+            code.general_shuffle(Slot(0), Slot(1), [26; 16], 0);
+            assert_eq!(
+                contains(&code.bytes, &[0x62, 0xf2, 0x6d, 8, 0x7d, 0xc1]),
+                enabled
+            );
+        }
+    }
+}

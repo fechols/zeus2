@@ -1,0 +1,159 @@
+<p align="center">
+  <img src="assets/zeus-logo.png" width="128" height="128" alt="Zeus 2 lightning bolt logo">
+</p>
+
+<h1 align="center">Zeus 2</h1>
+
+<p align="center">
+  <strong>Tiny console. Serious power.</strong><br>
+  <em>One cartridge. Four controllers. Zero internet required.</em>
+</p>
+
+<p align="center">
+  <a href="#playing">Play</a> ·
+  <a href="#building">Build</a> ·
+  <a href="#making-a-game">Make a game</a> ·
+  <a href="MEASUREMENTS.md">Benchmarks</a>
+</p>
+
+Zeus 2 is an **offline game console for Windows, Linux and Raspberry Pi 5**. Each game fits in a single `.zcart` file. Copy it to your games folder, grab a controller and pick a game from the shelf.
+
+## 🎮 Built for gaming
+
+- **Local multiplayer for up to four players.** Mix and match controllers in games that support local play.
+- **Bring your favourite controller.** SDL3 supports PS4 DualShock 4, PS5 DualSense, Xbox 360, Xbox One, Xbox Series X|S, Nintendo Switch Pro Controllers and Joy-Cons.
+- **Motion controls and rumble.** Games can use gyroscopes, accelerometers and trigger vibration on compatible hardware.
+- **More ways to play.** Keyboard, mouse, touch and pen input are built in.
+- **Stay in the game.** Open the console menu to pause, restart, take a screenshot or adjust sound and display settings.
+
+## 🖥️ Modern graphics
+
+- Hardware-accelerated **2D and 3D graphics** with programmable shaders for lighting, shadows and visual effects
+- Compressed textures and GPU compute shaders
+- 360p, 540p, 720p and 1080p resolution settings
+- 30, 60 and 120 FPS limits, plus uncapped play
+- Windowed, borderless and fullscreen modes with a live frame-time display
+
+## 🔊 High-quality audio
+
+- **48 kHz stereo** with positional 3D sound
+- Real-time synthesis, mixing, filters and effects
+- Built-in decoding for compressed audio and custom processing with AudioWorklets
+
+## 👨‍👩‍👧‍👦 A console for everyone
+
+- **Up to 16 player profiles**, each with favourites, play history and separate saves
+- **64 MiB of save space per game, per profile**, with backup and restore on removable drives
+- PIN-protected family controls with age restrictions and daily playtime limits
+- Adjustable menu size, high contrast and controller stick deadzones
+- Nine interface languages, with Japanese and Simplified Chinese available when suitable fonts are installed
+
+## ⚙️ Under the hood
+
+- **WASM32 only.** [Zap](zap/README.md) compiles game code to native machine instructions before play, with support for SIMD and multithreading.
+- **WebGPU over Vulkan 1.3.** Cartridges use exactly **SPIR-V 1.6** for vertex, fragment and compute shaders.
+- **Web Audio, KTX2 textures and compression** are built into the player.
+- **Sandboxed games.** Each game runs in its own restricted process. The console manages saves and file access.
+- **Fully offline.** Fetch reads files from the cartridge. Zeus 2 has no networking API and rejects WASI socket imports.
+- **Runtime text rendering.** Menus draw glyphs from installed fonts. A compact Noto Sans outline serves as the menu fallback and the shared font for games.
+
+## 📦 Incredibly compact
+
+| Platform | CPU target | Player size |
+| --- | --- | ---: |
+| Windows | x86-64-v3 | **14.26 MB** |
+| Linux | x86-64-v3 | **13.33 MB** |
+| Raspberry Pi 5 | Cortex-A76, 64-bit Linux | **12.22 MB** |
+
+All three builds require a **Vulkan 1.3 driver** and include SDL3. The standalone Windows executable also includes the C runtime. The table shows uncompressed executable sizes in decimal MB. See the [full measurements](MEASUREMENTS.md) for exact byte counts and frame times.
+
+<p align="center">
+  <strong>No cloud. No subscriptions. No networking. Just games.</strong><br>
+  <em>Zeus 2 — Small enough to take anywhere. Powerful enough to build worlds.</em> ⚡
+</p>
+
+---
+
+## Playing
+
+Launch Zeus 2 without arguments to browse cartridges in the current folder and beside the executable. If you're running from the [build directory](#building), use `.\zeus2.exe` in PowerShell or `./zeus2` on Linux.
+
+```sh
+zeus2
+zeus2 --games path/to/games
+zeus2 game.zcart
+```
+
+| Action | Controls |
+| --- | --- |
+| Open the in-game menu | Press Guide or Esc, press Start + Select together, or hold Start for one second |
+| Toggle fullscreen | F11 |
+| Save a screenshot | F12 |
+
+Controller features vary by model, connection and operating system. The player reads motion data from the first connected controller that supports each requested sensor.
+
+<details>
+<summary>Data folders and language support</summary>
+
+Zeus 2 keeps your library, settings, saves and screenshots in `%APPDATA%\Zeus 2` on Windows or `$XDG_DATA_HOME/Zeus 2` on Linux (default `~/.local/share/Zeus 2`). Use `--data DIR` to keep a separate library. Repeat `--games DIR` to browse multiple folders.
+
+The launcher supports English, Simplified Chinese, Russian, Spanish, Brazilian Portuguese, German, French, Japanese and Polish. Windows uses Segoe UI and looks for Yu Gothic or MS Gothic for Japanese and Microsoft YaHei or SimSun for Simplified Chinese. Linux looks for DejaVu Sans or Noto Sans, plus Noto Sans CJK, Droid Sans Fallback or WenQuanYi Zen Hei in the standard system directories.
+
+The launcher hides languages that lack a supported font and falls back to English. Games can read the bundled Noto Sans Regular outline and supply their own fonts. Installed host fonts stay private.
+
+</details>
+
+## Making a game
+
+Start with the [C and C++ SDK guide](sdk/README.md#the-smallest-game) or explore the [seven example cartridges](sdk/examples). Try [Spin](sdk/examples/spin) for a first triangle, [Tone](sdk/examples/tone) for audio or [Stress](sdk/examples/stress) for a scene with 250 spinning cubes, shadows and multithreaded processing.
+
+A version 2 `.zcart` contains one WASM32 program, its assets and any shaders. The SPIR-V 1.6 requirement applies to cartridge files and shaders supplied at runtime. SDL and wgpu retain their private shaders.
+
+## Building
+
+Use Python 3.10+, Rust with `rust-src`, CMake and a native C/C++ toolchain. Run these commands from the repository root. On Windows, use a Visual Studio developer PowerShell with the Windows SDK, clang-cl, Ninja and either dumpbin or llvm-readobj. On Linux, use GCC, binutils, pkg-config and the development files for SDL's platform backends. Substitute `python3` for `python` on Linux.
+
+```sh
+rustup toolchain install nightly-2026-11-09 --profile minimal --component rust-src
+python tools/build.py --out target/release
+python tools/build.py --cart --out target/release
+```
+
+The first build produces the `zeus2` player. The second produces `zeus-cart`, the separate developer tool for packing and validating games. Both use **`-Os`** by default.
+
+<details>
+<summary>Raspberry Pi 5, release settings and tests</summary>
+
+Native Pi builds automatically select Cortex-A76. For a Pi 5 cross-build on x64 Linux, prepare the sysroot described in [the cross-build script](tools/build-pi-cross.sh) and run `sh tools/build-pi-cross.sh --out target/dist/pi`.
+
+The pinned nightly rebuilds the Rust standard library with the target CPU and optimization flags. [The build script](tools/build.py) uses one codegen unit, fat LTO, symbol stripping and panic unwinding. It checks direct imports, the embedded outline and the active player dependency tree. It enforces a **30,000,000-byte limit** on the Windows player.
+
+Run the workspace tests with Cargo. To build and play all seven examples, install the [SDK prerequisites](sdk/README.md#what-you-need) and run the example check in a POSIX shell such as Git Bash on Windows.
+
+```sh
+cargo test --locked --profile checks --workspace --features zeus-cart/tool
+sh tools/check-examples.sh
+```
+
+</details>
+
+<details>
+<summary>Comparing builds</summary>
+
+Run `tools/build.py` with `--opt s` and `--opt z`. The binaries are in `$CARGO_TARGET_DIR/dist-{s,z}/<target>/release/`, with `target` as the default root. A GCC version without `-Oz` uses `-Os` for C and C++ in the Rust `-Oz` candidate. Use `--opt 2` for the optional Pi performance comparison.
+
+Run the benchmark on the target machine. For the Pi commands below, copy the candidates into one directory as `zeus2-s`, `zeus2-z` and `zeus2-2` alongside [benchmark.py](tools/benchmark.py) and the `stress.zcart` built by the example check.
+
+```sh
+python3 benchmark.py --s zeus2-s --z zeus2-z --cart stress.zcart --output size.json --stage zeus2
+python3 benchmark.py --s zeus2-s --z zeus2-z --o2 zeus2-2 --cart stress.zcart --output compare.json
+python3 benchmark.py --s zeus2-s --z zeus2-z --o2 zeus2-2 --cart stress.zcart --seconds 6 --uncapped --output window.json
+```
+
+Each candidate warms up once. Five measured rounds rotate the order. The script selects the lowest median elapsed time headlessly or the highest median FPS in a window, breaking ties by file size. Only `--stage` copies the winner. Measurements and all five samples are written as JSON. Tests use private temporary settings and saves.
+
+</details>
+
+## Licence
+
+Zeus 2 uses the [MIT licence](LICENSE). Include [the SIL Open Font License](assets/NotoSans-OFL.txt) with distributions containing Noto Sans.

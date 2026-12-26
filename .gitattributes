@@ -1,0 +1,11 @@
+*.sh text eol=lf
+*.patch text eol=lf
+*.ttf binary
+*.ttc binary
+*.zcart binary
+*.wasm binary
+*.spv binary
+*.ktx2 binary
+*.bin binary
+*.zlib binary
+*.png binary

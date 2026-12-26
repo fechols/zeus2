@@ -1,0 +1,72 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512">
+  <title>Zeus</title>
+  <defs>
+    <!-- The tile: night sky, a glow behind the bolt. -->
+    <radialGradient id="sky" cx="50%" cy="42%" r="70%">
+      <stop offset="0" stop-color="#2a2f8f"/>
+      <stop offset="0.55" stop-color="#151a52"/>
+      <stop offset="1" stop-color="#070923"/>
+    </radialGradient>
+    <radialGradient id="halo" cx="50%" cy="50%" r="50%">
+      <stop offset="0" stop-color="#5fd3ff" stop-opacity="0.55"/>
+      <stop offset="0.6" stop-color="#3a7bff" stop-opacity="0.12"/>
+      <stop offset="1" stop-color="#3a7bff" stop-opacity="0"/>
+    </radialGradient>
+    <!-- CRT scanlines, faint. -->
+    <pattern id="scan" width="8" height="8" patternUnits="userSpaceOnUse">
+      <rect width="8" height="3" fill="#ffffff" fill-opacity="0.035"/>
+    </pattern>
+    <!-- The Z's faces: gold in front, burnt orange for its depth. -->
+    <linearGradient id="face" x1="0" y1="0" x2="0.35" y2="1">
+      <stop offset="0" stop-color="#fff6c2"/>
+      <stop offset="0.28" stop-color="#ffd84a"/>
+      <stop offset="0.7" stop-color="#ffab12"/>
+      <stop offset="1" stop-color="#ff7a00"/>
+    </linearGradient>
+    <linearGradient id="side" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#b35400"/>
+      <stop offset="1" stop-color="#5c1e00"/>
+    </linearGradient>
+    <filter id="glow" x="-30%" y="-30%" width="160%" height="160%">
+      <feGaussianBlur stdDeviation="10" result="b"/>
+      <feFlood flood-color="#6fd8ff" flood-opacity="0.8"/>
+      <feComposite in2="b" operator="in" result="g"/>
+      <feMerge><feMergeNode in="g"/><feMergeNode in="SourceGraphic"/></feMerge>
+    </filter>
+    <clipPath id="tile"><rect x="16" y="16" width="480" height="480" rx="96"/></clipPath>
+    <!-- A Z whose stroke is a lightning bolt. -->
+    <polygon id="z" points="120,112 400,112 400,164 262,250 318,250 210,344 400,344 400,400 112,400 112,350 250,262 196,262 300,168 120,168"/>
+  </defs>
+
+  <g clip-path="url(#tile)">
+    <rect x="16" y="16" width="480" height="480" fill="url(#sky)"/>
+    <circle cx="256" cy="256" r="230" fill="url(#halo)"/>
+    <!-- A horizon grid, for the retro feel. -->
+    <g stroke="#7a5cff" stroke-opacity="0.35" stroke-width="2" fill="none">
+      <path d="M16 430 H496 M16 452 H496 M16 478 H496"/>
+      <path d="M256 412 L256 496 M216 412 L176 496 M296 412 L336 496 M176 412 L96 496 M336 412 L416 496 M136 412 L16 496 M376 412 L496 496"/>
+    </g>
+    <rect x="16" y="16" width="480" height="480" fill="url(#scan)"/>
+  </g>
+  <rect x="16" y="16" width="480" height="480" rx="96" fill="none" stroke="#8fe3ff" stroke-opacity="0.35" stroke-width="4"/>
+
+  <g transform="translate(-10,-12)">
+    <!-- The depth: the Z stacked down and to the right. -->
+    <g fill="url(#side)">
+      <use href="#z" transform="translate(22,22)"/>
+      <use href="#z" transform="translate(20,20)"/>
+      <use href="#z" transform="translate(18,18)"/>
+      <use href="#z" transform="translate(16,16)"/>
+      <use href="#z" transform="translate(14,14)"/>
+      <use href="#z" transform="translate(12,12)"/>
+      <use href="#z" transform="translate(10,10)"/>
+      <use href="#z" transform="translate(8,8)"/>
+      <use href="#z" transform="translate(6,6)"/>
+      <use href="#z" transform="translate(4,4)"/>
+      <use href="#z" transform="translate(2,2)"/>
+    </g>
+    <!-- The front face, glowing like the bolt it is. -->
+    <use href="#z" fill="url(#face)" filter="url(#glow)"/>
+    <use href="#z" fill="none" stroke="#fffbe0" stroke-opacity="0.9" stroke-width="3" stroke-linejoin="round"/>
+  </g>
+</svg>

@@ -1,0 +1,366 @@
+//! Every full player starts cartridge code in a restricted copy of itself.
+//! The parent owns the paths, permissions and save files. The worker
+//! gets pipes and one read-only file. Never retry in the parent on failure.
+#[cfg(target_os = "linux")]
+#[path = "sandbox/linux.rs"]
+mod platform;
+#[cfg(windows)]
+#[path = "sandbox/windows.rs"]
+mod platform;
+pub use platform::Process;
+
+use anyhow::{Context, Result, ensure};
+use crossbeam_channel::{Receiver, bounded};
+use sha2::{Digest, Sha256};
+use std::{
+    fs::File,
+    io::{self, PipeWriter, Read, Write},
+    path::{Path, PathBuf},
+    sync::{Arc, LazyLock,Mutex, atomic::{AtomicU8, Ordering}},
+    thread,
+    time::Duration,
+};
+use zeus_cart::Manifest;
+use zeus_runtime::ipc::{self, Frame, Output, Reply, Request};
+/// The hard ceiling on a cartridge's process: 80% of physical RAM, so a
+/// buggy or oversized cart fails on its own and leaves the system standing.
+pub static MEMORY_LIMIT: LazyLock<u64> = LazyLock::new(|| {
+    let mut s = sysinfo::System::new();
+    s.refresh_memory();
+    s.total_memory() / 5 * 4
+});
+
+pub const CART_LIMIT: u64 = 8 << 30;
+pub type Cover = Arc<(u32, u32, Vec<u8>)>;
+type Metadata = (Manifest, String, Option<Cover>);
+#[cfg(windows)]
+fn nonce() -> io::Result<u128> {
+    Ok(std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_err(io::Error::other)?
+        .as_nanos())
+}
+#[cfg(windows)]
+fn raw(f: &impl std::os::windows::io::AsRawHandle) -> usize {
+    f.as_raw_handle() as usize
+}
+#[cfg(unix)]
+fn raw(f: &impl std::os::fd::AsRawFd) -> usize {
+    f.as_raw_fd() as usize
+}
+
+#[cfg(unix)]
+fn inherited(n: usize) -> io::Result<File> {
+    use std::os::fd::FromRawFd;
+    // SAFETY: dup validates even a malformed worker invocation. Only the
+    // fresh descriptor is transferred to File.
+    let fd = unsafe { libc::dup(i32::try_from(n).map_err(io::Error::other)?) };
+    if fd < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(unsafe { File::from_raw_fd(fd) })
+}
+#[cfg(windows)]
+fn inherited(n: usize) -> io::Result<File> {
+    use std::os::windows::io::FromRawHandle;
+    use windows_sys::Win32::{Foundation::*, System::Threading::GetCurrentProcess};
+    let mut out = std::ptr::null_mut();
+    // SAFETY: DuplicateHandle checks the source handle and transfers a
+    // private handle on success.
+    unsafe {
+        let p = GetCurrentProcess();
+        if DuplicateHandle(p, n as HANDLE, p, &mut out, 0, 0, DUPLICATE_SAME_ACCESS) == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(File::from_raw_handle(out))
+    }
+}
+
+pub fn worker() -> Result<()> {
+    let args = std::env::args()
+        .skip(2)
+        .map(|arg| arg.parse::<usize>())
+        .collect::<Result<Vec<_>, _>>()?;
+    ensure!(args.len() == 3, "invalid worker handles");
+    let file = inherited(args[0])?;
+    let tx = inherited(args[1])?;
+    let rx = inherited(args[2])?;
+    platform::enter()?;
+    let game = zeus_runtime::open(&file)?;
+    ipc::write(io::stdout().lock(), &serde_json::to_string(&game.manifest)?)?;
+    // Decode only the chosen mip, in the restricted process. Never load guest
+    // code when inspecting a library or parsing an image.
+    let cover = game
+        .manifest
+        .cover
+        .as_ref()
+        .map(|name| -> Result<_> {
+            let data = game.file(name)?;
+            let tex = &game.manifest.textures[name];
+            let info = tex.info(data, 0)?;
+            let mut level = 0;
+            while level + 1 < info.levels && (info.width.max(info.height) >> level) > 384 {
+                level += 1
+            }
+            Ok((
+                (info.width >> level).max(1),
+                (info.height >> level).max(1),
+                serde_bytes::ByteBuf::from(tex.image(data, 0, level, 0)?),
+            ))
+        })
+        .transpose()?;
+    ipc::write(io::stdout().lock(), &cover)?;
+    if let Some(opts) = ipc::read::<Option<ipc::Launch>>(io::stdin().lock(), 512)? {
+        // Not on the process's first thread: finding that thread's stack
+        // means reading /proc, which the sandbox has closed.
+        thread::scope(|s| {
+            thread::Builder::new()
+                .name("cpu 0".into())
+                .stack_size(16 << 20)
+                .spawn_scoped(s, || zeus_runtime::play(game, io::stdin().lock(), io::stdout().lock(), tx, rx, opts))?
+                .join()
+                .map_err(|_| anyhow::anyhow!("the cartridge's thread panicked"))?
+        })?;
+    }
+    Ok(())
+}
+
+pub struct Session {
+    save_thread: Option<thread::JoinHandle<()>>,
+    log:Arc<Mutex<String>>,
+    process: Process,
+    pub manifest: Manifest,
+    pub digest: String,
+    cover: Option<Cover>,
+    tx: PipeWriter,
+    replies: Receiver<Result<Output>>,
+    /// A reply waited for (`wait`) and not yet taken.
+    early: Option<Result<Output>>,
+    saves: Option<(io::PipeReader, PipeWriter)>,
+    /// How much of the game is ready to play, of 100, as its process says.
+    pub progress: Arc<AtomicU8>,
+}
+impl Drop for Session {
+    fn drop(&mut self) {
+        if !matches!(self.process.try_wait(), Ok(Some(_))) {
+            let _ = self.process.kill();
+        }
+        let _ = self.process.wait();
+        // Release the redb writer before a restart, restore or backup.
+        if let Some(writer)=self.save_thread.take(){let _=writer.join();}
+    }
+}
+impl Session {
+    pub fn open(path: &Path) -> Result<Self> {
+        ensure!(path.is_file(), "expected a cartridge file");
+        let mut src = File::open(path)?;
+        let mut dst = tempfile::NamedTempFile::new()?;
+        let len = path.metadata()?.len();
+        ensure!(
+            len <= CART_LIMIT && len.saturating_add(64 << 20) <= fs2::available_space(dst.path())?,
+            "cartridge exceeds 8 GiB or insufficient temporary disk space"
+        );
+        let mut hash = Sha256::new();
+        let mut buf = vec![0; 1 << 20];
+        let mut copied = 0;
+        loop {
+            let n = src.read(&mut buf)?;
+            if n == 0 {
+                break;
+            }
+            copied += n as u64;
+            ensure!(copied <= len, "cartridge changed during read");
+            hash.update(&buf[..n]);
+            dst.write_all(&buf[..n])?;
+        }
+        ensure!(copied == len, "incomplete cartridge");
+        let digest = hex::encode(hash.finalize());
+        let temp = dst.into_temp_path();
+        let file = File::open(&temp)?;
+        temp.close()?;
+        let (stdin, tx) = io::pipe()?;
+        let (mut rx, stdout) = io::pipe()?;
+        let (mut log, stderr) = io::pipe()?;
+        let (req, send) = io::pipe()?;
+        let (receive, reply) = io::pipe()?;
+        let mut process = platform::spawn(
+            &std::env::current_exe()?,
+            &[
+                raw(&stdin),
+                raw(&stdout),
+                raw(&stderr),
+                raw(&file),
+                raw(&send),
+                raw(&receive),
+            ],
+        )
+        .context("creating restricted player")?;
+        drop((stdin, stdout, stderr, send, receive));
+        let messages=Arc::new(Mutex::new(String::new()));
+        let last=messages.clone();
+        thread::spawn(move || {
+            let mut buf=[0;4096];
+            let mut budget=1<<20;
+            while let Ok(n)=log.read(&mut buf){
+                if n==0{break}
+                if budget==0{continue}
+                let text=String::from_utf8_lossy(&buf[..n]).chars()
+                    .filter(|c|!c.is_control()||matches!(c,'\n'|'\t')).collect::<String>();
+                let _=io::stderr().write_all(text.as_bytes());
+                budget=usize::saturating_sub(budget,n);
+                if let Ok(mut lines)=last.lock(){
+                    lines.push_str(&text);
+                    let cut=lines.ceil_char_boundary(lines.len().saturating_sub(2048));
+                    lines.drain(..cut);
+                }
+            }
+        });
+        let (a, b) = bounded(1);
+        let (c, replies) = bounded(1);
+        thread::spawn(move || {
+            let meta = (|| -> Result<_> {
+                let json = ipc::read::<String>(&mut rx, 1 << 20)?;
+                let raw: Option<(u32, u32, serde_bytes::ByteBuf)> =
+                    ipc::read(&mut rx, (4 << 20) + 32)?;
+                let cover = if let Some((w, h, data)) = raw {
+                    ensure!(
+                        (1..=1024).contains(&w)
+                            && (1..=1024).contains(&h)
+                            && data.len() == (w * h * 4) as usize,
+                        "invalid cover"
+                    );
+                    Some(Arc::new((w, h, data.into_vec())))
+                } else {
+                    None
+                };
+                Ok((serde_json::from_str::<Manifest>(&json)?, cover))
+            })();
+            if a.send(meta).is_err() {
+                return;
+            }
+            loop {
+                let output = Output::receive(&mut rx).context("reading worker frame");
+                let failed = output.is_err();
+                if c.send(output).is_err() || failed {
+                    return;
+                }
+            }
+        });
+        let info = b
+            .recv_timeout(Duration::from_secs(60))
+            .context("timed out opening cart")
+            .and_then(|m| m);
+        let (manifest, cover) = match info {
+            Ok(m) => m,
+            Err(e) => {
+                let _ = process.kill();
+                let _ = process.wait();
+                return Err(e.context(format!("cartridge rejected: {}",messages.lock().unwrap().trim())));
+            }
+        };
+        Ok(Self {
+            save_thread:None,
+            log:messages,
+            process,
+            manifest,
+            cover,
+            digest,
+            tx,
+            replies,
+            early: None,
+            saves: Some((req, reply)),
+            progress: Default::default(),
+        })
+    }
+    pub fn inspect(path: &Path) -> Result<Metadata> {
+        let mut session = Self::open(path)?;
+        ipc::write(&mut session.tx, &Option::<ipc::Launch>::None)?;
+        session.wait_for_exit()?;
+        Ok((
+            session.manifest.clone(),
+            session.digest.clone(),
+            session.cover.take(),
+        ))
+    }
+    pub fn start(&mut self, root: PathBuf, opts: ipc::Launch) -> Result<()> {
+        let (mut req, mut reply) = self.saves.take().context("already playing")?;
+        let mut store = crate::saves::Store::open(root)?;
+        let progress = self.progress.clone();
+        self.save_thread=Some(thread::spawn(move || {
+            while let Ok(request) = ipc::read::<Request>(&mut req, ipc::QUOTA + 4096) {
+                if request.op == "progress" {
+                    // Said, not asked: there is no reply.
+                    progress.store(request.bytes.first().map_or(0, |p| *p.min(&100)), Ordering::Relaxed);
+                    continue;
+                }
+                let result: Reply = store
+                    .handle(request)
+                    .map(Into::into)
+                    .map_err(|e| e.to_string());
+                if ipc::write(&mut reply, &result).is_err() {
+                    break;
+                }
+            }
+        }));
+        ipc::write(&mut self.tx, &Some(opts))
+    }
+    /// A handle of the game's process (a shared picture's memory), as one of this process's.
+    pub fn adopt(&self, handle: u64) -> io::Result<u64> {
+        self.process.adopt(handle)
+    }
+    pub fn send(&mut self, frame: &Frame) -> Result<()> {
+        ipc::write(&mut self.tx, frame)
+    }
+    /// Sleep until the game's reply has come, or for `delay`.
+    pub fn wait(&mut self, delay: Duration) {
+        if self.early.is_none() {
+            self.early = self.replies.recv_timeout(delay).ok()
+        }
+    }
+    pub fn receive(&mut self, delay: Duration) -> Result<Option<Output>> {
+        let reply = match self.early.take() {
+            Some(reply) => Ok(reply),
+            None => self.replies.recv_timeout(delay),
+        };
+        match reply {
+            Ok(Ok(output)) => Ok(Some(output)),
+            Ok(Err(e)) => {
+                // A closed pipe can precede child exit by a scheduler tick.
+                for _ in 0..10 {
+                    if let Some(status) = self.process.try_wait()? {
+                        return Err(e.context(format!("worker exited with {status}: {}",self.log.lock().unwrap().trim())));
+                    }
+                    thread::sleep(Duration::from_millis(5));
+                }
+                Err(e)
+            }
+            Err(crossbeam_channel::RecvTimeoutError::Timeout) => Ok(None),
+            Err(_) => anyhow::bail!(
+                "worker disconnected (status {:?})",
+                self.process.try_wait()?
+            ),
+        }
+    }
+    pub fn stop(mut self) -> Result<()> {
+        let _ = self.send(&Frame {
+            hidden: false,
+            sensors: vec![],
+            quit: true,
+            gamepads: vec![],
+            events: vec![],
+            elapsed: 0.,
+        });
+        self.wait_for_exit()
+    }
+    fn wait_for_exit(&mut self) -> Result<()> {
+        // As long as a game has to save in, once told that it is closing.
+        for _ in 0..ipc::QUIT_GRACE_MS / 5 {
+            if let Some(code) = self.process.try_wait()? {
+                ensure!(code == 0, "worker exited with {code}");
+                return Ok(());
+            }
+            thread::sleep(Duration::from_millis(5))
+        }
+        anyhow::bail!("worker did not stop")
+    }
+}

@@ -1,0 +1,23 @@
+# x86-64-v3 (AVX2, FMA, BMI2: Intel Haswell 2013, AMD Excavator 2015, and
+# later) for everything on x64: our crates, their dependencies, and the C
+# and C++ that comes with them. The Pi 5 builds for its own CPU.
+[target.x86_64-pc-windows-msvc]
+linker = "rust-lld.exe"
+rustflags = ["-C", "target-cpu=x86-64-v3", "-C", "target-feature=+crt-static"]
+
+[target.x86_64-unknown-linux-gnu]
+rustflags = ["-C", "target-cpu=x86-64-v3"]
+
+[target.aarch64-unknown-linux-gnu]
+rustflags = ["-C", "target-cpu=cortex-a76"]
+
+[env]
+CFLAGS_x86_64_pc_windows_msvc = "/O1 /Os /arch:AVX2"
+CXXFLAGS_x86_64_pc_windows_msvc = "/O1 /Os /arch:AVX2"
+CFLAGS_x86_64_unknown_linux_gnu = "-Os -march=x86-64-v3"
+CXXFLAGS_x86_64_unknown_linux_gnu = "-Os -march=x86-64-v3"
+CFLAGS_aarch64_unknown_linux_gnu = "-Os -mcpu=cortex-a76"
+CXXFLAGS_aarch64_unknown_linux_gnu = "-Os -mcpu=cortex-a76"
+CMAKE_TOOLCHAIN_FILE_x86_64_pc_windows_msvc = { value = "tools/sdl.cmake", relative = true }
+CMAKE_TOOLCHAIN_FILE_x86_64_unknown_linux_gnu = { value = "tools/sdl.cmake", relative = true }
+CMAKE_TOOLCHAIN_FILE_aarch64_unknown_linux_gnu = { value = "tools/sdl.cmake", relative = true }
