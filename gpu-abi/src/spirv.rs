@@ -104,6 +104,12 @@ pub fn visit(words: &[u32], mut read: impl FnMut(usize, u32, &[u32])) -> Result<
             51 | 52 if workgroup_size.is_some_and(|id| inst.get(2) == Some(&id)) => {
                 return Err("unsupported specialized WorkgroupSize. Use fixed workgroup dimensions".into());
             }
+            // OpDecorationGroup, OpGroupDecorate, OpGroupMemberDecorate: a
+            // binding, block or built-in given through a group is one that
+            // reflection, which reads each target's own decorations, misses.
+            73..=75 => {
+                return Err("unsupported SPIR-V decoration group. Decorate each variable and type directly".into());
+            }
             // LocalSizeId requires maintenance4 on the logical device.
             331 if inst.get(2) == Some(&38) => {
                 return Err("unsupported LocalSizeId. Compile compute shaders with fixed LocalSize dimensions".into());

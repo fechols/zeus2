@@ -344,19 +344,19 @@ impl<T> Linker<T> {
             !memory.needs_sites() || module.0.sparse,
             "sparse memory needs first-touch sites"
         );
-        let mut tables = Vec::new();
         let mut total = 0;
-        for (ty, init) in &m.tables {
+        for (ty, _) in &m.tables {
             ensure!(ty.initial <= MAX_TABLE - total, "table allocation limit");
             total += ty.initial;
-            tables.push(vec![*init; ty.initial as usize])
         }
-        // An instance's tables are of its memory's budget, as its memory is.
+        // An instance's tables are of its memory's budget, as its memory
+        // is: asked for before any of them is made.
         let mut table_pages = 0;
         ensure!(
             table_room(&memory, &mut table_pages, total as usize),
             "no memory left for the tables"
         );
+        let mut tables: Vec<_> = m.tables.iter().map(|(ty, init)| vec![*init; ty.initial as usize]).collect();
         // (Given back if the instance is not made after all, and when it ends.)
         let table_pages = TablePages(memory.clone(), table_pages);
         let mut elems = vec![];

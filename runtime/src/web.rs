@@ -437,8 +437,15 @@ fn fd_write(c: &mut Call<'_>, a: &[u64]) -> Result<u64> {
     Ok(0)
 }
 fn random(c: &mut Call<'_>, a: &[u64]) -> Result<u64> {
-    let mut v = vec![0; a[1].min(65536) as usize];
-    getrandom::fill(&mut v).map_err(|e| anyhow!("{e}"))?;
-    c.memory.write(a[0], &v)?;
+    // All of what was asked for, a piece at a time: a caller told of
+    // success takes every byte to be random.
+    let (mut at, mut left) = (a[0], a[1]);
+    let mut v = [0; 4096];
+    while left > 0 {
+        let n = left.min(v.len() as u64) as usize;
+        getrandom::fill(&mut v[..n]).map_err(|e| anyhow!("{e}"))?;
+        c.memory.write(at, &v[..n])?;
+        (at, left) = (at + n as u64, left - n as u64);
+    }
     Ok(0)
 }

@@ -398,7 +398,11 @@ impl Player {
         // A screenshot is of the game: it is taken before anything of the
         // console's is drawn over the picture.
         if std::mem::take(&mut self.shoot) {
-            let message = self.shot(root, ui).map(|path| path.display().to_string()).unwrap_or_else(|e| e.to_string());
+            let message = match self.shot(root, ui) {
+                Ok(path) => format!("{} — {}", t["shotSaved"], path.display()),
+                Err(e) => e.to_string(),
+            };
+            // The player is told, on the screen: in the menu if it is open.
             match &mut self.paused {
                 Some(overlay) => overlay.2 = message,
                 None => {
@@ -449,8 +453,15 @@ impl Player {
             if nav.press(ui, &t["resume"]) || k.on(draw::BACK) {
                 action = Some(Control::Resume)
             }
+            // Asked twice: what was not saved is lost, and the row is
+            // one beside the one that returns to the game.
+            let sure = format!("{}?", t["restart"]);
             if nav.press(ui, &t["restart"]) {
-                action = Some(Control::Restart)
+                if *message == sure {
+                    action = Some(Control::Restart)
+                } else {
+                    *message = sure
+                }
             }
             if nav.press(ui, &t["shot"]) {
                 action = Some(Control::Shot)
@@ -491,6 +502,16 @@ fn limit(audio: &mut [u8]) {
 }
 
 // Apply mono at the speaker output. Leave the game's stereo graph intact.
+
+#[cfg(test)]
+#[test]
+fn sound_is_limited_before_the_speakers() {
+    let mut audio: Vec<u8> = [0.25f32, -0.5, 1000., -1e30, f32::NAN, f32::INFINITY, f32::NEG_INFINITY].iter().flat_map(|v| v.to_le_bytes()).collect();
+    limit(&mut audio);
+    let out: Vec<f32> = audio.as_chunks::<4>().0.iter().map(|s| f32::from_le_bytes(*s)).collect();
+    assert_eq!(out, [0.25, -0.5, 1., -1., 0., 0., 0.]);
+}
+
 fn mix_mono(audio: &mut [u8]) {
     for [l, r] in audio.as_chunks_mut::<4>().0.as_chunks_mut::<2>().0 {
         let m = (f32::from_le_bytes(*l) * 0.5 + f32::from_le_bytes(*r) * 0.5).to_le_bytes();
@@ -611,6 +632,31 @@ fn start(mut session: Session, path: &Path, expected: Option<&str>, share: bool,
     Ok(Player { stats: Stats::default(), size: (0, 0), session, path, pixels, start, pending: None, paused: None, sent_hidden: false, pressed: input::Pressed::default(), pointer_lock: false, keyboard: Default::default(), sensors: 0, gestures: Default::default(), accounted: 0, next: start, fps: 0., last: None, shown: None, sounded: false, shoot: false, note: None })
 }
 
+/// The first of the system's languages the console has, if any.
+fn preferred(have: &[(&'static str, &'static str)]) -> Option<&'static str> {
+    use sdl3::sys::{locale::SDL_GetPreferredLocales, stdinc::SDL_free};
+    let mut count = 0;
+    // SAFETY: SDL gives an array of `count` locales, or null, to be freed once.
+    let list = unsafe { SDL_GetPreferredLocales(&mut count) };
+    if list.is_null() {
+        return None;
+    }
+    let text = |s: *const std::ffi::c_char| (!s.is_null()).then(|| unsafe { std::ffi::CStr::from_ptr(s) }.to_string_lossy().into_owned());
+    // SAFETY: `count` valid pointers, each to a locale that outlives the array.
+    let wanted: Vec<_> = (0..count as usize).filter_map(|i| unsafe { (*list.add(i)).as_ref() }).map(|l| (text(l.language).unwrap_or_default(), text(l.country))).collect();
+    // SAFETY: the array is SDL's allocation, used no more.
+    unsafe { SDL_free(list.cast()) };
+    wanted.iter().find_map(|(language, country)| locale_for(language, country.as_deref(), have))
+}
+/// The console's language for a system's: Chinese only as it is written
+/// in the simplified script, which Taiwan, Hong Kong and Macau do not use.
+fn locale_for(language: &str, country: Option<&str>, have: &[(&'static str, &'static str)]) -> Option<&'static str> {
+    if language == "zh" && matches!(country, Some("TW" | "HK" | "MO")) {
+        return None;
+    }
+    have.iter().map(|l| l.0).find(|id| id.split('-').next() == Some(language))
+}
+
 const STEPS: [(&str, u32); 10] = [("up", 1 << 12), ("down", 1 << 13), ("left", 1 << 14), ("right", 1 << 15), ("ok", 1), ("back", 2), ("search", 4), ("more", 8), ("lb", 1 << 4), ("rb", 1 << 5)];
 
 /// The buttons held on any controller, as bits in the web's standard
@@ -686,6 +732,13 @@ pub fn run(cart: Option<PathBuf>, mut roots: Vec<PathBuf>, script: Option<String
     let sound = audio(&sdl).ok();
     let strings: Strings = serde_json::from_str(include_str!("../assets/locales.json"))?;
     ensure!(strings.contains_key(&settings.locale), "unsupported language");
+    if settings.fresh {
+        // A new console speaks the language of the system it is on.
+        if let Some(locale) = preferred(&ui.locales) {
+            settings.locale = locale.into();
+            settings.active().name = format!("{} 1", strings[locale]["player"]);
+        }
+    }
     if roots.is_empty() {
         roots.push(std::env::current_dir()?);
         roots.push(std::env::current_exe()?.parent().unwrap().to_owned());
@@ -705,6 +758,8 @@ pub fn run(cart: Option<PathBuf>, mut roots: Vec<PathBuf>, script: Option<String
     let (mut applied, mut saved) = (None, String::new());
     let (mut view, mut locked) = (View::default(), false);
     let (mut buttons, mut repeat) = (0, Instant::now());
+    // When the mouse last did anything: its pointer is shown a while after.
+    let mut pointed = None::<Instant>;
     let mut desktop = None::<crate::display::Desktop>;
     // F11 goes back to whichever full screen the player last chose.
     let mut last_fullscreen = 2;
@@ -767,8 +822,11 @@ pub fn run(cart: Option<PathBuf>, mut roots: Vec<PathBuf>, script: Option<String
         let points = ui.canvas.window().pixel_density() / ui.u;
         for e in pump.poll_iter() {
             input.event(&e, view);
-            if matches!(e, Event::KeyDown { .. } | Event::MouseButtonDown { .. } | Event::FingerDown { .. }) {
+            if matches!(e, Event::KeyDown { .. } | Event::MouseButtonDown { .. } | Event::FingerDown { .. } | Event::PenDown { .. }) {
                 gamepad_hints = false;
+            }
+            if matches!(e, Event::MouseMotion { .. } | Event::MouseButtonDown { .. } | Event::MouseWheel { .. }) {
+                pointed = Some(Instant::now());
             }
             match e {
                 Event::Quit { .. } => quit = true,
@@ -780,6 +838,8 @@ pub fn run(cart: Option<PathBuf>, mut roots: Vec<PathBuf>, script: Option<String
                 Event::TextInput { text, .. } => ui.typed += &text,
                 Event::MouseButtonDown { mouse_btn: MouseButton::Left, x, y, .. } => ui.click = Some((x * points, y * points)),
                 Event::FingerDown { x, y, .. } => ui.click = Some((x * ui.w, y * ui.h)),
+                // A pen is no mouse to SDL here (`input::hints`): its touch is the press.
+                Event::PenDown { x, y, .. } => ui.click = Some((x * points, y * points)),
                 Event::MouseWheel { y, mouse_x, mouse_y, .. } => ui.wheel = (mouse_x * points, mouse_y * points, y),
                 // (A Wayland compositor may say so of a window it has not shown yet.)
                 Event::Window { win_event: WindowEvent::Minimized | WindowEvent::FocusLost, .. } => away = true,
@@ -813,10 +873,12 @@ pub fn run(cart: Option<PathBuf>, mut roots: Vec<PathBuf>, script: Option<String
             repeat = now + Duration::from_millis(90)
         }
         buttons = bits;
-        keys.0 |= fresh & 0xf03f;
+        keys.0 |= fresh & 0xf23f;
         if let Some(p) = &mut player {
             let playing = p.paused.is_none() && !p.typing();
             toggled |= p.gestures.poll(&pads, now, playing);
+            // In the menu Start is the way back to the game, as it was the way in.
+            toggled |= p.paused.is_some() && fresh & draw::START != 0 && bits & 1 << 8 == 0;
         }
         // The on-screen keyboard is the controller's (and the pointer's): a
         // real keyboard's own keys go to the game.
@@ -882,7 +944,10 @@ pub fn run(cart: Option<PathBuf>, mut roots: Vec<PathBuf>, script: Option<String
                 p.resume(&mut input);
             }
             let elapsed = p.elapsed();
-            settings.account(&root, elapsed.as_secs(), &mut p.accounted, false)?;
+            // (The time is counted in any case; only its being kept can fail.)
+            if let Err(e) = settings.account(&root, elapsed.as_secs(), &mut p.accounted, false) {
+                eprintln!("zeus2: the time played is not kept: {e:#}");
+            }
             let restart = control == Some(Control::Restart) || rebuilt;
             let reason = if settings.player().expired() { "time_limit" }
                 else if restart { "restart" }
@@ -909,6 +974,10 @@ pub fn run(cart: Option<PathBuf>, mut roots: Vec<PathBuf>, script: Option<String
                 input.silence();
                 if let Some(stream) = &sound {
                     let _ = stream.clear();
+                }
+                if reason == "time_limit" && !failed {
+                    // Why the game closed, for whoever was playing it.
+                    menu.message = strings[&settings.locale]["timeUp"].clone();
                 }
                 if reason == "seconds" && !failed { return Ok(false); }
                 if restart && !failed && !settings.player().expired() {
@@ -989,7 +1058,7 @@ pub fn run(cart: Option<PathBuf>, mut roots: Vec<PathBuf>, script: Option<String
                 let items = scan.items;
                 problems = scan.problems;
                 if d != drives || library.iter().map(|g| &g.digest).ne(items.iter().map(|g| &g.digest)) {
-                    menu.reset()
+                    menu.settle()
                 }
                 (drives, library) = (d, items);
                 refresh = Instant::now() + Duration::from_secs(10);
@@ -1015,7 +1084,10 @@ pub fn run(cart: Option<PathBuf>, mut roots: Vec<PathBuf>, script: Option<String
             };
             match menu.draw(&mut ui, &mut settings, &strings, shelf, keys) {
                 Some(Action::Exit) => return Ok(false),
-                Some(Action::Rescan) => refresh = Instant::now(),
+                Some(Action::Rescan) => {
+                    library::retry();
+                    refresh = Instant::now()
+                }
                 Some(Action::Launch(i, share)) => {
                     let item = library.get(i).context("missing game")?;
                     menu.reset();
@@ -1026,11 +1098,17 @@ pub fn run(cart: Option<PathBuf>, mut roots: Vec<PathBuf>, script: Option<String
         }
         // Keep what the menus changed; in a game only the console's settings are changed by hand.
         if c != settings.console || player.is_none() && saved != serde_json::to_string(&settings)? {
-            settings.save(&root)?;
+            // A full disk is said, and is no reason to end a game being played.
+            if let Err(e) = settings.save(&root) {
+                eprintln!("zeus2: the settings are not kept: {e:#}");
+                menu.message = format!("{e:#}");
+            }
             saved = serde_json::to_string(&settings)?;
         }
         // The pointer is the game's only while the game has the screen.
-        sdl.mouse().show_cursor(!player.as_ref().is_some_and(|p| p.paused.is_none()));
+        // (And the console's own only while a mouse is being used.)
+        let used = pointed.is_some_and(|at| at.elapsed() < Duration::from_secs(4));
+        sdl.mouse().show_cursor(used && !player.as_ref().is_some_and(|p| p.paused.is_none()));
         let lock = player.as_ref().is_some_and(|p| p.pointer_lock && p.paused.is_none());
         if lock != locked {
             locked = lock;
@@ -1087,6 +1165,15 @@ mod tests {
         assert_eq!(stats.series[0], [1_000_000]);
     }
 
+    #[test]
+    fn a_new_console_takes_the_systems_language() {
+        assert_eq!(locale_for("pt", Some("PT"), &LOCALES), Some("pt-BR"));
+        assert_eq!(locale_for("es", None, &LOCALES), Some("es-ES"));
+        assert_eq!(locale_for("zh", Some("CN"), &LOCALES), Some("zh-Hans"));
+        assert_eq!(locale_for("zh", Some("TW"), &LOCALES), None);
+        assert_eq!(locale_for("it", Some("IT"), &LOCALES), None);
+        assert_eq!(locale_for("ja", None, &LOCALES[..3]), None);
+    }
     #[test]
     fn locale_parity() {
         let strings: Strings = serde_json::from_str(include_str!("../assets/locales.json")).unwrap();

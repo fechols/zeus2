@@ -88,6 +88,50 @@ impl Drop for Profile {
         }
     }
 }
+/// Remove the profiles of consoles that ended without removing theirs (a
+/// crash, or the power): each launch registers one, named with its
+/// console's process, and Windows keeps them until they are deleted.
+pub fn sweep() {
+    use windows_sys::Win32::System::Registry::*;
+    const MAPPINGS: &str = "Software\\Classes\\Local Settings\\Software\\Microsoft\\Windows\\CurrentVersion\\AppContainer\\Mappings";
+    let mut stale = Vec::new();
+    // SAFETY: buffers of the lengths given, and a key closed once.
+    unsafe {
+        let mut key = null_mut();
+        if RegOpenKeyExW(HKEY_CURRENT_USER, wide(MAPPINGS).as_ptr(), 0, KEY_READ, &mut key) != 0 {
+            return;
+        }
+        for i in 0.. {
+            let (mut name, mut len) = ([0u16; 256], 256);
+            if RegEnumKeyExW(key, i, name.as_mut_ptr(), &mut len, null(), null_mut(), null_mut(), null_mut()) != 0 {
+                break;
+            }
+            let (mut moniker, mut bytes) = ([0u16; 256], 510);
+            if RegGetValueW(key, name.as_ptr(), wide("Moniker").as_ptr(), RRF_RT_REG_SZ, null_mut(), moniker.as_mut_ptr().cast(), &mut bytes) != 0 {
+                continue;
+            }
+            let moniker = String::from_utf16_lossy(&moniker);
+            let moniker = moniker.trim_end_matches('\0').to_ascii_lowercase();
+            let Some(pid) = moniker.strip_prefix("zeus.game.").and_then(|rest| rest.split('.').next()?.parse::<u32>().ok()) else {
+                continue;
+            };
+            // One whose console is still running is that console's.
+            let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+            let mut code = 0;
+            let running = !process.is_null() && GetExitCodeProcess(process, &mut code) != 0 && code == 259;
+            if !process.is_null() {
+                CloseHandle(process);
+            }
+            if !running && pid != std::process::id() {
+                stale.push(moniker);
+            }
+        }
+        RegCloseKey(key);
+        for moniker in stale {
+            DeleteAppContainerProfile(wide(moniker).as_ptr());
+        }
+    }
+}
 // LPAC has no registry access by default. The system loader and Vulkan
 // ICD discovery need read access to Windows' registered components.
 // lpacMedia permits the NVIDIA Vulkan driver to enumerate the device.
@@ -189,6 +233,25 @@ pub fn spawn(exe: &Path, handles: &[usize]) -> io::Result<Process> {
             JobObjectExtendedLimitInformation,
             &limits as *const _ as *const std::ffi::c_void,
             size_of_val(&limits) as u32,
+        ))?;
+        // The game has no window, and nothing of the desktop's is its to
+        // use: not the clipboard, the display's settings, another
+        // program's windows or the session's end.
+        let ui = JOBOBJECT_BASIC_UI_RESTRICTIONS {
+            UIRestrictionsClass: JOB_OBJECT_UILIMIT_DESKTOP
+                | JOB_OBJECT_UILIMIT_DISPLAYSETTINGS
+                | JOB_OBJECT_UILIMIT_EXITWINDOWS
+                | JOB_OBJECT_UILIMIT_GLOBALATOMS
+                | JOB_OBJECT_UILIMIT_HANDLES
+                | JOB_OBJECT_UILIMIT_READCLIPBOARD
+                | JOB_OBJECT_UILIMIT_SYSTEMPARAMETERS
+                | JOB_OBJECT_UILIMIT_WRITECLIPBOARD,
+        };
+        check(SetInformationJobObject(
+            job.as_raw_handle(),
+            JobObjectBasicUIRestrictions,
+            &ui as *const _ as *const std::ffi::c_void,
+            size_of_val(&ui) as u32,
         ))?;
         let proc = GetCurrentProcess();
         let copies = handles

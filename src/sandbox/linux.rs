@@ -516,7 +516,12 @@ fn filter() -> io::Result<()> {
     }
 }
 pub fn enter() -> io::Result<()> {
-    namespaces().map_err(|e| io::Error::other(format!("namespace isolation: {e}")))?;
+    namespaces().map_err(|e| {
+        // What Ubuntu 24.04 and later do by default, through AppArmor.
+        let denied = matches!(e.raw_os_error(), Some(libc::EPERM | libc::EACCES));
+        let hint = if denied { ". Unprivileged user namespaces are not allowed here: allow them for zeus2, or set kernel.apparmor_restrict_unprivileged_userns=0" } else { "" };
+        io::Error::other(format!("namespace isolation: {e}{hint}"))
+    })?;
     landlock().map_err(|e| io::Error::other(format!("Landlock: {e}")))?;
     filter()
 }

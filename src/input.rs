@@ -480,7 +480,7 @@ impl Script {
     }
     pub fn new() -> Result<Self> {
         use sdl3::sys::joystick::*;
-        sdl3::hint::set("SDL_VIDEODRIVER", "dummy");
+        sdl3::hint::set("SDL_VIDEO_DRIVER", "dummy");
         hints();
         let sdl = sdl3::init()?;
         let pump = sdl.event_pump()?;

@@ -1,4 +1,5 @@
-/* A first picture without shaders. Change the clear colour and save to reload. */
+/* A first picture without shaders. Change the clear colour, then build and
+   pack again: a console started with --watch plays the new cartridge. */
 #include <math.h>
 #include <web.h>
 #include <webgpu/webgpu.h>

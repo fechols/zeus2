@@ -229,6 +229,10 @@ pub fn pack(root: &std::path::Path, out: &mut std::fs::File) -> Result<()> {
         if entry.file_type().is_dir() {
             continue;
         }
+        // What a file manager leaves in a folder is no part of the game.
+        if matches!(entry.file_name().to_str(), Some(".DS_Store" | "Thumbs.db" | "desktop.ini")) {
+            continue;
+        }
         ensure!(
             entry.file_type().is_file(),
             "expected a regular file at {}",

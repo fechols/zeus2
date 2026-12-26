@@ -265,10 +265,12 @@ fn misc(id: u32, st: &mut State, s: &mut [u128; 3], imm: u64) -> Result<()> {
                 let old = tab.len();
                 let delta = y;
                 let max = ty.maximum.unwrap_or(MAX_TABLE).min(MAX_TABLE);
+                // (The room is asked for last: a table that could not be made
+                // larger has taken nothing of the budget.)
                 if delta > max as usize - old
                     || delta > MAX_TABLE as usize - all
-                    || !crate::runtime::table_room(&st.memory, &mut st.table_pages.1, all + delta)
                     || tab.try_reserve(delta).is_err()
+                    || !crate::runtime::table_room(&st.memory, &mut st.table_pages.1, all + delta)
                 {
                     s[0] = u32::MAX as u128;
                 } else {

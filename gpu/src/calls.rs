@@ -179,7 +179,14 @@ impl Calls for Engine {
                 let mut held = self.surface.bytes(config.width, config.height);
                 self.hold(held)?;
                 // Pictures the console can open, where it asked and the GPU can.
-                if self.surface.share && format == wgpu::TextureFormat::Rgba8Unorm && crate::share::USAGE.contains(usage) {
+                // The shared image is made by Vulkan itself, which checks
+                // nothing wgpu would: only a size the console opens and the
+                // picture's own two formats go that way. Anything else is
+                // copied, where wgpu validates it.
+                let sharable = (1..=crate::share::LARGEST).contains(&config.width)
+                    && (1..=crate::share::LARGEST).contains(&config.height)
+                    && view_formats.iter().all(|f| f.remove_srgb_suffix() == wgpu::TextureFormat::Rgba8Unorm);
+                if self.surface.share && sharable && format == wgpu::TextureFormat::Rgba8Unorm && crate::share::USAGE.contains(usage) {
                     match self.surface.configure_shared(&self.device, &self.queue, (config.width, config.height), &view_formats) {
                         Ok(()) => {
                             self.surface_held = held;
@@ -433,12 +440,19 @@ impl Calls for Engine {
                 self.device(a(0)?)?;
                 let mut buffers = Vec::new();
                 // An array of handles: a cartridge's pointers.
-                for handle in g.array::<Ptr>(a(2)?, a(1)?)? {
+                let handles = g.array::<Ptr>(a(2)?, a(1)?)?;
+                // All of them are looked at before any is taken: one that
+                // is refused leaves the others to be submitted another time.
+                for (i, &handle) in handles.iter().enumerate() {
                     match self.object(handle)? {
-                        Object::CommandBuffer(b) => {
-                            buffers.push(b.take().ok_or("a command buffer submitted twice")?);
-                        }
+                        Object::CommandBuffer(Some(_)) if !handles[..i].contains(&handle) => {}
+                        Object::CommandBuffer(_) => return Err("a command buffer submitted twice".into()),
                         other => return Err(format!("{} where a command buffer is needed", other.kind())),
+                    }
+                }
+                for handle in handles {
+                    if let Object::CommandBuffer(b) = self.object(handle)? {
+                        buffers.extend(b.take());
                     }
                 }
                 self.queue.submit(buffers);
@@ -891,7 +905,26 @@ impl Calls for Engine {
                 }
                 let asked: abi::Limits = g.get(a(1)?)?;
                 let out = abi::Limits { next_in_chain: asked.next_in_chain, ..limits_of(&self.device.limits()) };
-                g.put(a(1)?, &out.bytes())?;
+                // Field by field over the cartridge's own bytes: the gaps
+                // between fields keep what it had there, not this process's.
+                let mut bytes = asked.bytes();
+                macro_rules! fields {
+                    ($($field:ident)*) => {$({
+                        let (at, value) = (std::mem::offset_of!(abi::Limits, $field), out.$field.to_le_bytes());
+                        bytes[at..at + value.len()].copy_from_slice(&value);
+                    })*};
+                }
+                fields!(next_in_chain max_texture_dimension_1d max_texture_dimension_2d max_texture_dimension_3d max_texture_array_layers
+                    max_bind_groups max_bind_groups_plus_vertex_buffers max_bindings_per_bind_group
+                    max_dynamic_uniform_buffers_per_pipeline_layout max_dynamic_storage_buffers_per_pipeline_layout
+                    max_sampled_textures_per_shader_stage max_samplers_per_shader_stage max_storage_buffers_per_shader_stage
+                    max_storage_textures_per_shader_stage max_uniform_buffers_per_shader_stage max_uniform_buffer_binding_size
+                    max_storage_buffer_binding_size min_uniform_buffer_offset_alignment min_storage_buffer_offset_alignment
+                    max_vertex_buffers max_buffer_size max_vertex_attributes max_vertex_buffer_array_stride
+                    max_inter_stage_shader_variables max_color_attachments max_color_attachment_bytes_per_sample
+                    max_compute_workgroup_storage_size max_compute_invocations_per_workgroup max_compute_workgroup_size_x
+                    max_compute_workgroup_size_y max_compute_workgroup_size_z max_compute_workgroups_per_dimension max_immediate_size);
+                g.put(a(1)?, &bytes)?;
                 Ok(STATUS_SUCCESS)
             }
             call::ADAPTER_HAS_FEATURE | call::DEVICE_HAS_FEATURE => {
@@ -1137,6 +1170,10 @@ impl Calls for Engine {
 
     fn render_recipe(&mut self, g: &Guest, at: u64) -> R<(Recipe, Option<String>)> {
         let desc: abi::RenderPipelineDescriptor = g.get(at)?;
+        // As of a compute pipeline's: ignored, they would leave the shader its defaults.
+        if desc.vertex.constant_count != 0 || g.opt::<abi::FragmentState>(desc.fragment)?.is_some_and(|f| f.constant_count != 0) {
+            return Err("pipeline constants: this console does not have them yet".into());
+        }
         let label = g.string(desc.label)?;
         let mut r = Recipe { layout: self.layout_of(desc.layout)?, vertex: self.module_hash(desc.vertex.module)?, vertex_entry: g.string(desc.vertex.entry_point)?, ..Default::default() };
         for l in g.array::<abi::VertexBufferLayout>(desc.vertex.buffers, desc.vertex.buffer_count)? {

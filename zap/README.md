@@ -20,7 +20,7 @@ fn load(engine: &Engine, wasm: &[u8], cpu: u32) -> zap::Result<Instance<u32>> {
 }
 ```
 
-Create one `Engine::new(Default::default())?` and keep its worker pool alive. Call `instance.call::<_, ()>("_start", ())?` for an SDK command module. Instantiation runs the Wasm start section if present. The exported `_start` is a separate guest entry point. The [crate example](src/lib.rs) is tested with `cargo test`.
+Create one `Engine::new(Default::default())?` and keep its worker pool alive. Call `instance.call::<_, ()>("_start", ())?` for a WASI command module (the console itself calls `_initialize` and `main`). Instantiation runs the Wasm start section if present. The exported `_start` is a separate guest entry point. The [crate example](src/lib.rs) is tested with `cargo test`.
 
 - `compile_with_progress` runs a callback on the calling thread after each batch. Return `false` to cancel. Call it from a loader thread if the main thread draws the loading screen. Use `CompileStats::body_bytes` for progress and `mb_per_sec()` for throughput.
 - To run several guest CPUs, compile once, bind a clone of the same `SharedMemory` for the imported memory and instantiate once per CPU. Each instance owns its globals, tables, stack and host state. Coordinate any repeated guest initialization in the host.

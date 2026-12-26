@@ -133,14 +133,17 @@ impl Gpu {
         };
         let dev = &self.device;
         let made = (|| {
-            ensure!((1..=4096).contains(&p.width) && (1..=4096).contains(&p.height) && p.bytes <= 1 << 28, "a shared picture of no size the console shows");
+            let sizes = 1..=zeus_gpu::share::LARGEST;
+            ensure!(sizes.contains(&p.width) && sizes.contains(&p.height) && p.bytes <= 1 << 28, "a shared picture of no size the console shows");
             let mut external = vk::ExternalMemoryImageCreateInfo::default();
             // SAFETY: a complete description, the same the cartridge's side made its image by.
             let image = unsafe { dev.create_image(&zeus_gpu::share::image_info(p.width, p.height, p.mutable, &mut external), None) }?;
             let mut shown = Shown { image, memory: vk::DeviceMemory::null(), texture: std::ptr::null_mut(), device: dev.clone(), width: p.width, height: p.height };
             // SAFETY: the image and the device's physical device are this instance's.
             let (needs, types) = unsafe { (dev.get_image_memory_requirements(image), self.instance.get_physical_device_memory_properties(self.physical)) };
-            ensure!(needs.size <= p.bytes, "a shared picture needs {} bytes here and has {}", needs.size, p.bytes);
+            // The same image on the same GPU needs the same memory: any
+            // other size is not the allocation the cartridge's side made.
+            ensure!(needs.size == p.bytes, "a shared picture needs {} bytes here and has {}", needs.size, p.bytes);
             let index = (0..types.memory_type_count)
                 .find(|&i| needs.memory_type_bits & (1 << i) != 0 && types.memory_types[i as usize].property_flags.contains(vk::MemoryPropertyFlags::DEVICE_LOCAL))
                 .context("no memory of the GPU's own for a shared picture")?;

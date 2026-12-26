@@ -7,12 +7,18 @@ set -eu
 here=$(cd "$(dirname "$0")" && pwd)
 case $(uname -s) in
     Linux) host=linux ;;
+    Darwin) host=macos ;;
     *) host=windows ;;
 esac
-: "${WASI_SDK:=$HOME/opt/wasi-sdk-35.0-x86_64-$host}"
+case $(uname -m) in
+    aarch64|arm64) arch=arm64 ;;
+    *) arch=x86_64 ;;
+esac
+: "${WASI_SDK:=$HOME/opt/wasi-sdk-35.0-$arch-$host}"
 : "${ZEUS_MAX_MEMORY:=2147483648}"
 [ "${ZEUS_TARGET:-wasm32}" = wasm32 ] || { echo "Zeus 2 requires wasm32" >&2; exit 1; }
-flags="--target=wasm32-wasip1-threads -I$here/include -Os -pthread -msimd128 -mbulk-memory"
+# (The include folder is given on its own, quoted: a path may have spaces.)
+flags="--target=wasm32-wasip1-threads -Os -pthread -msimd128 -mbulk-memory"
 case " $* " in
 *.cpp\ *|*.cc\ *|*.cxx\ *) cc=clang++ std= ;;
 *) cc=clang std=-std=c17 ;;
@@ -39,12 +45,12 @@ for part in web webgpu webgpu_stubs webaudio webaudio_stubs; do
         # Builds at the same time see the whole object or none.
         tmp=$obj.tmp.$$
         trap 'rm -f "$tmp"' EXIT
-        "$compiler" $flags -std=c17 -c "$here/lib/$part.c" -o "$tmp"
+        "$compiler" $flags -I"$here/include" -std=c17 -c "$here/lib/$part.c" -o "$tmp"
         mv -f "$tmp" "$obj"
         trap - EXIT
     fi
 done
-"$WASI_SDK/bin/$cc" $flags $std \
+"$WASI_SDK/bin/$cc" $flags -I"$here/include" $std \
     -mexec-model=reactor \
     -Wl,--export=main,--export-if-defined=wasi_thread_start \
     -Wl,--import-memory,--shared-memory,--max-memory="$ZEUS_MAX_MEMORY" \

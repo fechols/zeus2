@@ -374,6 +374,7 @@ pub const ACCEPT: u32 = 1;
 pub const BACK: u32 = 2;
 pub const SEARCH: u32 = 4;
 pub const MORE: u32 = 8;
+pub const START: u32 = 1 << 9;
 pub const ENTER: u32 = 1 << 17;
 pub const ERASE: u32 = 1 << 18;
 pub const REFRESH: u32 = 1 << 19;
@@ -524,7 +525,7 @@ impl Nav {
         self.choice(ui, &t["window"], &[&t["windowed"], &t["borderless"], &t["fullscreen"], &t["fullscreenWindowed"]], &mut c.mode);
         let rates = [0, 30, 60, 120];
         let mut rate = rates.iter().position(|n| *n == c.fps).unwrap_or(2);
-        self.choice(ui, "FPS", &["—", "30", "60", "120"], &mut rate);
+        self.choice(ui, "FPS", &[t["noLimit"].as_str(), "30", "60", "120"], &mut rate);
         c.fps = rates[rate];
         self.toggle(ui, &t["stats"], &mut c.stats);
     }

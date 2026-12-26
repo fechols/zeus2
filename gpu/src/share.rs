@@ -19,6 +19,10 @@ pub(crate) const HANDED: wgpu::TextureUses = wgpu::TextureUses::RESOURCE;
 pub(crate) const USAGE: wgpu::TextureUsages =
     wgpu::TextureUsages::COPY_SRC.union(wgpu::TextureUsages::COPY_DST).union(wgpu::TextureUsages::TEXTURE_BINDING).union(wgpu::TextureUsages::RENDER_ATTACHMENT);
 
+/// The widest and tallest picture that is shared: the console opens no
+/// larger one, and a larger surface has its pictures copied instead.
+pub const LARGEST: u32 = 4096;
+
 /// A shared picture, for the process that is to open it. Its image is
 /// RGBA8, 2D, one level, optimal tiling, used as `image_info` says.
 #[derive(Clone, Copy, Debug)]

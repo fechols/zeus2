@@ -1,0 +1,119 @@
+"""Write the notices a distribution of Zeus 2 carries: the licence of every
+package that is compiled into the executable, with its text.
+
+    python tools/notices.py --target x86_64-pc-windows-msvc -o THIRD-PARTY.txt
+
+Reads only what Cargo has already downloaded. A package with no licence
+text in its source is listed with its declared licence, and named at the
+end of the run so that a release is not made without looking at it."""
+import argparse
+import json
+from pathlib import Path
+import re
+import subprocess
+import sys
+
+ROOT = Path(__file__).resolve().parents[1]
+# Compiled in from source that is not a Cargo package's own.
+NATIVE = [
+    ("SDL 3 (built by sdl3-sys)", "Zlib", None),
+    ("SPIRV-Tools", "Apache-2.0", ROOT / "vendor/spirv-tools/LICENSE"),
+    ("SPIRV-Headers", "MIT", ROOT / "vendor/spirv-headers/LICENSE"),
+    ("Noto Sans", "OFL-1.1", ROOT / "assets/NotoSans-OFL.txt"),
+    ("web-audio-api 1.8.0 (vendor/web-audio-api)", "MIT", ROOT / "vendor/web-audio-api/LICENSE"),
+    ("Opus (built by opusic-sys)", "BSD-3-Clause", ROOT / "assets/opus-COPYING.txt"),
+]
+# Those only the player has: the packer has no window, font or sound.
+PLAYER = ("SDL", "Noto Sans", "web-audio-api", "Opus")
+TEXTS = re.compile(r"^(licen[sc]e|copying|notice|unlicense)", re.I)
+
+
+def texts(folder):
+    """A package's licence files: those at its top, and in a folder of them."""
+    found = [p for p in sorted(folder.iterdir()) if p.is_file() and TEXTS.match(p.name)]
+    for sub in ("LICENSES", "licenses", "license"):
+        if (folder / sub).is_dir():
+            found += [p for p in sorted((folder / sub).iterdir()) if p.is_file()]
+    return found
+
+
+def collect(package, target, cargo=("cargo",)):
+    def run(*args):
+        return subprocess.check_output([*cargo, *args], cwd=ROOT, text=True, encoding="utf-8")
+
+    meta = json.loads(run("metadata", "--locked", "--format-version", "1"))
+    known = {(p["name"], p["version"]): p for p in meta["packages"]}
+    tree = run("tree", "--locked", "-p", package, "--target", target,
+               "--prefix", "none", "-e", "normal,build", "--format", "{p}")
+    used = set()
+    for line in tree.splitlines():
+        parts = line.split()
+        if len(parts) >= 2 and (parts[0], parts[1].lstrip("v")) in known:
+            used.add((parts[0], parts[1].lstrip("v")))
+    # (The console's own crates are under its own licence, beside this file.)
+    return [known[k] for k in sorted(used) if known[k]["source"]]
+
+
+def write(package, target, out, cargo=("cargo",)):
+    packages = collect(package, target, cargo)
+    # Most packages carry the same few texts: each is written once, under
+    # the names of all that carry it.
+    order, holders, bare = [], {}, []
+
+    def hold(name, text):
+        key = " ".join(text.split())
+        if key not in holders:
+            holders[key] = (text.strip(), [])
+            order.append(key)
+        if name not in holders[key][1]:
+            holders[key][1].append(name)
+
+    lines = [
+        f"{package} contains the software below. Each part is used under the licence",
+        "named beside it. The licence texts and copyright notices found in each",
+        "part's source follow the list; a part under the Mozilla Public License is",
+        "used unchanged, and its source is at the address given.",
+        "",
+    ]
+    names = {p["name"] for p in packages}
+    for name, licence, path in NATIVE:
+        # Only what this executable has: the packer has no SDL and no font.
+        if name.startswith(PLAYER) and package != "zeus2":
+            continue
+        if not path and name.startswith("SDL"):
+            sdl = next((p for p in packages if p["name"] == "sdl3-src"), None)
+            path = sdl and next(iter(Path(sdl["manifest_path"]).parent.rglob("LICENSE.txt")), None)
+        lines.append(f"  {name}  ({licence})")
+        if path:
+            hold(name, path.read_text(encoding="utf-8", errors="replace"))
+        else:
+            bare.append(name)
+    for p in packages:
+        name, licence = f"{p['name']} {p['version']}", p.get("license") or "see its licence file"
+        lines.append(f"  {name}  ({licence})  {p.get('repository') or ''}".rstrip())
+        files = texts(Path(p["manifest_path"]).parent)
+        if not files:
+            bare.append(f"{name} ({licence})")
+        for f in files:
+            hold(name, f.read_text(encoding="utf-8", errors="replace"))
+    for key in order:
+        text, names = holders[key]
+        lines += ["", "=" * 78, "In: " + ", ".join(names), "=" * 78, "", text]
+    Path(out).write_text("\n".join(lines) + "\n", encoding="utf-8", newline="\n")
+    return len(packages), bare
+
+
+def main():
+    args = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    args.add_argument("--package", default="zeus2")
+    args.add_argument("--target", required=True)
+    args.add_argument("-o", "--out", default="THIRD-PARTY.txt")
+    o = args.parse_args()
+    count, bare = write(o.package, o.target, o.out)
+    print(f"{o.out}: {count} packages")
+    for name in bare:
+        print("  no licence text in its source:", name, file=sys.stderr)
+
+
+if __name__ == "__main__":
+    main()

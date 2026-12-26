@@ -304,6 +304,12 @@ fn what_is_outside_the_profile_is_refused() {
     specialized.extend(op(71, &[45, 11, 25])); // BuiltIn WorkgroupSize
     specialized.extend(op(51, &[44, 45, 46, 47, 48])); // OpSpecConstantComposite
     assert!(zeus_gpu_abi::spirv::visit(&specialized, |_, _, _| {}).unwrap_err().contains("specialized WorkgroupSize"));
+    // A binding given through a decoration group is one reflection would miss.
+    for group in [op(73, &[90]), op(74, &[90, 91]), op(75, &[90, 91, 0])] {
+        let mut grouped = good.clone();
+        grouped.extend(group);
+        assert!(zeus_gpu_abi::spirv::visit(&grouped, |_, _, _| {}).unwrap_err().contains("decoration group"));
+    }
     let mut geometry = good.clone();
     geometry[6] = 2;
     assert!(spirv::read(&geometry).is_err());
@@ -633,6 +639,42 @@ fn handles_and_pointers_are_checked() {
     assert_eq!(refused.len(), 10, "{refused:#?}");
     assert!(refused[4].contains("a device where a buffer is needed") && refused[9].starts_with("function 0x999"), "{refused:#?}");
     assert_eq!(e.call(&ram, call::BUFFER_GET_SIZE, &[again]), 64);
+}
+
+#[test]
+fn a_released_texture_that_a_view_keeps_is_still_of_the_budget() {
+    let ram = Ram::new();
+    let Some((mut e, _, device)) = engine(&ram) else { return };
+    e.own = 0;
+    e.own = e.in_use();
+    e.set_vram_budget(8 << 20);
+    let desc = ram.put(abi::TextureDescriptor {
+        usage: flags::texture_usage::TEXTURE_BINDING,
+        dimension: abi::enums::texture_dimension::_2D,
+        size: abi::Extent3D { width: 512, height: 512, depth_or_array_layers: 1 },
+        format: abi::enums::texture_format::RGBA8_UNORM,
+        mip_level_count: 1,
+        sample_count: 1,
+        ..Default::default()
+    });
+    // A megabyte each, let go of at once and kept by its view.
+    let mut views = Vec::new();
+    for _ in 0..64 {
+        let texture = e.call(&ram, call::DEVICE_CREATE_TEXTURE, &[device, desc]);
+        if texture == 0 {
+            break;
+        }
+        views.push(e.call(&ram, call::TEXTURE_CREATE_VIEW, &[texture, 0]));
+        assert_eq!(e.call(&ram, call::TEXTURE_RELEASE, &[texture]), 1);
+    }
+    assert!((4..=8).contains(&views.len()), "{} textures of a megabyte within 8 MB", views.len());
+    assert_eq!(e.vram_held(), 0);
+    assert!(events(&mut e, &ram).iter().any(|told| told.2.contains("out of GPU memory")));
+    // With the views gone the memory is, and there is room again.
+    for view in views {
+        e.call(&ram, call::TEXTURE_VIEW_RELEASE, &[view]);
+    }
+    assert_ne!(e.call(&ram, call::DEVICE_CREATE_TEXTURE, &[device, desc]), 0);
 }
 
 #[test]

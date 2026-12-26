@@ -249,7 +249,44 @@ impl Reservation {
             if libc::mprotect(self.as_ptr().cast(), len, protect) != 0 {
                 return Err(io::Error::last_os_error().into());
             }
+            // An ARM core fetches instructions from a cache of its own,
+            // which what was just written is not yet in.
+            #[cfg(target_arch = "aarch64")]
+            if execute {
+                flush_instructions(self.as_ptr() as usize, len);
+            }
         }
         Ok(())
+    }
+}
+
+/// Make newly written code what the processor executes: write each data
+/// cache line back and drop each instruction cache line, as the
+/// architecture asks of whoever writes code (what `__clear_cache` does).
+///
+/// # Safety
+/// The range is mapped readable.
+#[cfg(all(unix, target_arch = "aarch64"))]
+unsafe fn flush_instructions(start: usize, len: usize) {
+    use core::arch::asm;
+    // SAFETY: CTR_EL0 and these cache operations are open to user code on
+    // Linux; the addresses are the caller's readable range.
+    unsafe {
+        let ctr: u64;
+        asm!("mrs {}, ctr_el0", out(reg) ctr, options(nomem, nostack, preserves_flags));
+        let (data, code) = (4usize << (ctr >> 16 & 15), 4usize << (ctr & 15));
+        let end = start + len;
+        let mut at = start & !(data - 1);
+        while at < end {
+            asm!("dc cvau, {}", in(reg) at, options(nostack, preserves_flags));
+            at += data;
+        }
+        asm!("dsb ish", options(nostack, preserves_flags));
+        let mut at = start & !(code - 1);
+        while at < end {
+            asm!("ic ivau, {}", in(reg) at, options(nostack, preserves_flags));
+            at += code;
+        }
+        asm!("dsb ish", "isb", options(nostack, preserves_flags));
     }
 }

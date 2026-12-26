@@ -152,6 +152,29 @@ impl Drop for Session {
         if let Some(writer)=self.save_thread.take(){let _=writer.join();}
     }
 }
+/// Clear away what earlier consoles that did not end in order have left.
+pub fn tidy() {
+    #[cfg(windows)]
+    thread::spawn(platform::sweep);
+}
+/// Where a large cartridge's snapshot goes when the temporary folder is
+/// memory (a tmpfs, as `/tmp` is on a Raspberry Pi): a snapshot there
+/// would be taken from the memory the game itself is to have.
+pub static CACHE: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
+fn snapshot_folder(_len: u64) -> Option<&'static Path> {
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        let folder = CACHE.get()?;
+        let temp = std::ffi::CString::new(std::env::temp_dir().as_os_str().as_bytes()).ok()?;
+        // SAFETY: a terminated path and a structure for the answer.
+        let mut fs: libc::statfs = unsafe { std::mem::zeroed() };
+        let memory = unsafe { libc::statfs(temp.as_ptr(), &mut fs) } == 0 && fs.f_type as i64 == libc::TMPFS_MAGIC as i64;
+        (memory && _len > 256 << 20 && std::fs::create_dir_all(folder).is_ok()).then_some(folder.as_path())
+    }
+    #[cfg(not(target_os = "linux"))]
+    None
+}
 pub type Log=Arc<Mutex<(String,bool)>>;
 /// Repeat a game's log on the console's own, up to `budget` bytes of it. The
 /// end is kept however much there was: it says why a game stopped.
@@ -181,8 +204,11 @@ impl Session {
     pub fn open(path: &Path) -> Result<Self> {
         ensure!(path.is_file(), "expected a cartridge file");
         let mut src = File::open(path)?;
-        let mut dst = tempfile::NamedTempFile::new()?;
         let len = path.metadata()?.len();
+        let mut dst = match snapshot_folder(len) {
+            Some(folder) => tempfile::NamedTempFile::new_in(folder)?,
+            None => tempfile::NamedTempFile::new()?,
+        };
         ensure!(
             len <= CART_LIMIT && len.saturating_add(64 << 20) <= fs2::available_space(dst.path())?,
             "cartridge exceeds 8 GiB or insufficient temporary disk space"

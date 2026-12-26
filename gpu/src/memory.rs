@@ -30,7 +30,9 @@ pub(crate) fn texture_bytes(format: wgpu::TextureFormat, size: wgpu::Extent3d, d
         _ => 4,
     }) as u64;
     let mut bytes = 0u64;
-    for level in 0..levels.max(1) {
+    // (No texture has more levels than its size has bits: a count beyond
+    // that is refused where the texture is made, and is not counted through.)
+    for level in 0..levels.clamp(1, 32) {
         let (w, h) = ((size.width >> level).max(1) as u64, (size.height >> level).max(1) as u64);
         let layers = match dimension {
             wgpu::TextureDimension::D3 => (size.depth_or_array_layers >> level).max(1),

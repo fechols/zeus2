@@ -1,6 +1,7 @@
 //! Zeus 2: a game console that runs only compiled code. A cartridge is
 //! WASM32 and SPIR-V 1.6; it sees WebGPU, Web Audio and the web's
 //! input and file interfaces, and nothing of this machine.
+mod cpu;
 mod display;
 mod input;
 mod library;
@@ -18,6 +19,7 @@ use std::{
 use zeus_runtime::ipc::Frame;
 
 const USAGE: &str = "usage: zeus2 [game.zcart] [--games DIR]... [--data DIR]
+       zeus2 --version | --help
        zeus2 <game.zcart> [--watch] [--fullscreen] [--copy] [--seconds N] [--report FILE.json]
        zeus2 <game.zcart> [--watch | --headless] --data DIR --dev-saves
        zeus2 <game.zcart> --headless [--frames N [--fixed-step MS] | --seconds N] [--timeout SECONDS]
@@ -51,6 +53,14 @@ fn options() -> Result<Options> {
     while let Some(arg) = args.next() {
         let mut value = || args.next().context(USAGE);
         match arg.to_str() {
+            Some("--help" | "-h") => {
+                println!("{USAGE}");
+                std::process::exit(0)
+            }
+            Some("--version" | "-V") => {
+                println!("zeus2 {}", env!("CARGO_PKG_VERSION"));
+                std::process::exit(0)
+            }
             Some("--headless") => o.headless = true,
             Some("--test-input") => o.test_input = true,
             Some("--input") => o.input = Some(value()?.to_str().context(USAGE)?.into()),
@@ -172,12 +182,29 @@ fn execute(opts: Options, report: &mut serde_json::Value) -> Result<()> {
         None => data_dir()?,
     };
     std::fs::create_dir_all(&root)?;
+    // One console to a library: two would each count the day's play time
+    // from the start and write over each other's settings. (Held until the
+    // process ends. A developer's run with saves of its own is no console.)
+    let _one = if opts.headless || opts.dev_saves { None } else { Some(only(&root)?) };
+    let _ = sandbox::CACHE.set(root.join("cache"));
+    sandbox::tidy();
     let settings = library::Settings::load(&root)?;
     if opts.headless {
         return headless(opts, root, settings, report);
     }
     let bench = shell::Bench { copy: opts.copy, fullscreen: opts.fullscreen, seconds: opts.seconds, collect: opts.report.is_some(), watch: opts.watch, dev_saves: opts.dev_saves };
     shell::run(opts.cart, opts.games, opts.shell_script, root, settings, bench, report)
+}
+/// The library's lock, or the reason this console may not have it.
+fn only(root: &std::path::Path) -> Result<std::fs::File> {
+    let path = root.join("console.lock");
+    let file = std::fs::OpenOptions::new().create(true).truncate(false).write(true).open(&path).with_context(|| format!("cannot write in {}", root.display()))?;
+    match file.try_lock() {
+        Ok(()) => Ok(file),
+        Err(std::fs::TryLockError::WouldBlock) => bail!("Zeus 2 is already running. Close it first, or switch to its window."),
+        // A filesystem with no locks (some network shares) is no reason not to play.
+        Err(std::fs::TryLockError::Error(_)) => Ok(file),
+    }
 }
 /// The `n`th percentile of sorted `v`, or 0 of none.
 fn percentile(v: &[u64], n: usize) -> u64 {

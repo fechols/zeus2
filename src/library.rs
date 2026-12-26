@@ -29,6 +29,11 @@ pub struct Profile {
     approved: BTreeMap<String, String>,
     versions: BTreeMap<String, String>,
 }
+/// The day of a moment, as the console writes days.
+pub fn date(at: std::time::SystemTime) -> String {
+    let at = time::OffsetDateTime::from(at);
+    at.to_offset(time::UtcOffset::local_offset_at(at).unwrap_or(time::UtcOffset::UTC)).date().to_string()
+}
 fn day() -> String {
     time::OffsetDateTime::now_local()
         .unwrap_or_else(|_| time::OffsetDateTime::now_utc())
@@ -51,8 +56,10 @@ impl Profile {
         }
     }
     pub fn reset_day(&mut self) {
+        // Only a later day is a new one: a clock set back gives no second
+        // allowance. (The dates are ISO 8601, which sort as they read.)
         let today = day();
-        if self.date != today {
+        if self.date < today {
             self.date = today;
             self.seconds = 0;
         }
@@ -100,6 +107,22 @@ pub struct Settings {
     pub players: Vec<Profile>,
     pub current: usize,
     pin: Option<String>,
+    /// Wrong PINs in a row, and the time (seconds since 1970) before
+    /// which no other is tried.
+    #[serde(default)]
+    pin_failures: u32,
+    #[serde(default)]
+    pin_retry: u64,
+    /// No library was found: this one is new.
+    #[serde(skip)]
+    pub fresh: bool,
+}
+/// Wrong PINs allowed before each further one must be waited for, and the
+/// longest such wait in seconds.
+const PIN_FREE: u32 = 5;
+const PIN_WAIT: u64 = 3600;
+fn clock() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs())
 }
 // Console settings store the index: new sizes are added at the end.
 pub const RESOLUTIONS: [(u32, u32); 6] = [(640, 360), (960, 540), (1280, 720), (1920, 1080), (2560, 1440), (3840, 2160)];
@@ -185,6 +208,9 @@ impl Settings {
                 players: vec![Profile::new(0, "Player 1".into())],
                 current: 0,
                 pin: None,
+                pin_failures: 0,
+                pin_retry: 0,
+                fresh: true,
             });
         }
         let mut data: Self = serde_json::from_slice(&storage::read(&file, SETTINGS_LIMIT)?)?;
@@ -268,7 +294,7 @@ impl Settings {
     pub fn locked(&self) -> bool {
         self.pin.is_some()
     }
-    pub fn verify(&self, pin: &str) -> bool {
+    fn verify(&self, pin: &str) -> bool {
         self.pin.as_ref().is_none_or(|s| {
             PasswordHash::new(s).is_ok_and(|hash| {
                 Argon2::default()
@@ -277,7 +303,32 @@ impl Settings {
             })
         })
     }
+    /// The seconds still to wait before another PIN is tried.
+    pub fn pin_wait(&self) -> u64 {
+        // (A clock set back does not wait longer than the longest wait.)
+        self.pin_retry.saturating_sub(clock()).min(PIN_WAIT)
+    }
+    /// Try a PIN: whether it is the one, or the seconds to wait first.
+    /// After a few wrong ones each further try doubles the wait, which is
+    /// kept with the settings so that starting again does not end it.
+    pub fn try_pin(&mut self, pin: &str) -> Result<bool, u64> {
+        match self.pin_wait() {
+            0 => {}
+            wait => return Err(wait),
+        }
+        if self.verify(pin) {
+            (self.pin_failures, self.pin_retry) = (0, 0);
+            return Ok(true);
+        }
+        self.pin_failures = self.pin_failures.saturating_add(1);
+        if self.pin_failures >= PIN_FREE {
+            let wait = (30u64 << (self.pin_failures - PIN_FREE).min(7)).min(PIN_WAIT);
+            self.pin_retry = clock() + wait;
+        }
+        Ok(false)
+    }
     pub fn set_pin(&mut self, pin: &str) -> Result<()> {
+        (self.pin_failures, self.pin_retry) = (0, 0);
         if pin.is_empty() {
             self.pin = None;
             return Ok(());
@@ -319,6 +370,15 @@ pub struct Scan {
     pub items: Vec<Item>,
     pub problems: Vec<String>,
 }
+type Stamp = Option<(u64, std::time::SystemTime)>;
+/// The cartridges refused, as their files were then, and why.
+static REFUSED: std::sync::Mutex<BTreeMap<PathBuf, (Stamp, String)>> = std::sync::Mutex::new(BTreeMap::new());
+/// The shelf's list as it was last written, so an unchanged one is not written again.
+static REMEMBERED: std::sync::Mutex<Vec<u8>> = std::sync::Mutex::new(Vec::new());
+/// Look again at every cartridge that was refused: the player asked.
+pub fn retry() {
+    REFUSED.lock().unwrap().clear()
+}
 pub fn scan(roots: &[PathBuf], prior: Vec<Item>) -> Scan {
     let mut paths = BTreeSet::new();
     let mut problems = Vec::new();
@@ -359,6 +419,13 @@ pub fn scan(roots: &[PathBuf], prior: Vec<Item>) -> Scan {
             items.push(item);
             continue;
         }
+        // A cartridge that was refused is not opened again, in a new
+        // process, every time the shelf is looked at: only when its file
+        // changes, or the player asks for the scan again.
+        if let Some(problem) = REFUSED.lock().unwrap().get(&path).filter(|r| stamp.is_some() && r.0 == stamp).map(|r| r.1.clone()) {
+            problems.push(problem);
+            continue;
+        }
         match Session::inspect(&path) {
             Ok((meta, digest, cover)) => items.push(Item {
                 path,
@@ -375,10 +442,13 @@ pub fn scan(roots: &[PathBuf], prior: Vec<Item>) -> Scan {
             }),
             Err(e) => {
                 eprintln!("{}: {e:#}", path.display());
-                problems.push(format!("{} — {e}", path.file_name().unwrap_or_default().to_string_lossy()));
+                let problem = format!("{} — {e}", path.file_name().unwrap_or_default().to_string_lossy());
+                REFUSED.lock().unwrap().insert(path, (stamp, problem.clone()));
+                problems.push(problem);
             }
         }
     }
+    REFUSED.lock().unwrap().retain(|path, _| path.exists());
     items.sort_by_key(|i| i.meta.title.to_lowercase());
     Scan { items, problems }
 }
@@ -415,7 +485,9 @@ pub fn remember(root: &Path, items: &[Item]) -> Result<()> {
         if let Some(c) = i.cover.as_ref().filter(|_| !cover.exists()) {
             crate::save_png(&cover, c.0, c.1, &c.2)?
         }
-        list.push((i.path.clone(), size, modified.duration_since(std::time::UNIX_EPOCH)?, i.digest.clone(), i.meta.clone()))
+        // (A file dated before 1970 is only not remembered.)
+        let Ok(modified) = modified.duration_since(std::time::UNIX_EPOCH) else { continue };
+        list.push((i.path.clone(), size, modified, i.digest.clone(), i.meta.clone()))
     }
     for old in fs::read_dir(&shelf)?.flatten().map(|e| e.path()) {
         let stem = old.file_stem().and_then(|s| s.to_str()).unwrap_or_default();
@@ -424,7 +496,14 @@ pub fn remember(root: &Path, items: &[Item]) -> Result<()> {
         }
     }
     let data = serde_json::to_vec(&list)?;
-    storage::replace(&shelf.join("list.json.zst"), &data, SHELF_LIMIT)
+    let file = shelf.join("list.json.zst");
+    let mut last = REMEMBERED.lock().unwrap();
+    if *last == data && file.exists() {
+        return Ok(());
+    }
+    storage::replace(&file, &data, SHELF_LIMIT)?;
+    *last = data;
+    Ok(())
 }
 pub fn copy_save(src: &Path, dst: &Path) -> Result<()> {
     crate::saves::transfer(src, dst, false).map(drop)
@@ -472,6 +551,40 @@ mod tests {
         s.active().slot = 0;
         s.save(root)?;
         assert!(Settings::load(root).is_err());
+        Ok(())
+    }
+    #[test]
+    fn wrong_pins_are_waited_for_and_a_clock_set_back_gives_no_new_day() -> Result<()> {
+        let folder = tempfile::tempdir()?;
+        let root = folder.path();
+        let mut s = Settings::load(root)?;
+        s.set_pin("1234")?;
+        for _ in 0..PIN_FREE - 1 {
+            assert_eq!(s.try_pin("0000"), Ok(false));
+        }
+        assert_eq!(s.pin_wait(), 0);
+        assert_eq!(s.try_pin("0000"), Ok(false));
+        // Even the right one waits now, and the wait outlasts a restart.
+        assert!(matches!(s.try_pin("1234"), Err(1..=30)));
+        s.save(root)?;
+        let mut s = Settings::load(root)?;
+        assert!(s.try_pin("1234").is_err());
+        s.pin_retry = 0;
+        assert_eq!(s.try_pin("0000"), Ok(false));
+        assert!(matches!(s.pin_wait(), 31..=60));
+        s.pin_retry = u64::MAX;
+        assert_eq!(s.pin_wait(), PIN_WAIT);
+        s.pin_retry = 0;
+        assert_eq!(s.try_pin("1234"), Ok(true));
+        assert_eq!((s.pin_failures, s.pin_wait()), (0, 0));
+
+        let p = s.active();
+        (p.date, p.seconds) = ("9999-12-31".into(), 120);
+        p.reset_day();
+        assert_eq!(p.seconds, 120);
+        p.date = "2000-01-01".into();
+        p.reset_day();
+        assert_eq!((p.seconds, p.date.clone()), (0, day()));
         Ok(())
     }
     #[test]

@@ -64,6 +64,13 @@ impl Manifest {
         }
     }
 }
+/// Text the console draws on its shelf: of a length it has room for, and
+/// with nothing in it that moves or hides what is beside it (a control
+/// character, or one that turns the direction of the text around).
+fn shown(text: &str, most: usize, lines: bool) -> bool {
+    text.chars().count() <= most
+        && !text.chars().any(|c| c.is_control() && !(lines && c == '\n') || matches!(c, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}'))
+}
 pub fn valid_path(path: &str) -> bool {
     path.len() <= 1024
         && path.split('/').all(|s| {
@@ -152,6 +159,15 @@ impl<B: AsRef<[u8]>> Cart<B> {
                 && !m.title.trim().is_empty(),
             "invalid version, id, title or age"
         );
+        let texts = std::iter::once((&m.title, &m.description)).chain(m.translations.values().map(|t| (&t.title, &t.description)));
+        ensure!(
+            texts.into_iter().all(|(title, description)| shown(title, 100, false) && shown(description, 2000, true))
+                && m.content.len() <= 16
+                && m.content.iter().all(|c| shown(c, 40, false))
+                && m.translations.len() <= 64
+                && m.translations.keys().all(|k| shown(k, 16, false)),
+            "a title of 100 characters, a description of 2000 and 16 content notes of 40 at most, with no control characters"
+        );
         ensure!(m.entry.ends_with(".wasm"), "expected a .wasm entry");
         let memory = program(&get(&m.entry)?).with_context(|| format!("invalid program {}", m.entry))?;
         for name in &m.shaders {
@@ -213,14 +229,15 @@ pub fn pack(root: &Path, output: &Path) -> Result<()> {
 
 #[cfg(feature = "tool")]
 pub fn pack_with_manifest(root: &Path, output: &Path) -> Result<Manifest> {
-    let root = root.canonicalize()?;
+    let root = root.canonicalize().with_context(|| format!("cannot open {}", root.display()))?;
     ensure!(root.is_dir(), "pack a directory containing manifest.json");
     let parent = output
         .parent()
         .filter(|d| !d.as_os_str().is_empty())
         .unwrap_or(Path::new("."));
     let dst = parent
-        .canonicalize()?
+        .canonicalize()
+        .with_context(|| format!("no folder {} to write the cartridge in", parent.display()))?
         .join(output.file_name().context("missing output filename")?);
     ensure!(
         !dst.starts_with(&root),
@@ -229,13 +246,20 @@ pub fn pack_with_manifest(root: &Path, output: &Path) -> Result<Manifest> {
     let mut temp = tempfile::NamedTempFile::new_in(parent)?;
     archive::pack(&root, temp.as_file_mut())?;
     let manifest = validate(temp.path())?;
-    temp.persist(dst)?;
+    // A temporary file is its owner's alone: a cartridge is for whoever
+    // has the games folder.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        temp.as_file().set_permissions(std::fs::Permissions::from_mode(0o644))?;
+    }
+    temp.persist(&dst).with_context(|| format!("cannot write {}", dst.display()))?;
     Ok(manifest)
 }
 /// Everything the player checks, then each shader in full.
 #[cfg(feature = "tool")]
 pub fn validate(path: &Path) -> Result<Manifest> {
-    let f = File::open(path)?;
+    let f = File::open(path).with_context(|| format!("cannot open {}", path.display()))?;
     // SAFETY: the packer checks its completed temporary file or a developer's local build.
     let cart = Cart::open(unsafe { memmap2::Mmap::map(&f)? })?;
     for name in &cart.manifest.shaders {

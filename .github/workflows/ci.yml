@@ -1,0 +1,38 @@
+# The workspace's tests on the two desktop hosts. A runner has no GPU: the
+# tests that need one say so and pass. The example and usability checks need
+# the WASI SDK and a Vulkan driver, and are run by hand before a release
+# (README, "Building").
+name: CI
+on:
+  push:
+  pull_request:
+permissions:
+  contents: read
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, ubuntu-24.04]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: true
+      - name: Linux build dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends cmake ninja-build pkg-config \
+            libasound2-dev libpulse-dev libpipewire-0.3-dev libx11-dev libxext-dev libxrandr-dev \
+            libxcursor-dev libxi-dev libxfixes-dev libxss-dev libxtst-dev libxkbcommon-dev \
+            libwayland-dev wayland-protocols libdecor-0-dev libdrm-dev libgbm-dev libudev-dev \
+            libdbus-1-dev libvulkan-dev libzstd1
+          # Games run in unprivileged user namespaces, which this image restricts.
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo test --locked --profile checks --workspace --features zeus-cart/tool
+      - name: Licences of what is compiled in
+        shell: bash
+        run: python tools/notices.py --target "$(rustc -vV | sed -n 's/^host: //p')" -o THIRD-PARTY.txt

@@ -66,7 +66,7 @@ Zeus 2 is a **retro game console for Windows, Linux and Raspberry Pi 5**. Each g
 | Linux | x86-64-v3 | **13.65 MB** |
 | Raspberry Pi 5 | Cortex-A76, 64-bit Linux | **12.63 MB** |
 
-All three builds require a **Vulkan 1.3 driver** and include SDL3. The standalone Windows executable also includes the C runtime. Linux and Pi 5 use the system C and C++ runtimes (`libstdc++.so.6`). The table shows uncompressed executable sizes in decimal MB. See the [full measurements](MEASUREMENTS.md) for exact byte counts and frame times.
+All three builds require a **Vulkan 1.3 driver** and include SDL3. The Windows and Linux players need a processor with AVX2, FMA and BMI2 (x86-64-v3: Intel Haswell or AMD Excavator and later); on an older one Zeus 2 says so and exits. The standalone Windows executable also includes the C runtime. Linux and Pi 5 use the system C and C++ runtimes (`libstdc++.so.6`). The table shows uncompressed executable sizes in decimal MB. See the [full measurements](MEASUREMENTS.md) for exact byte counts and frame times.
 
 <p align="center">
   <strong>No cloud. No subscriptions. No networking. Just games.</strong><br>
@@ -88,12 +88,17 @@ zeus2 game.zcart
 | Action | Controls |
 | --- | --- |
 | Open the in-game menu | Press Guide or Esc, press Start + Select on the same controller, or hold Start for one second |
+| Return to the game from its menu | Start, Esc or Guide |
 | Switch shelf tabs | Page Up / Page Down or LB / RB |
 | Game details and saves | F2 or Y |
 | Search | F3 or X |
 | Retry a library scan | F5 or select the retry button |
 | Toggle fullscreen | F11 or Alt+Enter |
-| Save a screenshot | F12 |
+| Save a screenshot | F12 (the game shows where it was saved) |
+| Close Zeus 2 | Back on the first shelf tab, then confirm |
+| On-screen keyboard | The left face button erases and Start accepts |
+
+The hints at the bottom of the shelf name the buttons of the controller last used (Xbox, PlayStation or Nintendo), or the keys.
 
 **Fullscreen** switches the display to 1920 × 1080 where it has that mode. **Fullscreen windowed** keeps the desktop's resolution and scales the game to fit, with black bars where the shapes differ. Choose it on ultrawide, 1440p and 4K displays. F11 and Alt+Enter return to whichever of the two you used last.
 
@@ -103,11 +108,15 @@ Controller features vary by model, connection and operating system. The player r
 
 **Mono sound** puts both channels in each speaker. Turn **Vibration** off to silence both ordinary and trigger rumble. Both settings are available in Settings and the pause menu and apply to everyone on the console.
 
+**Family controls.** A PIN of 4 to 12 digits locks the age and daily time limits. It is typed twice when set, and after five wrong tries each further try waits, from 30 seconds up to an hour. With a PIN set, the shelf still lets a player switch to any profile that is no less restricted than the current one. Setting the clock back does not start a new day. These controls are for children using the console, not a barrier against someone who can reach its files: deleting or replacing the data folder, or starting Zeus 2 with another `--data` folder, removes them. Use a separate operating system account if that matters.
+
+Only one Zeus 2 runs on a library at a time. A second one says so and exits.
+
 **Updating a game?** If the file changes, Zeus 2 offers new saves, sharing or cancellation. Share only with builds you trust. A game with access to existing saves can replace them. Removing a profile leaves its save files on disk and keeps other players' local saves and removable backups in place.
 
 **Recovering saves**
 
-Each named save file has its own Zstd checksum. Reading a damaged file stops that run. Other slots remain available. Open game details with F2 or Y and select the backup drive. **Restore saves** replaces the entire set only after every file verifies. If a backup contains a damaged file, confirm **Recover healthy saves** separately. This copies verified files over matching local files and keeps unrelated files and local copies of damaged slots. Recovery needs an intact backup catalog and enough room within the save quota.
+Each named save file has its own Zstd checksum. Reading a damaged file stops that run. Other slots remain available. Open game details with F2 or Y and select the backup drive. Backing up, restoring and deleting each ask first, and name the day of the copy they would replace: a drive that has been in another console may hold that console's saves of the same game. **Restore saves** replaces the entire set only after every file verifies. If a backup contains a damaged file, confirm **Recover healthy saves** separately. This copies verified files over matching local files and keeps unrelated files and local copies of damaged slots. Recovery needs an intact backup catalog and enough room within the save quota.
 
 Zeus keeps one earlier copy of a game's saves on the console before **Restore saves**, **Recover healthy saves** or **Delete** changes them, and before a new build first shares them. **Bring back previous saves** in game details swaps that copy back in. Only the most recent copy is kept.
 
@@ -118,13 +127,23 @@ Zeus 2 keeps your library, settings, saves and screenshots in `%APPDATA%\Zeus 2`
 
 Zeus stores profiles and settings in `library.json.zst` and the shelf index in `shelf/list.json.zst`. A damaged settings file stops startup and stays available for recovery. The shelf can be rebuilt from the cartridges. Cached covers use PNG's own checksums. Keep each `.zst` save catalog together with its sibling `.files` folder when moving data by hand.
 
-This development build starts fresh with the new storage format. Previous development profiles, settings, saves and backups are left in place without migration.
+Zeus 2 does not read the profiles, settings, saves or backups of builds from before its first release. They are left in place.
+
+On Linux, when the temporary folder is kept in memory (as `/tmp` is on Raspberry Pi OS), a cartridge over 256 MiB is copied to `cache` in the data folder to be played, and removed when the game ends.
 
 The launcher supports English, Simplified Chinese, Russian, Spanish, Brazilian Portuguese, German, French, Japanese and Polish. Windows uses Segoe UI and looks for Yu Gothic or MS Gothic for Japanese and Microsoft YaHei or SimSun for Simplified Chinese. Linux looks for DejaVu Sans or Noto Sans, plus Noto Sans CJK, Droid Sans Fallback or WenQuanYi Zen Hei in the standard system directories.
 
 The launcher hides languages that lack a supported font and falls back to English. Games can read the bundled Noto Sans Regular outline and supply their own fonts. Installed host fonts stay private.
 
 </details>
+
+## Troubleshooting
+
+- **"Zeus 2 needs a 64-bit processor with AVX2, FMA and BMI2"** at startup: the computer's processor is older than the players are built for. There is no build for it.
+- **No Vulkan 1.3**: update the graphics driver. On a Raspberry Pi 5 use a current Raspberry Pi OS (Mesa 23.3 or later).
+- **A game is listed as unreadable**: the shelf says why under the list. Fix or remove the file, then press F5 to look again.
+- **"namespace isolation: Operation not permitted"** on Linux: games run in unprivileged user namespaces. Ubuntu 24.04 and later restrict them through AppArmor; allow them for `zeus2` or set `kernel.apparmor_restrict_unprivileged_userns=0`.
+- **Something else**: start `zeus2` from a terminal to read what it reports, and see [SECURITY.md](SECURITY.md) for reporting a vulnerability.
 
 ## Making a game
 
@@ -162,6 +181,8 @@ sh tools/check-examples.sh
 sh tools/check-usability.sh
 ```
 
+[CI](.github/workflows/ci.yml) runs the workspace tests on Windows and Linux for every push.
+
 The example checks exercise the actual worker, verify graphics and audio output, and use temporary profiles. The usability checks include updating a game, saving during shutdown and reopening the on-screen keyboard. The Python checks use system libzstd as an independent reader and writer. They use `libzstd.so.1` on Linux or Git for Windows' `mingw64/bin/libzstd.dll`. Set `ZEUS_LIBZSTD` to override the library path. For cross-builds, copy the generated cartridges and both `tools/check-player.py` and `tools/checked_zstd.py` to the target and run `python3 tools/check-player.py ./zeus2 path/to/carts`.
 
 </details>
@@ -187,4 +208,4 @@ Each candidate warms up once. Five measured rounds rotate the order. The script 
 
 ## Licence
 
-Zeus 2 uses the [MIT licence](LICENSE). Include [the SIL Open Font License](assets/NotoSans-OFL.txt) with distributions containing Noto Sans.
+Zeus 2 uses the [MIT licence](LICENSE). The executable also contains other people's work: SDL 3, SPIRV-Tools, Opus, Noto Sans and some 200 Rust packages, most under MIT or Apache-2.0 and the Symphonia FLAC and Vorbis decoders under MPL-2.0. `python tools/build.py --out DIR` writes their licences and notices to `THIRD-PARTY.txt` beside the executable (`python tools/notices.py` writes the file alone). Give that file, [LICENSE](LICENSE) and [the SIL Open Font License](assets/NotoSans-OFL.txt) with every copy of Zeus 2.

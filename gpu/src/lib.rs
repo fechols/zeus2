@@ -434,6 +434,8 @@ pub struct Engine {
     /// The bytes of the GPU's memory the cartridge is counted as holding
     /// (`memory`), the most it may, and what of them its surface holds.
     held: u64,
+    /// The memory allowed the console's own pictures beside a cartridge's budget.
+    own: u64,
     shared_budget: Option<Box<dyn SharedBudget>>,
     budget: u64,
     surface_held: u64,
@@ -557,6 +559,7 @@ impl Engine {
             refusals: Vec::new(),
             uncaptured: Vec::new(),
             held: 0,
+            own: 256 << 20,
             shared_budget: None,
             budget: u64::MAX,
             surface_held: 0,
@@ -801,15 +804,34 @@ impl Engine {
         }
     }
 
+    /// The memory the host's library has behind buffers and textures now,
+    /// less what the console's own may take: what a cartridge holds in
+    /// fact, however it is counted.
+    fn in_use(&self) -> u64 {
+        let counters = self.device.get_internal_counters().hal;
+        ((counters.buffer_memory.read() + counters.texture_memory.read()).max(0) as u64).saturating_sub(self.own)
+    }
+
     /// Counts `bytes` more as the cartridge's, or refuses.
     fn hold(&mut self, bytes: u64) -> R<()> {
-        if bytes > self.budget.saturating_sub(self.held) {
+        // A released texture is given back, and its memory stays for as
+        // long as a view, a bind group or a command of the cartridge's
+        // has it: so what is really there is counted too, where it is more.
+        let mut held = self.held;
+        if self.budget != u64::MAX {
+            if bytes > self.budget.saturating_sub(held.max(self.in_use())) {
+                // (What was let go of is freed when the device is next asked.)
+                let _ = self.device.poll(wgpu::PollType::Poll);
+            }
+            held = held.max(self.in_use());
+        }
+        if bytes > self.budget.saturating_sub(held) {
             self.out_of_memory = true;
             return Err(format!(
                 "out of GPU memory: {} MB more would pass the {} MB a cartridge has here ({} MB held)",
                 bytes.div_ceil(1 << 20),
                 self.budget >> 20,
-                self.held >> 20
+                held >> 20
             ));
         }
         if let Some(budget) = &self.shared_budget

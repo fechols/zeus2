@@ -46,6 +46,37 @@ fn layout_kind(b: &recipe::Binding) -> Kind {
     }
 }
 
+/// What of a texture's or a sampler's shape a layout's entry has otherwise
+/// than the shader, if anything. (Only what the shader itself says: a
+/// float texture may be given filterable or not, and as a depth.)
+fn shape_differs(shader: &recipe::Binding, layout: &recipe::Binding) -> Option<&'static str> {
+    use crate::abi::enums::{sampler_binding_type as sampler, texture_sample_type as sample, texture_view_dimension as dimension};
+    let plane = |d: u32| if d == dimension::UNDEFINED { dimension::_2D } else { d };
+    let class = |t: u32| if t == sample::SINT || t == sample::UINT { t } else { sample::FLOAT };
+    if shader.texture[0] != 0 {
+        let (s, l) = (shader.texture, layout.texture);
+        if plane(s[1]) != plane(l[1]) {
+            return Some("the texture's dimension");
+        }
+        if (s[2] != 0) != (l[2] != 0) {
+            return Some("whether the texture is multisampled");
+        }
+        if class(s[0]) != class(l[0]) || s[0] == sample::DEPTH && l[0] != sample::DEPTH {
+            return Some("the texture's sample type");
+        }
+    } else if shader.storage[1] != 0 {
+        if shader.storage[1] != layout.storage[1] {
+            return Some("the storage texture's format");
+        }
+        if plane(shader.storage[2]) != plane(layout.storage[2]) {
+            return Some("the storage texture's dimension");
+        }
+    } else if shader.sampler != 0 && (shader.sampler == sampler::COMPARISON) != (layout.sampler == sampler::COMPARISON) {
+        return Some("whether the sampler compares");
+    }
+    None
+}
+
 /// Whether a compute shader's workgroup is within the device's limits.
 fn workgroup_within(e: &Entry, limits: &wgpu::Limits) -> R<()> {
     let [x, y, z] = e.workgroup_size;
@@ -185,6 +216,15 @@ impl Shader {
                     if used && has != b.kind {
                         return Err(format!("the shader's binding {} of group {} is {}, and the pipeline's layout has {} there", b.binding, b.group, b.kind.name(), has.name()));
                     }
+                    // The shader is given to the driver as it is, so nothing
+                    // after this compares its picture of a binding with the
+                    // layout's: a cube where the shader samples a plane is
+                    // the driver's to misread.
+                    if let (true, Ok(shader)) = (used, &b.auto)
+                        && let Some(differs) = shape_differs(shader, sorted[place])
+                    {
+                        return Err(format!("the shader's binding {} of group {} and the pipeline's layout differ in {differs}", b.binding, b.group));
+                    }
                     numbers.push(place as u32);
                 }
                 None if used => return Err(format!("the shader uses binding {} of group {}, which the pipeline's layout does not have", b.binding, b.group)),
@@ -219,5 +259,34 @@ impl Shader {
             workgroup_within(e, &device.limits())?;
         }
         Ok(StageModule { module: self.module(device, self.numbers(layout, e)?)?, entry: e.name.clone() })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::abi::enums::{sampler_binding_type as sampler, texture_format, texture_sample_type as sample, texture_view_dimension as dimension};
+
+    #[test]
+    fn a_layout_of_another_shape_than_the_shaders_is_said() {
+        let texture = |t: [u32; 3]| recipe::Binding { texture: t, ..Default::default() };
+        let plane = texture([sample::FLOAT, dimension::_2D, 0]);
+        // What WebGPU lets differ: the default dimension, filtering, a depth read as floats.
+        for same in [[sample::FLOAT, dimension::UNDEFINED, 0], [sample::UNFILTERABLE_FLOAT, dimension::_2D, 0], [sample::DEPTH, dimension::_2D, 0]] {
+            assert_eq!(shape_differs(&plane, &texture(same)), None);
+        }
+        assert_eq!(shape_differs(&plane, &texture([sample::FLOAT, dimension::CUBE, 0])), Some("the texture's dimension"));
+        assert_eq!(shape_differs(&plane, &texture([sample::FLOAT, dimension::_2D, 1])), Some("whether the texture is multisampled"));
+        assert_eq!(shape_differs(&plane, &texture([sample::UINT, dimension::_2D, 0])), Some("the texture's sample type"));
+        assert_eq!(shape_differs(&texture([sample::DEPTH, dimension::_2D, 0]), &plane), Some("the texture's sample type"));
+        let storage = |s: [u32; 3]| recipe::Binding { storage: s, ..Default::default() };
+        let image = storage([1, texture_format::RGBA8_UNORM, dimension::_2D]);
+        assert_eq!(shape_differs(&image, &storage([2, texture_format::RGBA8_UNORM, dimension::UNDEFINED])), None);
+        assert_eq!(shape_differs(&image, &storage([1, texture_format::R32_FLOAT, dimension::_2D])), Some("the storage texture's format"));
+        assert_eq!(shape_differs(&image, &storage([1, texture_format::RGBA8_UNORM, dimension::_3D])), Some("the storage texture's dimension"));
+        let of = |t: u32| recipe::Binding { sampler: t, ..Default::default() };
+        assert_eq!(shape_differs(&of(sampler::FILTERING), &of(sampler::NON_FILTERING)), None);
+        assert_eq!(shape_differs(&of(sampler::COMPARISON), &of(sampler::FILTERING)), Some("whether the sampler compares"));
+        assert_eq!(shape_differs(&of(sampler::FILTERING), &of(sampler::COMPARISON)), Some("whether the sampler compares"));
     }
 }

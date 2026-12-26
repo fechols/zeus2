@@ -1,7 +1,10 @@
 use anyhow::{Result, bail};
 use std::path::Path;
 
-const USAGE: &str = "usage: zeus-cart new <dir>\n       zeus-cart pack <dir> -o <game.zcart>\n       zeus-cart validate <game.zcart>";
+const USAGE: &str = "usage: zeus-cart new <dir>                     start a game: a folder with main.c and game/manifest.json
+       zeus-cart pack <dir> -o <game.zcart>   check the folder and write it as one cartridge
+       zeus-cart validate <game.zcart>        check a cartridge as the console will
+       zeus-cart --version";
 const MAIN: &str = include_str!("starter.c");
 /// A folder to start a game in: its source, and what is packed.
 fn new(dir: &Path) -> Result<()> {
@@ -29,6 +32,14 @@ fn main() -> Result<()> {
             (out, zeus_cart::pack_with_manifest(Path::new(dir), Path::new(out))?)
         }
         ["new", dir] => return new(Path::new(dir)),
+        ["--help" | "-h" | "help"] => {
+            println!("{USAGE}");
+            return Ok(());
+        }
+        ["--version" | "-V"] => {
+            println!("zeus-cart {}", env!("CARGO_PKG_VERSION"));
+            return Ok(());
+        }
         ["validate", cart] => (cart, zeus_cart::validate(Path::new(cart))?),
         _ => bail!(USAGE),
     };

@@ -125,6 +125,9 @@ impl Meta {
             }
             Payload::StartSection { func, .. } => self.start = Some(func),
             Payload::ElementSection(r) => {
+                // Counted as the segments come: adding them all up again for
+                // each of a hundred thousand is seconds of a cartridge's making.
+                let mut held: u64 = self.elements.iter().map(|(_, r)| r.len() as u64).sum();
                 for e in r {
                     let e = e?;
                     let offset = match e.kind {
@@ -145,7 +148,6 @@ impl Meta {
                         ElementItems::Functions(r) => r.count(),
                         ElementItems::Expressions(_, r) => r.count(),
                     };
-                    let held: u64 = self.elements.iter().map(|(_, r)| r.len() as u64).sum();
                     ensure!(
                         u64::from(count) <= crate::intake::limits::ELEMENT_ITEMS.saturating_sub(held),
                         "the module's element segments have more than {} entries together",
@@ -166,6 +168,7 @@ impl Meta {
                             }
                         }
                     }
+                    held += refs.len() as u64;
                     self.elements.push((offset, refs));
                 }
             }

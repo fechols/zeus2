@@ -8,6 +8,8 @@ import shutil
 import subprocess
 import sys
 
+import notices
+
 ROOT = Path(__file__).resolve().parents[1]
 TARGETS = {
     "windows": "x86_64-pc-windows-msvc",
@@ -146,6 +148,15 @@ def main():
             shutil.copy2(ROOT / "assets/NotoSans-OFL.txt", options.out)
             shutil.copy2(ROOT / "vendor/web-audio-api/LICENSE", options.out / "web-audio-api-LICENSE.txt")
             shutil.copy2(ROOT / "assets/opus-COPYING.txt", options.out)
+        else:
+            # The packer is of no use without what a game is compiled against.
+            shutil.copytree(ROOT / "sdk", options.out / "sdk", dirs_exist_ok=True)
+        # What is compiled in, with the licences it is given out under.
+        listed = options.out / ("THIRD-PARTY-zeus-cart.txt" if options.cart else "THIRD-PARTY.txt")
+        count, bare = notices.write(name, target, listed, ("cargo", "+" + NIGHTLY))
+        print(f"{listed}: the licences of {count} packages")
+        for package in bare:
+            print("  no licence text in its source:", package)
 
 
 if __name__ == "__main__":

@@ -14,7 +14,7 @@ fn key_size(width: f32, height: f32, cols: usize, rows: usize) -> (f32, f32, f32
     let (w, h, gap) = KEY;
     (w.min((width + gap) / cols as f32 - gap), h.min((height + gap) / rows as f32 - gap), gap)
 }
-const TABS: [&str; 4] = ["allGames", "favourite", "lastPlayed", "settings"];
+const TABS: [&str; 4] = ["allGames", "favourites", "lastPlayed", "settings"];
 /// Position, vertical offset and type size. The close button stays on the first line.
 fn tab_layout(width: f32, brand_end: f32, close: f32, labels: f32) -> (f32, f32, f32) {
     if brand_end + labels + 112. <= close {
@@ -28,7 +28,13 @@ fn tab_layout(width: f32, brand_end: f32, close: f32, labels: f32) -> (f32, f32,
 fn grid(ui: &mut Ui, k: Keys, index: &mut usize, keys: &[String], cols: usize, y: f32, size: (f32, f32, f32)) -> Option<usize> {
     let (kw, kh, gap) = size;
     let x = (ui.w - cols as f32 * (kw + gap) + gap) / 2.;
-    *index = cycle(*index, k.dy() * cols as i32 + k.dx(), keys.len());
+    // Up and down stay in their column, round the rows; a short last row
+    // gives its last key to the columns it does not reach.
+    if k.dy() != 0 {
+        let row = cycle(*index / cols, k.dy(), keys.len().div_ceil(cols));
+        *index = (row * cols + *index % cols).min(keys.len().saturating_sub(1));
+    }
+    *index = cycle(*index, k.dx(), keys.len());
     let mut chosen = k.on(ACCEPT).then_some(*index);
     for (i, label) in keys.iter().enumerate() {
         let (kx, ky) = (x + (i % cols) as f32 * (kw + gap), y + (i / cols) as f32 * (kh + gap));
@@ -86,11 +92,28 @@ impl Osk {
 }
 struct Keyboard {
     field: Edit,
+    /// What is asked for, above the field.
+    title: String,
     text: String,
     index: usize,
 }
+/// What is done only once the player has said so again, in a dialog of
+/// its own where Cancel is the row first chosen.
+enum Pending {
+    Exit,
+    RemovePlayer(u64),
+    /// A player's slot, from, to and which of the saves' actions.
+    Saves(u64, PathBuf, PathBuf, &'static str),
+}
+struct Ask {
+    what: Pending,
+    /// What it is done to, and the action as its row says it.
+    title: String,
+    action: String,
+    nav: Nav,
+}
 impl Keyboard {
-    fn draw(&mut self, ui: &mut Ui, k: Keys, t: &T) -> bool {
+    fn draw(&mut self, ui: &mut Ui, k: Keys) -> bool {
         let pin = self.field == Edit::Pin;
         let (cols, max) = if pin { (3, 12usize) } else { (10, 32) };
         let mut keys: Vec<String> = (if pin { "1234567890" } else { "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_. " }).chars().map(String::from).collect();
@@ -98,12 +121,13 @@ impl Keyboard {
         // A real keyboard types straight into the field.
         let room = max.saturating_sub(self.text.chars().count());
         self.text.extend(ui.typed.chars().filter(|c| if pin { c.is_ascii_digit() } else { !c.is_control() }).take(room));
-        if k.on(ERASE) {
+        // The left face button erases and Start accepts, as on the game's keyboard.
+        if k.on(ERASE | SEARCH) {
             self.text.pop();
         }
         let y = (ui.h - 320.).clamp(116., 178.);
         let field = (ui.w - 520.) / 2.;
-        ui.text(&t[["search", "name", "pin"][self.field as usize]], field, y - 112., 26., WHITE);
+        ui.text(&self.title, field, y - 112., 26., WHITE);
         ui.plate(field, y - 66., 520., 52., false);
         ui.frame(field, y - 66., 520., 52., 2., CYAN);
         let shown = if pin { "•".repeat(self.text.len()) } else { self.text.clone() };
@@ -115,7 +139,7 @@ impl Keyboard {
         ui.fill(end + 2., y - 54., 2., 28., CYAN);
         let size = key_size(ui.w - 32., ui.h - y - 12., cols, keys.len().div_ceil(cols));
         let chosen = grid(ui, k, &mut self.index, &keys, cols, y, size);
-        if k.on(ENTER) {
+        if k.on(ENTER | START) {
             return true;
         }
         match chosen.map(|i| keys[i].as_str()) {
@@ -141,11 +165,10 @@ pub struct Menu {
     nav: Nav,
     keyboard: Option<Keyboard>,
     drive: usize,
-    transfer: Option<(u64, String, PathBuf, PathBuf, &'static str)>,
     usage: Option<(PathBuf, String)>,
-    remove: Option<u64>,
-    /// Back was pressed where it closes the console: once more does.
-    leave: bool,
+    ask: Option<Ask>,
+    /// A new PIN typed once, until it is typed again the same.
+    new_pin: Option<String>,
 }
 pub enum Action {
     /// Which, and whether it shares the saves of the version before it.
@@ -171,8 +194,23 @@ impl Menu {
     pub fn reset(&mut self) {
         *self = Self { tab: self.tab, index: self.index, scroll: self.scroll, query: std::mem::take(&mut self.query), drive: self.drive, ..Default::default() }
     }
-    fn edit(&mut self, field: Edit, text: String) {
-        self.keyboard = Some(Keyboard { field, text, index: 0 });
+    /// The shelf has changed under the menu: what was open on it is put
+    /// away, but not text being typed, a question being asked or the
+    /// settings, none of which is about a game on it.
+    pub fn settle(&mut self) {
+        if self.keyboard.is_none() && self.ask.is_none() && self.tab != 3 {
+            self.reset()
+        }
+    }
+    fn edit(&mut self, field: Edit, title: &str, text: String) {
+        self.keyboard = Some(Keyboard { field, title: title.into(), text, index: 0 });
+    }
+    fn ask(&mut self, what: Pending, title: String, action: &str) {
+        self.ask = Some(Ask { what, title, action: action.into(), nav: Nav::default() });
+    }
+    /// The seconds a PIN must be waited for, as the message above the shelf.
+    fn waiting(&mut self, t: &T, wait: u64) {
+        self.message = format!("{} {}:{:02}", t["pinWait"], wait / 60, wait % 60)
     }
     fn settings(&mut self, ui: &mut Ui, s: &mut Settings, t: &T) {
         let mut lang = ui.locales.iter().position(|(id, _)| *id == s.locale).unwrap_or(0);
@@ -190,9 +228,27 @@ impl Menu {
         self.nav.y += 10.;
         self.nav.label(ui, &t["family"], 22., WHITE);
         if s.locked() && !self.unlocked {
-            self.remove = None;
+            // Who is playing can be said without the PIN, by anyone the
+            // change gives no more than they had: no older games and no
+            // longer day. The others are stepped over.
+            let (was, n) = (s.current, s.players.len());
+            self.nav.choice(ui, &t["player"], &s.players.iter().map(|p| &p.name).collect::<Vec<_>>(), &mut s.current);
+            if s.current != was {
+                let step = if s.current == cycle(was, 1, n) { 1 } else { -1 };
+                let from = (s.players[was].age, s.players[was].minutes);
+                let freer = |p: &crate::library::Profile| p.age > from.0 || from.1 > 0 && (p.minutes == 0 || p.minutes > from.1);
+                while s.current != was && freer(&s.players[s.current]) {
+                    s.current = cycle(s.current, step, n)
+                }
+                if s.current == was {
+                    self.message = t["enterPin"].clone()
+                }
+            }
             if self.nav.press(ui, &t["enterPin"]) {
-                self.edit(Edit::Pin, String::new())
+                match s.pin_wait() {
+                    0 => self.edit(Edit::Pin, &t["enterPin"], String::new()),
+                    wait => self.waiting(t, wait),
+                }
             }
             return;
         }
@@ -202,31 +258,26 @@ impl Menu {
         {
             self.message = e.to_string();
         }
-        if self.remove != Some(s.player().slot) {
-            self.remove = None;
-        }
         let p = s.active();
         if self.nav.press(ui, &format!("{}    {}", t["name"], p.name)) {
-            self.edit(Edit::Name, p.name.clone())
+            self.edit(Edit::Name, &t["name"], p.name.clone())
         }
         p.age = self.nav.number(ui, &t["ageLimit"], p.age.into(), 18, 1) as u8;
         p.minutes = self.nav.number(ui, &t["timeLimit"], p.minutes, 720, 5);
         let used = if p.minutes == 0 { t["noLimit"].clone() } else { format!("{} / {} {}", p.seconds / 60, p.minutes, t["minutes"]) };
         self.nav.label(ui, &used, 15., ui.dim());
         if self.nav.press(ui, &t["newPin"]) {
-            self.edit(Edit::Pin, String::new())
+            self.new_pin = None;
+            self.edit(Edit::Pin, &format!("{} (4–12)", t["newPin"]), String::new())
         }
         if s.locked() && self.nav.press(ui, &t["removePin"]) {
             s.set_pin("").unwrap();
-            self.unlocked = false;
+            // The row is gone: the one that took its place is not chosen for it.
+            (self.unlocked, self.nav) = (false, Nav::default());
         }
-        let label = if self.remove.is_some() { format!("{} · {}", t["removePlayer"], t["confirm"]) } else { t["removePlayer"].clone() };
-        if s.players.len() > 1 && self.nav.press(ui, &label) {
-            if let Some(slot) = self.remove.take() {
-                s.remove_player(slot);
-            } else {
-                self.remove = Some(s.player().slot);
-            }
+        if s.players.len() > 1 && self.nav.press(ui, &t["removePlayer"]) {
+            let p = s.player();
+            self.ask(Pending::RemovePlayer(p.slot), p.name.clone(), &t["removePlayer"]);
         }
     }
     // What the controllers say, beside the settings.
@@ -249,7 +300,7 @@ impl Menu {
         }
         y + 70.
     }
-    fn saves(&mut self, ui: &mut Ui, t: &T, s: &Settings, lib: &Library<'_>, digest: &str) {
+    fn saves(&mut self, ui: &mut Ui, t: &T, s: &Settings, lib: &Library<'_>, digest: &str, title: &str) {
         let local = s.store(lib.root, digest);
         if self.usage.as_ref().is_none_or(|(path, _)| *path != local) {
             let text = if local.exists() { crate::saves::used(&local).map(|n| format!("{:.2} / 64 MiB", n as f64 / 1048576.)).unwrap_or_else(|e| e.to_string()) } else { t["noSaves"].clone() };
@@ -262,7 +313,6 @@ impl Menu {
             let old = self.drive;
             self.nav.choice(ui, &t["drive"], &lib.drives.iter().map(|p| p.display().to_string()).collect::<Vec<_>>(), &mut self.drive);
             if self.drive != old {
-                self.transfer = None;
                 self.message.clear();
             }
             let copy = s.store(&lib.drives[self.drive].join("Zeus 2"), digest);
@@ -278,32 +328,14 @@ impl Menu {
             }
             // Different cartridge digests can share the same store. A confirmation
             // is for one build, player, drive and direction only.
-            let confirmed = self.transfer.as_ref().is_some_and(|(slot, game, src, dst, op)| {
-                *slot == s.player().slot && game == digest && *src == a && *dst == b && *op == label
-            });
-            let title = if confirmed { format!("{} · {}", t[label], t["confirm"]) } else { t[label].clone() };
-            if self.nav.press(ui, &title) {
-                if !confirmed {
-                    self.transfer = Some((s.player().slot, digest.to_owned(), a, b, label));
-                    self.message = t["confirm"].clone();
-                } else {
-                    // What is on the console now can be brought back, once.
-                    if matches!(label, "delete" | "restoreSaves" | "recoverSaves")
-                        && let Err(e) = crate::saves::keep(&local)
-                    {
-                        eprintln!("zeus2: the saves being replaced were not kept: {e:#}")
-                    }
-                    let result = match label {
-                        "undoSaves" => crate::saves::undo(&b).map(|_| t["done"].clone()),
-                        "delete" => crate::saves::delete(&a).map(|_| t["done"].clone()),
-                        "recoverSaves" => crate::saves::transfer(&a, &b, true)
-                            .map(|(n, skipped)| format!("{} {n}/{}", t["done"], n + skipped)),
-                        _ => library::copy_save(&a, &b).map(|_| t["done"].clone()),
-                    };
-                    self.message = result.unwrap_or_else(|e| format!("{e:#}"));
-                    self.usage = None;
-                    self.transfer = None;
+            if self.nav.press(ui, &t[label]) {
+                let mut about = if matches!(label, "delete" | "undoSaves") { title.to_owned() } else { format!("{title} — {}", lib.drives[self.drive].display()) };
+                // What is written over is said, with its day: a stick may
+                // hold another console's saves of the same game.
+                if let Some(day) = b.metadata().ok().filter(|_| label != "recoverSaves").and_then(|m| m.modified().ok()) {
+                    about = format!("{about}\n{} {}", t["replaces"], crate::library::date(day));
                 }
+                self.ask(Pending::Saves(s.player().slot, a, b, label), about, &t[label]);
             }
         }
     }
@@ -316,7 +348,7 @@ impl Menu {
                 self.keyboard = None;
                 return None;
             }
-            if kb.draw(ui, k, t) {
+            if kb.draw(ui, k) {
                 let kb = self.keyboard.take().unwrap();
                 match kb.field {
                     Edit::Name if !kb.text.trim().is_empty() => s.active().name = kb.text,
@@ -328,27 +360,93 @@ impl Menu {
                     }
                     Edit::Pin => {
                         if s.locked() && !self.unlocked {
-                            self.unlocked = s.verify(&kb.text);
-                            self.message = if self.unlocked { String::new() } else { t["locked"].clone() };
-                        } else if !kb.text.is_empty() {
-                            match s.set_pin(&kb.text) {
-                                Ok(()) => {
-                                    self.unlocked = false;
-                                    self.message = t["pinSet"].clone()
+                            match s.try_pin(&kb.text) {
+                                Ok(right) => {
+                                    self.unlocked = right;
+                                    self.message = if right { String::new() } else { t["wrongPin"].clone() };
+                                    // Each wrong one after a few is waited for.
+                                    if let (false, wait @ 1..) = (right, s.pin_wait()) {
+                                        self.waiting(t, wait)
+                                    }
                                 }
-                                Err(e) => self.message = e.to_string(),
+                                Err(wait) => self.waiting(t, wait),
                             }
+                        } else if kb.text.is_empty() {
+                            self.new_pin = None
+                        } else if !(4..=12).contains(&kb.text.len()) {
+                            self.new_pin = None;
+                            self.message = t["pinRule"].clone()
+                        } else if let Some(first) = self.new_pin.take() {
+                            // Typed unseen, so typed twice: a slip is not a PIN nobody knows.
+                            self.message = if first != kb.text {
+                                t["pinMismatch"].clone()
+                            } else {
+                                match s.set_pin(&kb.text) {
+                                    Ok(()) => {
+                                        // The rows under the lock are gone: the one
+                                        // left where they were is not chosen for them.
+                                        (self.unlocked, self.nav) = (false, Nav::default());
+                                        t["pinSet"].clone()
+                                    }
+                                    Err(e) => e.to_string(),
+                                }
+                            }
+                        } else {
+                            self.message.clear();
+                            self.new_pin = Some(kb.text);
+                            self.edit(Edit::Pin, &t["pinAgain"], String::new())
                         }
                     }
                 }
             }
             return action;
         }
-        let mut tab = self.tab;
-        if self.leave && !k.on(BACK) && (k.0 != 0 || ui.click.is_some()) {
-            self.leave = false;
-            self.message.clear()
+        if let Some(ask) = &mut self.ask {
+            let (x, w) = ((ui.w - 560f32.min(ui.w - 56.)) / 2., 560f32.min(ui.w - 56.));
+            ask.nav.begin(ui, k, x, (ui.h * 0.28).max(40.), w, ui.h - 24.);
+            for (i, line) in ask.title.lines().enumerate() {
+                ask.nav.label(ui, line, if i == 0 { 26. } else { 17. }, if i == 0 { CYAN } else { ui.dim() });
+            }
+            ask.nav.y += 8.;
+            let cancel = ask.nav.press(ui, &t["cancel"]) || k.on(BACK);
+            let go = ask.nav.press(ui, &ask.action);
+            ask.nav.end(ui);
+            if !(cancel || go) {
+                return None;
+            }
+            let ask = self.ask.take().unwrap();
+            if cancel {
+                return None;
+            }
+            match ask.what {
+                Pending::Exit => return Some(Action::Exit),
+                Pending::RemovePlayer(slot) => {
+                    s.remove_player(slot);
+                    self.nav = Nav::default();
+                }
+                Pending::Saves(slot, a, b, label) if slot == s.player().slot => {
+                    // What is on the console now can be brought back, once.
+                    let local = if label == "delete" { &a } else { &b };
+                    if matches!(label, "delete" | "restoreSaves" | "recoverSaves")
+                        && let Err(e) = crate::saves::keep(local)
+                    {
+                        eprintln!("zeus2: the saves being replaced were not kept: {e:#}")
+                    }
+                    let result = match label {
+                        "undoSaves" => crate::saves::undo(&b).map(|_| t["done"].clone()),
+                        "delete" => crate::saves::delete(&a).map(|_| t["done"].clone()),
+                        "recoverSaves" => crate::saves::transfer(&a, &b, true)
+                            .map(|(n, skipped)| format!("{} {n}/{}", t["done"], n + skipped)),
+                        _ => library::copy_save(&a, &b).map(|_| t["done"].clone()),
+                    };
+                    self.message = result.unwrap_or_else(|e| format!("{e:#}"));
+                    self.usage = None;
+                }
+                Pending::Saves(..) => {}
+            }
+            return None;
         }
+        let mut tab = self.tab;
         if k.on(BACK) {
             if self.details || self.approval {
                 self.reset();
@@ -362,11 +460,8 @@ impl Menu {
                 return None;
             }
             if self.tab == 0 {
-                if self.leave {
-                    return Some(Action::Exit);
-                }
-                self.leave = true;
-                self.message = format!("{} · {}", t["close"], t["confirm"]);
+                // One press of Back at home does not put the console away.
+                self.ask(Pending::Exit, "Zeus 2".into(), &t["close"]);
                 return None;
             }
             tab = 0;
@@ -432,7 +527,7 @@ impl Menu {
             return action;
         }
         if k.on(SEARCH) {
-            self.edit(Edit::Query, self.query.clone());
+            self.edit(Edit::Query, &t["search"], self.query.clone());
             return None;
         }
         if k.on(REFRESH) && !lib.scanning {
@@ -525,7 +620,7 @@ impl Menu {
         let label = ui.fit(label, 16., gw - 24.);
         ui.text(&label, gx + 12., top + 12., 16., ink);
         if ui.hit(gx, top + 6., gw, 34.) {
-            self.edit(Edit::Query, self.query.clone());
+            self.edit(Edit::Query, &t["search"], self.query.clone());
             return None;
         }
         let mut tapped = false;
@@ -538,7 +633,7 @@ impl Menu {
             let title = g.meta.localized(&s.locale).0;
             ui.plate(x, y, tw, th, false);
             match &g.cover {
-                Some(cover) if p.can_play(&g.meta) => ui.image(&g.digest, cover, x, y, tw, th),
+                Some(cover) if g.meta.age <= p.age => ui.image(&g.digest, cover, x, y, tw, th),
                 _ => drop(ui.wrap(title, x + 12., y + 10., tw - 24., 19., ui.dim())),
             }
             if p.favorites.contains(&g.meta.id) {
@@ -623,7 +718,7 @@ impl Menu {
         // A block, so the column is closed whichever way it ends.
         'info: {
             if let Some(cover) = &g.cover
-                && can
+                && g.meta.age <= p.age
             {
                 ui.image(&g.digest, cover, px, self.nav.y, pw, 180.);
                 self.nav.y += 190.;
@@ -665,7 +760,7 @@ impl Menu {
             if fav != was {
                 star = Some(g.meta.id.clone());
             }
-            self.saves(ui, t, s, &lib, &g.digest);
+            self.saves(ui, t, s, &lib, &g.digest, title);
             let path = ui.fit(&g.path.display().to_string(), 12., pw);
             self.nav.label(ui, &path, 12., ui.dim());
         }
@@ -675,7 +770,10 @@ impl Menu {
             if !favorites.remove(&id) {
                 favorites.insert(id);
             }
-            self.reset();
+            // Only on the shelf of favourites has the game gone from under the player.
+            if self.tab == 1 {
+                self.reset();
+            }
         }
         action
     }
