@@ -36,7 +36,7 @@ def exercise(player, carts, root):
         )
         log = (result.stdout + result.stderr).decode(errors="replace")
         check(report.exists(), f"{name} produced no report\n{log}")
-        r = json.loads(report.read_text())
+        r = json.loads(report.read_text(encoding="utf-8"))
         check(json.loads(result.stdout) == r, log)
         check(r["exit_status"] == result.returncode, log)
         if failure:

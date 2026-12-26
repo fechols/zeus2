@@ -18,7 +18,7 @@ fn new(dir: &Path) -> Result<()> {
     );
     std::fs::write(dir.join("game/manifest.json"), manifest)?;
     let d = dir.display();
-    println!("{d}/main.c and {d}/game/manifest.json are written. To build, pack and play:\n  sdk/build.sh -o \"{d}/game/main.wasm\" \"{d}/main.c\"\n  zeus-cart pack \"{d}/game\" -o {id}.zcart\n  zeus2 {id}.zcart");
+    println!("{d}/main.c and {d}/game/manifest.json are written. To build, play and reload on every save, from the Zeus 2 checkout in a POSIX shell:\n  sh sdk/dev.sh \"{d}\"\nOr by hand:\n  sh sdk/build.sh -o \"{d}/game/main.wasm\" \"{d}/main.c\"\n  zeus-cart pack \"{d}/game\" -o {id}.zcart\n  zeus2 {id}.zcart");
     Ok(())
 }
 fn main() -> Result<()> {

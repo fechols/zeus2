@@ -4,7 +4,7 @@
 use anyhow::{Context, Result};
 use sdl3::{
     event::Event,
-    gamepad::{Axis, Button, Gamepad},
+    gamepad::{Axis, Button, Gamepad, GamepadType},
     joystick::JoystickId,
     keyboard::Mod,
 };
@@ -53,9 +53,26 @@ const BUTTONS: [Option<Button>; 17] = [
 fn axis(n: i16) -> f32 {
     n as f32 / if n < 0 { 32768.0 } else { 32767.0 }
 }
-fn stick(value: f32, deadzone: u8) -> f32 {
-    let edge = f32::from(deadzone) / 100.;
-    value.signum() * (value.abs() - edge).max(0.) / (1. - edge)
+/// A stick with its dead zone taken from how far it is pushed, whichever
+/// way: a diagonal is as free as an axis, and the rest of the travel is
+/// the whole range.
+fn stick(x: f32, y: f32, deadzone: u8) -> (f32, f32) {
+    let (edge, far) = (f32::from(deadzone) / 100., x.hypot(y));
+    if far <= edge {
+        return (0., 0.);
+    }
+    let scale = ((far - edge) / (1. - edge)).min(far) / far;
+    (x * scale, y * scale)
+}
+/// What a controller of this make calls the shelf's controls: the tabs,
+/// details, search, play and back. The buttons are where they are on any.
+pub fn labels(model: GamepadType) -> [&'static str; 5] {
+    use GamepadType::*;
+    match model {
+        PS3 | PS4 | PS5 => ["L1/R1", "Triangle", "Square", "Cross", "Circle"],
+        NintendoSwitchPro | NintendoSwitchJoyconLeft | NintendoSwitchJoyconRight | NintendoSwitchJoyconPair => ["L/R", "X", "Y", "B", "A"],
+        _ => ["LB/RB", "Y", "X", "A", "B"],
+    }
 }
 pub fn hints() {
     for driver in ["", "_PS4", "_PS5", "_XBOX", "_XBOX_ONE", "_XBOX_360", "_SWITCH", "_JOY_CONS"] {
@@ -145,6 +162,13 @@ pub struct Input {
 impl Input {
     pub fn has_gamepad(&self) -> bool {
         self.pads.iter().any(Option::is_some)
+    }
+    /// The labels of the first controller with a button down in `held`
+    /// (`Gamepad` records), or without it of the first connected.
+    pub fn prompts(&self, held: Option<&[u8]>) -> Option<[&'static str; 5]> {
+        let down = |i: usize| held.is_none_or(|pads| (0..17).any(|b| pads[i * GAMEPAD_BYTES + 112 + b * 16] != 0));
+        let pad = (0..4).find(|&i| self.pads[i].is_some() && down(i)).and_then(|i| self.pads[i].as_ref())?;
+        Some(labels(self.subsystem.type_for_id(pad.id)))
     }
     pub fn new(sdl: &sdl3::Sdl) -> Result<Self> {
         let mut input = Self {
@@ -271,9 +295,10 @@ impl Input {
             r[68] = 1; // connected
             r[69] = 1; // mapping: standard
             r[72..80].copy_from_slice(&now_ms.to_le_bytes());
-            for (a, which) in [Axis::LeftX, Axis::LeftY, Axis::RightX, Axis::RightY].into_iter().enumerate() {
-                let v = f64::from(stick(axis(d.axis(which)), self.deadzone));
-                r[80 + a * 8..88 + a * 8].copy_from_slice(&v.to_le_bytes());
+            for (a, [x, y]) in [[Axis::LeftX, Axis::LeftY], [Axis::RightX, Axis::RightY]].into_iter().enumerate() {
+                let (x, y) = stick(axis(d.axis(x)), axis(d.axis(y)), self.deadzone);
+                r[80 + a * 16..88 + a * 16].copy_from_slice(&f64::from(x).to_le_bytes());
+                r[88 + a * 16..96 + a * 16].copy_from_slice(&f64::from(y).to_le_bytes());
             }
             for (b, which) in BUTTONS.into_iter().enumerate() {
                 let value = match (which, b) {
@@ -575,9 +600,18 @@ mod tests {
     }
     #[test]
     fn standard_layout() {
-        assert_eq!(stick(-0.1, 10), 0.);
-        assert_eq!(stick(-1., 20), -1.);
-        assert!((stick(0.6, 20) - 0.5).abs() < 1e-5);
+        assert_eq!(stick(-0.1, 0., 10), (0., 0.));
+        assert_eq!(stick(-1., 0., 20), (-1., 0.));
+        assert!((stick(0.6, 0., 20).0 - 0.5).abs() < 1e-5);
+        // A diagonal inside the dead zone of neither axis alone still moves, evenly.
+        let (x, y) = stick(0.3, -0.3, 40);
+        assert!(x > 0. && x == -y);
+        assert_eq!(stick(0.2, 0.2, 40), (0., 0.));
+        // A square gate's corner stays within the range.
+        assert_eq!(stick(1., 1., 10), (1., 1.));
+        assert_eq!(labels(GamepadType::PS5)[3], "Cross");
+        assert_eq!(labels(GamepadType::NintendoSwitchPro)[3..], ["B", "A"]);
+        assert_eq!(labels(GamepadType::XboxOne), labels(GamepadType::Unknown));
         assert_eq!(BUTTONS[0], Some(Button::South));
         assert_eq!(BUTTONS[8], Some(Button::Back));
         assert_eq!(BUTTONS[16], Some(Button::Guide));

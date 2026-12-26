@@ -10,7 +10,7 @@ use anyhow::{Context, Result, ensure};
 use sdl3::{
     audio::AudioStreamOwner,
     event::{Event, WindowEvent},
-    keyboard::Keycode,
+    keyboard::{Keycode, Mod},
     mouse::MouseButton,
     pixels::PixelFormat,
 };
@@ -168,6 +168,8 @@ const FADE: f32 = 0.5;
 /// and the most of the game's sound that is played after the device ran dry, 48 ms.
 const MARGIN: usize = 9216;
 const LATE: usize = 18432;
+/// How long a screenshot's note stays over the game.
+const NOTE: Duration = Duration::from_secs(2);
 struct Player {
     stats: Stats,
     session: Session,
@@ -198,6 +200,8 @@ struct Player {
     sounded: bool,
     /// A screenshot was asked for: the next picture drawn is saved.
     shoot: bool,
+    /// Where it was saved, or why not, shown briefly over the game.
+    note: Option<(Instant, String)>,
 }
 impl Player {
     fn finish(mut self, settings: &mut Settings, root: &Path, ui: &Ui, bench: &Bench, report: &mut serde_json::Value, reason: &str) -> Result<()> {
@@ -346,6 +350,7 @@ impl Player {
                 if let Some(stream) = sound
                     && !frame.audio.is_empty()
                 {
+                    limit(&mut frame.audio);
                     if c.mono {
                         mix_mono(&mut frame.audio);
                     }
@@ -396,7 +401,10 @@ impl Player {
             let message = self.shot(root, ui).map(|path| path.display().to_string()).unwrap_or_else(|e| e.to_string());
             match &mut self.paused {
                 Some(overlay) => overlay.2 = message,
-                None => eprintln!("{message}"),
+                None => {
+                    eprintln!("{message}");
+                    self.note = Some((Instant::now(), message))
+                }
             }
         }
         let mut covered = [0.; 4];
@@ -464,8 +472,21 @@ impl Player {
                 ui.shade(10., 10., 196., 32., INK, 225);
                 ui.text(&format!("{:.1} FPS    {:.1} ms", self.fps, 1000. / self.fps), 20., 15., 15., CYAN);
             }
+            if let Some((_, message)) = self.note.as_ref().filter(|n| n.0.elapsed() < NOTE) {
+                ui.shade(0., ui.h - 42., ui.w, 32., INK, 225);
+                ui.centered(message, 0., ui.h - 36., ui.w, 14., WHITE);
+            }
         }
         (action, view.unwrap_or_default())
+    }
+}
+
+/// A game's sound is its own arithmetic: what is not a number is silence,
+/// and nothing is louder than full scale.
+fn limit(audio: &mut [u8]) {
+    for sample in audio.as_chunks_mut::<4>().0 {
+        let f = f32::from_le_bytes(*sample);
+        *sample = if f.is_finite() { f.clamp(-1., 1.) } else { 0. }.to_le_bytes();
     }
 }
 
@@ -516,6 +537,15 @@ impl Opening {
         Self { session, approval: None, nav: Nav::default(), path: path.into(), expected: expected.map(Into::into), share, title: title.into() }
     }
 }
+/// A fault the player has already been shown, on the way out.
+#[derive(Debug)]
+pub struct Seen(String);
+impl std::fmt::Display for Seen {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+impl std::error::Error for Seen {}
 /// A game that a fault stopped: what there is to say of it, and what is
 /// needed to start it again.
 struct Stopped {
@@ -562,6 +592,7 @@ fn start(mut session: Session, path: &Path, expected: Option<&str>, share: bool,
     let p = settings.active();
     p.reset_day();
     ensure!(p.can_play(&session.manifest), "profile restricted");
+    let trusted = share && p.changed(&session.manifest.id, &session.digest);
     if !bench.dev_saves && !(bench.watch && p.changed(&session.manifest.id, &session.digest)) {
         p.launch(&session.manifest.id, &session.digest, share);
         settings.save(root)?;
@@ -570,10 +601,14 @@ fn start(mut session: Session, path: &Path, expected: Option<&str>, share: bool,
     launch.share = ui.gpu.map(|g| g.uuid);
     launch.layout = crate::input::layout();
     let store = settings.play_store(root, &session.digest, &session.manifest.id, bench.dev_saves);
+    // A build newly given the earlier saves could replace them: they can be brought back.
+    if trusted && let Err(e) = crate::saves::keep(&store) {
+        eprintln!("zeus2: the earlier saves were not kept: {e:#}")
+    }
     session.start(store, launch)?;
     ui.forget();
     let (start, path, pixels) = (Instant::now(), path.into(), (0, 0, vec![]));
-    Ok(Player { stats: Stats::default(), size: (0, 0), session, path, pixels, start, pending: None, paused: None, sent_hidden: false, pressed: input::Pressed::default(), pointer_lock: false, keyboard: Default::default(), sensors: 0, gestures: Default::default(), accounted: 0, next: start, fps: 0., last: None, shown: None, sounded: false, shoot: false })
+    Ok(Player { stats: Stats::default(), size: (0, 0), session, path, pixels, start, pending: None, paused: None, sent_hidden: false, pressed: input::Pressed::default(), pointer_lock: false, keyboard: Default::default(), sensors: 0, gestures: Default::default(), accounted: 0, next: start, fps: 0., last: None, shown: None, sounded: false, shoot: false, note: None })
 }
 
 const STEPS: [(&str, u32); 10] = [("up", 1 << 12), ("down", 1 << 13), ("left", 1 << 14), ("right", 1 << 15), ("ok", 1), ("back", 2), ("search", 4), ("more", 8), ("lb", 1 << 4), ("rb", 1 << 5)];
@@ -659,6 +694,7 @@ pub fn run(cart: Option<PathBuf>, mut roots: Vec<PathBuf>, script: Option<String
     let (mut drives, mut library) = (vec![], library::remembered(&root));
     let mut problems = vec![];
     let mut gamepad_hints = input.has_gamepad();
+    let mut prompts = input.prompts(None).unwrap_or(input::labels(sdl3::gamepad::GamepadType::Unknown));
     let mut menu = Menu::default();
     let mut player = None::<Player>;
     let mut stopped = None::<Stopped>;
@@ -670,24 +706,39 @@ pub fn run(cart: Option<PathBuf>, mut roots: Vec<PathBuf>, script: Option<String
     let (mut view, mut locked) = (View::default(), false);
     let (mut buttons, mut repeat) = (0, Instant::now());
     let mut desktop = None::<crate::display::Desktop>;
+    // F11 goes back to whichever full screen the player last chose.
+    let mut last_fullscreen = 2;
+    // A measured or scripted run of one cartridge ends at a fault; a
+    // player's is shown why the game stopped.
+    let measured = bench.seconds.is_some() || bench.collect || script.is_some();
     let run = until_closed(|| {
         let c = settings.console;
         if applied != Some(c) {
             let window = ui.canvas.window_mut();
             if applied.is_none_or(|old: Console| old.mode != c.mode || old.resolution != c.resolution) {
-                if c.mode == 2 || bench.fullscreen {
-                    // A display that will not change its mode still shows the game, scaled.
-                    desktop = crate::display::enter(&video, window).unwrap_or_else(|e| {
-                        eprintln!("zeus2: keeping the desktop's display mode: {e:#}");
-                        None
-                    });
+                if c.mode >= 2 || bench.fullscreen {
+                    desktop = None;
+                    if c.mode == 3 {
+                        // The desktop's own mode: the game is scaled to it.
+                        window.set_display_mode(None)?
+                    } else {
+                        // A display that will not change its mode still shows the game, scaled.
+                        desktop = crate::display::enter(&video, window).unwrap_or_else(|e| {
+                            eprintln!("zeus2: keeping the desktop's display mode: {e:#}");
+                            None
+                        })
+                    }
                     window.set_fullscreen(true)?
                 } else {
                     window.set_fullscreen(false)?;
                     desktop = None;
                     window.set_bordered(c.mode == 0);
                     let (w, h) = library::RESOLUTIONS[c.resolution];
-                    window.set_size(w.max(960), h.max(540))?;
+                    let (w, h) = (w.max(960), h.max(540));
+                    // A picture larger than the desktop is shown in a window that fits it.
+                    let room = window.get_display().and_then(|d| d.get_usable_bounds()).map_or((w, h), |b| (b.width(), b.height()));
+                    let (w, h) = library::fit((w, h), room);
+                    window.set_size(w, h)?;
                 }
             }
             // A picture waits for the display and is never torn, unless
@@ -703,6 +754,8 @@ pub fn run(cart: Option<PathBuf>, mut roots: Vec<PathBuf>, script: Option<String
             }
             applied = Some(c)
         }
+        if c.mode >= 2 { last_fullscreen = c.mode }
+        let other = if c.mode >= 2 { 0 } else { last_fullscreen };
         let waited = player.as_mut().is_some_and(Player::wait);
         if !ui.locales.iter().any(|(id, _)| *id == settings.locale) {
             settings.locale = "en".into();
@@ -719,7 +772,8 @@ pub fn run(cart: Option<PathBuf>, mut roots: Vec<PathBuf>, script: Option<String
             }
             match e {
                 Event::Quit { .. } => quit = true,
-                Event::KeyDown { keycode: Some(Keycode::F11), repeat: false, .. } => settings.console.mode = if c.mode == 2 { 0 } else { 2 },
+                Event::KeyDown { keycode: Some(Keycode::F11), repeat: false, .. } => settings.console.mode = other,
+                Event::KeyDown { keycode: Some(Keycode::Return), keymod, repeat: false, .. } if keymod.intersects(Mod::LALTMOD | Mod::RALTMOD) => settings.console.mode = other,
                 Event::KeyDown { keycode: Some(Keycode::F12), repeat: false, .. } => shot = true,
                 Event::KeyDown { keycode: Some(Keycode::Escape), repeat: false, .. } if player.is_some() => toggled = true,
                 Event::KeyDown { keycode: Some(k), repeat, .. } => keys.key(k, repeat),
@@ -748,6 +802,7 @@ pub fn run(cart: Option<PathBuf>, mut roots: Vec<PathBuf>, script: Option<String
         let mut fresh = bits & !buttons;
         if fresh != 0 {
             gamepad_hints = true;
+            prompts = input.prompts(Some(&pads)).unwrap_or(prompts);
         } else if !input.has_gamepad() {
             gamepad_hints = false;
         }
@@ -773,7 +828,7 @@ pub fn run(cart: Option<PathBuf>, mut roots: Vec<PathBuf>, script: Option<String
             *due = now + Duration::from_millis(150);
             match step.split_once(':').unwrap_or((&step, "")) {
                 ("pause", _) => toggled = true,
-                ("f11", _) => settings.console.mode = if c.mode == 2 { 0 } else { 2 },
+                ("f11", _) => settings.console.mode = other,
                 ("type", text) => ui.typed += text,
                 ("wait", ms) => *due = now + Duration::from_millis(ms.parse()?),
                 ("shot", name) => snap = Some(root.join("shots").join(format!("{name}.png"))),
@@ -846,7 +901,7 @@ pub fn run(cart: Option<PathBuf>, mut roots: Vec<PathBuf>, script: Option<String
                 }
                 let failed = fault.is_some();
                 if let Some(message) = fault {
-                    if cart.is_some() && watch.is_none() { anyhow::bail!(message) }
+                    if cart.is_some() && watch.is_none() && measured { anyhow::bail!(message) }
                     report["error"] = message.clone().into();
                     report["end_reason"] = "failure".into();
                     stopped = Some(Stopped::new(&root, message, &path, Some(&hash), &title, driver.as_deref(), true))
@@ -900,7 +955,7 @@ pub fn run(cart: Option<PathBuf>, mut roots: Vec<PathBuf>, script: Option<String
                 input.enter_game();
                 match session.and_then(|s| start(s, &o.path, o.expected.as_deref(), o.share, &mut settings, &root, &mut ui, &bench)) {
                     Ok(mut p) => { p.stats.collect = bench.collect; player = Some(p); }
-                    Err(e) if cart.is_none() || watch.is_some() => {
+                    Err(e) if cart.is_none() || watch.is_some() || !measured => {
                         let message = format!("{e:#}");
                         *report = serde_json::json!({"end_reason":"failure", "error":message});
                         stopped = Some(Stopped::new(&root, message, &o.path, o.expected.as_deref(), &o.title, None, false))
@@ -921,7 +976,8 @@ pub fn run(cart: Option<PathBuf>, mut roots: Vec<PathBuf>, script: Option<String
             if again || rebuilt {
                 opening = Some(Opening::new(&s.path, s.digest.as_deref().filter(|_| watch.is_none()), false, &s.title))
             } else if back && cart.is_some() {
-                return Ok(false);
+                // The run of one cartridge still ends as a failure.
+                return if watch.is_some() || s.message.is_empty() { Ok(false) } else { Err(Seen(std::mem::take(&mut s.message)).into()) };
             }
             if again || back || rebuilt {
                 stopped = None
@@ -955,7 +1011,7 @@ pub fn run(cart: Option<PathBuf>, mut roots: Vec<PathBuf>, script: Option<String
             input.events();
             let shelf = menu::Library {
                 root: &root, drives: &drives, items: &library, pads: &pads, scanning: scanning.is_some(),
-                roots: &roots, problems: &problems, gamepad_hints,
+                roots: &roots, problems: &problems, gamepad_hints, prompts,
             };
             match menu.draw(&mut ui, &mut settings, &strings, shelf, keys) {
                 Some(Action::Exit) => return Ok(false),
@@ -1010,6 +1066,12 @@ mod tests {
         let mut audio = [1., 0., 0., -1., 1., -1., 1., 1.].map(f32::to_le_bytes).concat();
         mix_mono(&mut audio);
         assert_eq!(audio, [0.5, 0.5, -0.5, -0.5, 0., 0., 1., 1.].map(f32::to_le_bytes).concat());
+    }
+    #[test]
+    fn sound_is_finite_and_within_full_scale() {
+        let mut audio = [0.25, -3., 7., f32::NAN, f32::INFINITY, f32::NEG_INFINITY].map(f32::to_le_bytes).concat();
+        limit(&mut audio);
+        assert_eq!(audio, [0.25, -1., 1., 0., 0., 0.].map(f32::to_le_bytes).concat());
     }
     #[test]
     fn only_requested_reports_keep_frame_samples() {

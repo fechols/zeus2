@@ -30,9 +30,9 @@ Zeus 2 is an **offline game console for Windows, Linux and Raspberry Pi 5**. Eac
 
 - Hardware-accelerated **2D and 3D graphics** with programmable shaders for lighting, shadows and visual effects
 - Compressed textures and GPU compute shaders
-- 360p, 540p, 720p and 1080p resolution settings
+- 360p, 540p, 720p, 1080p, 1440p and 2160p resolution settings
 - 30, 60 and 120 FPS limits, plus uncapped play
-- Windowed, borderless and fullscreen modes with a live frame-time display
+- Windowed, borderless, fullscreen and fullscreen windowed modes with a live frame-time display
 
 ## 🔊 High-quality audio
 
@@ -92,8 +92,12 @@ zeus2 game.zcart
 | Game details and saves | F2 or Y |
 | Search | F3 or X |
 | Retry a library scan | F5 or select the retry button |
-| Toggle fullscreen | F11 |
+| Toggle fullscreen | F11 or Alt+Enter |
 | Save a screenshot | F12 |
+
+**Fullscreen** switches the display to 1920 × 1080 where it has that mode. **Fullscreen windowed** keeps the desktop's resolution and scales the game to fit, with black bars where the shapes differ. Choose it on ultrawide, 1440p and 4K displays. F11 and Alt+Enter return to whichever of the two you used last.
+
+Press Back twice on the first shelf tab to close Zeus 2. Shelf hints use the button names of the controller in use. A screenshot taken during play shows where it was saved. If Zeus 2 cannot start, or a game opened directly stops with a fault, the reason is shown on screen.
 
 Controller features vary by model, connection and operating system. The player reads motion data from the first connected controller that supports each requested sensor.
 
@@ -104,6 +108,8 @@ Controller features vary by model, connection and operating system. The player r
 **Recovering saves**
 
 Each named save file has its own Zstd checksum. Reading a damaged file stops that run. Other slots remain available. Open game details with F2 or Y and select the backup drive. **Restore saves** replaces the entire set only after every file verifies. If a backup contains a damaged file, confirm **Recover healthy saves** separately. This copies verified files over matching local files and keeps unrelated files and local copies of damaged slots. Recovery needs an intact backup catalog and enough room within the save quota.
+
+Zeus keeps one earlier copy of a game's saves on the console before **Restore saves**, **Recover healthy saves** or **Delete** changes them, and before a new build first shares them. **Bring back previous saves** in game details swaps that copy back in. Only the most recent copy is kept.
 
 <details>
 <summary>Data folders and language support</summary>

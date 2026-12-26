@@ -78,12 +78,22 @@ if "$bin/zeus2" "$cart" --headless --frames 1 --input 0:b --data "$out/data" --d
     fail "pagehide trap was ignored"
 fi
 expect 'closing the game'
+# A long log is cut on the way to the terminal. Why the game stopped is kept.
+if "$bin/zeus2" "$cart" --headless --frames 3 --input 0:lb --data "$out/data" --dev-saves >"$report" 2>"$log"; then
+    fail "a trap after a long log was ignored"
+fi
+expect '"log_cut": true' "$report"
+expect '"log": ".*last words' "$report"
+expect '"error": ".*last words' "$report"
+[ "$(grep -c '^filler line' "$log")" -lt 39000 ] || fail "the whole log was repeated"
+expect 'log is cut here'
+
 run --copy --seconds 0.2 --dev-saves --shell-script "wait:5000" --report "$out/timed.json"
 expect '"presented": 0,' "$out/timed.json"
 run --copy --dev-saves --shell-script "wait:1200 pause wait:200 pause wait:300"
 expect 'visible'
 expect 'saved on pagehide'
-echo "Self-close, pause, save failure, quota, and GPU futures passed"
+echo "Self-close, pause, save failure, quota, GPU futures and a long log passed"
 
 # First play with ordinary saves. The dev store must not have granted approval.
 run --headless --frames 1
@@ -100,6 +110,8 @@ run --copy --shell-script "wait:1200 down ok wait:1500"
 expect 'build 2, previous 1'
 run --headless --frames 1
 expect 'build 2, previous 2'
+# What the newly trusted build could replace can be brought back.
+ls "$out"/data/saves/*/*.undo.zst >/dev/null 2>&1 || fail "the earlier saves were not kept"
 echo "Rebuild, separate developer saves, cancel and share passed"
 
 build tools/usability.c -DBUILD=2 -DTEST_KEYBOARD
@@ -116,3 +128,39 @@ if [ -f "$bin/zeus2.exe" ]; then python_cmd=python; else python_cmd=python3; fi
 expect '"mono": true' "$out/settings.json"
 expect '"vibration": false' "$out/settings.json"
 echo "Console accessibility settings passed"
+
+# Build, play, break and mend a project with the development script. The
+# player it starts is this one, with no window and an end.
+wrap="$out/wrap"
+mkdir -p "$wrap"
+printf '#!/bin/sh\nexec "%s/zeus-cart" "$@"\n' "$bin" >"$wrap/zeus-cart"
+printf '#!/bin/sh\nexec "%s/zeus2" "$@" --copy --shell-script wait:9000\n' "$bin" >"$wrap/zeus2"
+chmod +x "$wrap"/*
+edit() {
+    sed "s/BUILD/$1/g" tools/usability.c >"$project/main.c"
+}
+await_log() {
+    n=0
+    until grep -q "$1" "$log"; do
+        n=$((n + 1))
+        [ "$n" -lt 100 ] || exit 1
+        sleep 0.2
+    done
+}
+edit 3
+rm -rf "$project/.zeus"
+: >"$log"
+(
+    await_log 'build 3, previous 0'
+    echo '#error deliberate failure' >>"$project/main.c"
+    await_log 'Build failed'
+    edit 4
+) &
+editor=$!
+trap 'kill "$editor" 2>/dev/null || true; rm -rf "$out"' EXIT
+ZEUS_BIN="$wrap" timeout 60 sh sdk/dev.sh "$project" -Itools >"$report" 2>"$log" || fail "sdk/dev.sh"
+wait "$editor" || fail "the development script did not see the edit"
+trap 'rm -rf "$out"' EXIT
+expect 'Build failed'
+expect 'build 4, previous 3'
+echo "Live rebuild after a compile failure passed"

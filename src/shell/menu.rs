@@ -144,6 +144,8 @@ pub struct Menu {
     transfer: Option<(u64, String, PathBuf, PathBuf, &'static str)>,
     usage: Option<(PathBuf, String)>,
     remove: Option<u64>,
+    /// Back was pressed where it closes the console: once more does.
+    leave: bool,
 }
 pub enum Action {
     /// Which, and whether it shares the saves of the version before it.
@@ -156,6 +158,8 @@ pub struct Library<'a> {
     pub roots: &'a [PathBuf],
     pub problems: &'a [String],
     pub gamepad_hints: bool,
+    /// What the controller in use calls the tabs, details, search, play and back.
+    pub prompts: [&'static str; 5],
     pub drives: &'a [PathBuf],
     pub items: &'a [Item],
     /// `Gamepad` records, for the controller test.
@@ -266,7 +270,8 @@ impl Menu {
             actions.push(("restoreSaves", copy.clone(), local.clone()));
             actions.push(("recoverSaves", copy, local.clone()));
         }
-        actions.push(("delete", local, PathBuf::new()));
+        actions.push(("delete", local.clone(), PathBuf::new()));
+        actions.push(("undoSaves", crate::saves::previous(&local), local.clone()));
         for (label, a, b) in actions {
             if !a.is_file() {
                 continue;
@@ -282,7 +287,14 @@ impl Menu {
                     self.transfer = Some((s.player().slot, digest.to_owned(), a, b, label));
                     self.message = t["confirm"].clone();
                 } else {
+                    // What is on the console now can be brought back, once.
+                    if matches!(label, "delete" | "restoreSaves" | "recoverSaves")
+                        && let Err(e) = crate::saves::keep(&local)
+                    {
+                        eprintln!("zeus2: the saves being replaced were not kept: {e:#}")
+                    }
                     let result = match label {
+                        "undoSaves" => crate::saves::undo(&b).map(|_| t["done"].clone()),
                         "delete" => crate::saves::delete(&a).map(|_| t["done"].clone()),
                         "recoverSaves" => crate::saves::transfer(&a, &b, true)
                             .map(|(n, skipped)| format!("{} {n}/{}", t["done"], n + skipped)),
@@ -333,6 +345,10 @@ impl Menu {
             return action;
         }
         let mut tab = self.tab;
+        if self.leave && !k.on(BACK) && (k.0 != 0 || ui.click.is_some()) {
+            self.leave = false;
+            self.message.clear()
+        }
         if k.on(BACK) {
             if self.details || self.approval {
                 self.reset();
@@ -346,7 +362,12 @@ impl Menu {
                 return None;
             }
             if self.tab == 0 {
-                return Some(Action::Exit);
+                if self.leave {
+                    return Some(Action::Exit);
+                }
+                self.leave = true;
+                self.message = format!("{} · {}", t["close"], t["confirm"]);
+                return None;
             }
             tab = 0;
             k = Keys::default()
@@ -435,7 +456,7 @@ impl Menu {
             top += 38.;
         }
         let [tabs, opts, find, play, back] = if lib.gamepad_hints {
-            ["LB/RB", "Y", "X", "A", "B"]
+            lib.prompts
         } else {
             ["PgUp/PgDn", "F2", "F3", "Enter", "Esc"]
         };

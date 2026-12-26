@@ -43,6 +43,12 @@ static void tick(double ms) {
         consoleLog("futures ok");
         return;
     }
+    if (pads[0].buttons[4].pressed) {
+        /* More than the console repeats of a log, and then a fault. */
+        for (int i = 0; i < 40000; i++) fprintf(stderr, "filler line %05d of a long log\n", i);
+        fprintf(stderr, "last words\n");
+        __builtin_trap();
+    }
     if (ms <= 50) fprintf(stderr, "tick %.0f\n", ms);
     requestAnimationFrame(tick);
 }

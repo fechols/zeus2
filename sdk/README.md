@@ -16,12 +16,20 @@ Create a project that changes the background colour every frame. It uses WebGPU 
 
 ```sh
 zeus-cart new mygame
+sh sdk/dev.sh mygame
+```
+
+`sdk/dev.sh` builds and packs the project, starts it with `--watch --dev-saves` and rebuilds whenever you save a file in the project or the SDK. A build that fails leaves the previous cartridge running. It looks for `main.c`, `main.cpp`, `main.cc` or `main.cxx`, passes any further arguments to the compiler (`sh sdk/dev.sh mygame mygame/world.c -g`) and keeps its cartridge and data in `mygame/.zeus`. It expects `zeus2` and `zeus-cart` in `target/release`. Set `ZEUS_BIN` if they are elsewhere. It needs GNU `find`, which Git Bash includes.
+
+The same steps by hand:
+
+```sh
 sh sdk/build.sh -o mygame/game/main.wasm mygame/main.c
 zeus-cart pack mygame/game -o mygame.zcart
 zeus2 mygame.zcart --watch --dev-saves --data mygame/.zeus/data
 ```
 
-Edit `main.c`, then repeat the build and pack commands. The watcher reloads the updated cartridge.
+`sdk/build.sh` compiles the console's C library once and reuses it from `target/sdk-cache` until the SDK or the compiler changes. Set `ZEUS_CACHE_DIR` to keep the cache elsewhere.
 
 ## The smallest game
 
@@ -159,6 +167,8 @@ Headless stdout contains one JSON report. Logs and rumble diagnostics go to stde
 | `play_ms` | Active play time |
 | `elapsed_ms` | Total measured time including startup and shutdown |
 | `fixed_step_ms` | Requested timestamp interval, otherwise null |
+| `log` | The last 2,048 characters the game logged, including the reason for a trap |
+| `log_cut` | True if the game logged more than 1 MiB. Standard error stops repeating the log there and `log` still holds its end |
 
 `--input 60:a,90:,120:right+a` plays a controller: A is held from frame 60, nothing from frame 90, right and A from frame 120. The buttons are `a b x y lb rb select start guide ls rs up down left right`.
 

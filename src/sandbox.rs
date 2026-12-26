@@ -128,7 +128,8 @@ pub fn worker() -> Result<()> {
 pub struct Session {
     guest_exit: Arc<OnceLock<u32>>,
     save_thread: Option<thread::JoinHandle<()>>,
-    log:Arc<Mutex<String>>,
+    /// The end of what the game logged, and whether the console stopped repeating it.
+    pub log:Log,
     process: Process,
     pub manifest: Manifest,
     pub digest: String,
@@ -149,6 +150,31 @@ impl Drop for Session {
         let _ = self.process.wait();
         // Release the save lock before a restart, restore or backup.
         if let Some(writer)=self.save_thread.take(){let _=writer.join();}
+    }
+}
+pub type Log=Arc<Mutex<(String,bool)>>;
+/// Repeat a game's log on the console's own, up to `budget` bytes of it. The
+/// end is kept however much there was: it says why a game stopped.
+fn relay(mut log:impl Read, mut out:impl Write, mut budget:usize, last:&Log) {
+    let mut buf=[0;4096];
+    while let Ok(n)=log.read(&mut buf){
+        if n==0{break}
+        let text=String::from_utf8_lossy(&buf[..n]).chars()
+            .filter(|c|!c.is_control()||matches!(c,'\n'|'\t')).collect::<String>();
+        let cut=budget!=0&&budget<=n;
+        if budget!=0 {
+            let _=out.write_all(text.as_bytes());
+            budget=budget.saturating_sub(n);
+        }
+        if cut {
+            let _=out.write_all(b"\nzeus2: the game's log is cut here; its end is kept\n");
+        }
+        if let Ok(mut lines)=last.lock(){
+            lines.1|=cut;
+            lines.0.push_str(&text);
+            let old=lines.0.ceil_char_boundary(lines.0.len().saturating_sub(2048));
+            lines.0.drain(..old);
+        }
     }
 }
 impl Session {
@@ -181,7 +207,7 @@ impl Session {
         temp.close()?;
         let (stdin, tx) = io::pipe()?;
         let (mut rx, stdout) = io::pipe()?;
-        let (mut log, stderr) = io::pipe()?;
+        let (log, stderr) = io::pipe()?;
         let (req, send) = io::pipe()?;
         let (receive, reply) = io::pipe()?;
         let mut process = platform::spawn(
@@ -197,25 +223,9 @@ impl Session {
         )
         .context("creating restricted player")?;
         drop((stdin, stdout, stderr, send, receive));
-        let messages=Arc::new(Mutex::new(String::new()));
+        let messages=Log::default();
         let last=messages.clone();
-        thread::spawn(move || {
-            let mut buf=[0;4096];
-            let mut budget=1<<20;
-            while let Ok(n)=log.read(&mut buf){
-                if n==0{break}
-                if budget==0{continue}
-                let text=String::from_utf8_lossy(&buf[..n]).chars()
-                    .filter(|c|!c.is_control()||matches!(c,'\n'|'\t')).collect::<String>();
-                let _=io::stderr().write_all(text.as_bytes());
-                budget=usize::saturating_sub(budget,n);
-                if let Ok(mut lines)=last.lock(){
-                    lines.push_str(&text);
-                    let cut=lines.ceil_char_boundary(lines.len().saturating_sub(2048));
-                    lines.drain(..cut);
-                }
-            }
-        });
+        thread::spawn(move || relay(log, io::stderr(), 1<<20, &last));
         let (a, b) = bounded(1);
         let (c, replies) = bounded(1);
         thread::spawn(move || {
@@ -256,7 +266,7 @@ impl Session {
             Err(e) => {
                 let _ = process.kill();
                 let _ = process.wait();
-                return Err(e.context(format!("cartridge rejected: {}",messages.lock().unwrap().trim())));
+                return Err(e.context(format!("cartridge rejected: {}",messages.lock().unwrap().0.trim())));
             }
         };
         Ok(Self {
@@ -338,7 +348,7 @@ impl Session {
                 // A closed pipe can precede child exit by a scheduler tick.
                 for _ in 0..10 {
                     if let Some(status) = self.process.try_wait()? {
-                        return Err(e.context(format!("worker exited with {status}: {}",self.log.lock().unwrap().trim())));
+                        return Err(e.context(format!("worker exited with {status}: {}",self.log.lock().unwrap().0.trim())));
                     }
                     thread::sleep(Duration::from_millis(5));
                 }
@@ -374,12 +384,31 @@ impl Session {
         let deadline = Instant::now() + Duration::from_millis(ipc::QUIT_GRACE_MS);
         loop {
             if let Some(code) = self.process.try_wait()? {
-                ensure!(code == 0, "worker exited with {code}: {}", self.log.lock().unwrap().trim());
+                ensure!(code == 0, "worker exited with {code}: {}", self.log.lock().unwrap().0.trim());
                 return Ok(());
             }
             let left = deadline.saturating_duration_since(Instant::now());
             ensure!(!left.is_zero(), "worker shutdown timed out after {} ms", ipc::QUIT_GRACE_MS);
             thread::sleep(left.min(Duration::from_millis(5)))
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn a_long_log_is_cut_but_keeps_why_the_game_stopped() {
+        let mut text = "frame\n".repeat(1000).into_bytes();
+        text.extend(b"trap: unreachable\n");
+        let (log, mut out) = (Log::default(), vec![]);
+        relay(&text[..], &mut out, 600, &log);
+        let (tail, cut) = log.lock().unwrap().clone();
+        assert!(cut && tail.ends_with("trap: unreachable\n") && tail.len() <= 2048);
+        let out = String::from_utf8(out).unwrap();
+        assert!(out.len() < 5000 && out.ends_with("its end is kept\n") && !out.contains("trap"));
+        let (log, mut out) = (Log::default(), vec![]);
+        relay(&b"hello\x07\n"[..], &mut out, 600, &log);
+        assert_eq!((out, log.lock().unwrap().clone()), (b"hello\n".to_vec(), ("hello\n".into(), false)));
     }
 }

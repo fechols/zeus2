@@ -102,6 +102,7 @@ impl<'a> Ui<'a> {
     /// Start a frame: measure the window and clear it.
     pub fn begin(&mut self, c: &Console, japanese: bool) {
         let (w, h) = self.canvas.output_size().unwrap_or((1280, 720));
+        let (w, h) = (w.max(1), h.max(1));
         let u = f32::from(c.scale) / 100. * (w as f32 / 1280.).min(h as f32 / 720.);
         if u != self.u || japanese != self.japanese {
             self.glyphs.clear()
@@ -112,7 +113,9 @@ impl<'a> Ui<'a> {
         (self.u, self.w, self.h, self.contrast, self.japanese) = (u, w as f32 / u, h as f32 / u, c.contrast, japanese);
         (self.click, self.wheel.2) = (None, 0.);
         self.typed.clear();
-        self.canvas.set_draw_color(if c.contrast { (0, 0, 0) } else { INK });
+        // Beside a game's picture the window is black, as a display's own bars are.
+        let game = self.shown.is_some() || self.picture.is_some();
+        self.canvas.set_draw_color(if c.contrast || game { (0, 0, 0) } else { INK });
         self.canvas.clear();
     }
     pub fn panel(&self) -> Rgb {
@@ -518,7 +521,7 @@ impl Nav {
         self.toggle(ui, &t["mute"], &mut c.mute);
         self.toggle(ui, &t["mono"], &mut c.mono);
         self.toggle(ui, &t["vibration"], &mut c.vibration);
-        self.choice(ui, &t["window"], &[&t["windowed"], &t["borderless"], &t["fullscreen"]], &mut c.mode);
+        self.choice(ui, &t["window"], &[&t["windowed"], &t["borderless"], &t["fullscreen"], &t["fullscreenWindowed"]], &mut c.mode);
         let rates = [0, 30, 60, 120];
         let mut rate = rates.iter().position(|n| *n == c.fps).unwrap_or(2);
         self.choice(ui, "FPS", &["—", "30", "60", "120"], &mut rate);

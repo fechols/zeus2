@@ -91,15 +91,63 @@ fn data_dir() -> Result<PathBuf> {
     Ok(root.join("Zeus 2"))
 }
 
+/// Whether this processor and its system have what the console is compiled
+/// for: x86-64-v3's AVX2, FMA and BMI2, and the system's saving of the wide
+/// registers. Asked of the processor itself: the compiler takes the answer
+/// for granted.
+#[cfg(target_arch = "x86_64")]
+fn processor_is_v3() -> bool {
+    use std::arch::x86_64::{__cpuid, __cpuid_count, _xgetbv};
+    let basic = __cpuid(1);
+    // OSXSAVE, AVX, FMA, MOVBE.
+    const BASIC: u32 = 1 << 27 | 1 << 28 | 1 << 12 | 1 << 22;
+    if __cpuid(0).eax < 7 || basic.ecx & BASIC != BASIC {
+        return false;
+    }
+    // AVX2, BMI1, BMI2.
+    const EXTENDED: u32 = 1 << 5 | 1 << 3 | 1 << 8;
+    // SAFETY: the processor has XGETBV: OSXSAVE says so.
+    let saved = unsafe { _xgetbv(0) };
+    __cpuid_count(7, 0).ebx & EXTENDED == EXTENDED && saved & 6 == 6 && __cpuid(0x8000_0001).ecx & (1 << 5) != 0
+}
+
+/// Say why the console did not start or stopped, to a player who opened
+/// it from the desktop and has no terminal to read.
+fn alert(message: &str) {
+    use sdl3::messagebox::{MessageBoxFlag, show_simple_message_box};
+    let end = message.floor_char_boundary(message.len().min(1200));
+    let _ = show_simple_message_box(MessageBoxFlag::ERROR, "Zeus 2", &message[..end], None);
+}
+
 fn main() -> Result<()> {
-    if std::env::args_os().nth(1).is_some_and(|a| a == "--zeus-worker") {
+    let worker = std::env::args_os().nth(1).is_some_and(|a| a == "--zeus-worker");
+    #[cfg(target_arch = "x86_64")]
+    if !processor_is_v3() {
+        let message = "Zeus 2 needs a 64-bit x86 processor with AVX2 (x86-64-v3: Intel Haswell of 2013, AMD Excavator of 2015, or later).";
+        eprintln!("zeus2: {message}");
+        // (The system's own box: SDL is compiled for the processor this is not.)
+        #[cfg(windows)]
+        if !worker {
+            use windows_sys::Win32::UI::WindowsAndMessaging::{MB_ICONERROR, MessageBoxW};
+            let wide = |s: &str| s.encode_utf16().chain([0]).collect::<Vec<u16>>();
+            // SAFETY: two terminated strings that outlive the call.
+            unsafe { MessageBoxW(std::ptr::null_mut(), wide(message).as_ptr(), wide("Zeus 2").as_ptr(), MB_ICONERROR) };
+        }
+        std::process::exit(1);
+    }
+    if worker {
         return sandbox::worker();
     }
     let opts = options()?;
     let path = opts.report.clone();
     let print = opts.headless || path.is_some();
+    // A measured or scripted run has somebody reading its output.
+    let desktop = !print && opts.shell_script.is_none() && opts.seconds.is_none();
     let mut report = serde_json::json!({});
     let result = execute(opts, &mut report);
+    if desktop && let Err(e) = &result && e.downcast_ref::<shell::Seen>().is_none() {
+        alert(&format!("{e:#}"))
+    }
     if print {
         let error = result.as_ref().err().map(|e| format!("{e:#}")).or_else(|| report["error"].as_str().map(String::from));
         report["exit_status"] = i32::from(result.is_err()).into();
@@ -239,7 +287,9 @@ fn headless(opts: Options, root: PathBuf, mut settings: library::Settings, repor
         Ok(())
     })();
     let elapsed = start.map_or(Duration::ZERO, |s| s.elapsed());
+    let log = player.log.clone();
     let (guest_exit, stop) = player.stop();
+    let (log, log_cut) = log.lock().map(|l| l.clone()).unwrap_or_default();
     let save = settings.account(&root, elapsed.as_secs(), &mut charged, true);
     let image = if presented <= 1 {
         first_image.clone()
@@ -258,6 +308,7 @@ fn headless(opts: Options, root: PathBuf, mut settings: library::Settings, repor
         "display_read_p50_us": percentile(&readback, 50),
         "undeclared_pipelines": undeclared, "errors": errors,
         "first_image_sha256": first_image, "image_sha256": image,
+        "log": log, "log_cut": log_cut,
     });
     play?;
     stop?;

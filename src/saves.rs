@@ -280,6 +280,25 @@ pub fn delete(path: &Path) -> Result<()> {
     store.prune()
 }
 
+/// Where the set that a restore, a deletion or a newly trusted build could
+/// change is kept: one generation, beside the saves.
+pub fn previous(path: &Path) -> PathBuf {
+    path.with_extension("undo.zst")
+}
+/// Keep what is at `path` before it is replaced. Nothing there is no fault.
+pub fn keep(path: &Path) -> Result<()> {
+    if path.try_exists()? {
+        transfer(path, &previous(path), false)?;
+    }
+    Ok(())
+}
+/// Put back what `keep` kept, in place of what is there now.
+pub fn undo(path: &Path) -> Result<()> {
+    let kept = previous(path);
+    transfer(&kept, path, false)?;
+    delete(&kept)
+}
+
 /// Normal transfers replace the complete set. Separately confirmed recovery
 /// merges verified source files and leaves skipped and unrelated paths alone.
 pub fn transfer(src: &Path, dst: &Path, recover: bool) -> Result<(usize, usize)> {
@@ -402,6 +421,28 @@ mod tests {
         std::fs::remove_file(&file)?;
         copy_save(&backup, &file)?;
         assert_eq!(used(&file)?, 2);
+        Ok(())
+    }
+    #[test]
+    fn a_replaced_or_deleted_set_comes_back_once() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let local = root.path().join("local.zst");
+        keep(&local)?;
+        assert!(!previous(&local).exists());
+        let mut store = Store::open(local.clone())?;
+        store.handle(request("write", "level", vec![1, 2, 3]))?;
+        drop(store);
+        keep(&local)?;
+        let mut store = Store::open(local.clone())?;
+        store.handle(request("write", "level", vec![9]))?;
+        drop(store);
+        undo(&local)?;
+        assert_eq!(used(&local)?, 3);
+        assert!(!previous(&local).exists() && undo(&local).is_err());
+        keep(&local)?;
+        delete(&local)?;
+        undo(&local)?;
+        assert_eq!(Store::open(local)?.handle(request("read", "level", vec![]))?, [1, 2, 3]);
         Ok(())
     }
     #[test]

@@ -17,11 +17,32 @@ case " $* " in
 *.cpp\ *|*.cc\ *|*.cxx\ *) cc=clang++ std= ;;
 *) cc=clang std=-std=c17 ;;
 esac
-# The console's library is C whatever the game is.
-objects=$(mktemp -d)
-trap 'rm -rf "$objects"' EXIT
+compiler=$WASI_SDK/bin/clang
+[ -x "$compiler" ] || [ -x "$compiler.exe" ] || { echo "Set WASI_SDK to a wasi-sdk 35 installation. Cannot find $compiler." >&2; exit 1; }
+# The console's library is C whatever the game is, and independent of the
+# game's flags: it is compiled once and kept, under a name made of its
+# sources, its headers, this script, the compiler and where the compiler is.
+cache=${ZEUS_CACHE_DIR:-${CARGO_TARGET_DIR:-$here/../target}/sdk-cache}
+version=$("$compiler" --version)
+sources=$(cd "$here" && exec sha256sum build.sh lib/*.c lib/*.h include/*.h include/*/*.h)
+key=$(sha256sum <<EOF
+$compiler
+$version
+$sources
+EOF
+)
+objects=$cache/${key%% *}
+mkdir -p "$objects"
 for part in web webgpu webgpu_stubs webaudio webaudio_stubs; do
-    "$WASI_SDK/bin/clang" $flags -std=c17 -c "$here/lib/$part.c" -o "$objects/$part.o"
+    obj=$objects/$part.o
+    if [ ! -s "$obj" ]; then
+        # Builds at the same time see the whole object or none.
+        tmp=$obj.tmp.$$
+        trap 'rm -f "$tmp"' EXIT
+        "$compiler" $flags -std=c17 -c "$here/lib/$part.c" -o "$tmp"
+        mv -f "$tmp" "$obj"
+        trap - EXIT
+    fi
 done
 "$WASI_SDK/bin/$cc" $flags $std \
     -mexec-model=reactor \

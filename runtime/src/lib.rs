@@ -25,7 +25,7 @@ use zeus_cart::Cart;
 pub type Game = Arc<Cart<memmap2::Mmap>>;
 pub fn open(file: &File) -> Result<Game> {
     // SAFETY: the broker passes a read-only, unlinked snapshot and retains no writer.
-    let cart = Cart::open(unsafe { memmap2::Mmap::map(file)? })?;
+    let cart = Cart::open(unsafe { memmap2::MmapOptions::new().no_probe_handle().map(file)? })?;
     Ok(Arc::new(cart))
 }
 

@@ -101,7 +101,16 @@ pub struct Settings {
     pub current: usize,
     pin: Option<String>,
 }
-pub const RESOLUTIONS: [(u32, u32); 4] = [(640, 360), (960, 540), (1280, 720), (1920, 1080)];
+// Console settings store the index: new sizes are added at the end.
+pub const RESOLUTIONS: [(u32, u32); 6] = [(640, 360), (960, 540), (1280, 720), (1920, 1080), (2560, 1440), (3840, 2160)];
+/// The largest size of `size`'s shape that is no larger than it and fits in `room`.
+pub fn fit(size: (u32, u32), room: (u32, u32)) -> (u32, u32) {
+    if size.0 <= room.0 && size.1 <= room.1 || room.0 == 0 || room.1 == 0 {
+        return size;
+    }
+    let scale = (f64::from(room.0) / f64::from(size.0)).min(f64::from(room.1) / f64::from(size.1));
+    (((f64::from(size.0) * scale) as u32).max(1), ((f64::from(size.1) * scale) as u32).max(1))
+}
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Console {
@@ -181,7 +190,7 @@ impl Settings {
         let mut data: Self = serde_json::from_slice(&storage::read(&file, SETTINGS_LIMIT)?)?;
         let c = data.console;
         ensure!(
-            c.mode < 3
+            c.mode < 4
                 && c.resolution < RESOLUTIONS.len()
                 && c.volume <= 100
                 && c.deadzone <= 50
@@ -424,6 +433,14 @@ pub fn copy_save(src: &Path, dst: &Path) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn a_window_keeps_its_shape_within_the_desktop() {
+        assert_eq!(fit((1280, 720), (1920, 1040)), (1280, 720));
+        assert_eq!(fit((3840, 2160), (1920, 1040)), (1848, 1040));
+        assert_eq!(fit((2560, 1440), (1280, 1024)), (1280, 720));
+        assert_eq!(fit((1920, 1080), (0, 0)), (1920, 1080));
+        assert!(RESOLUTIONS[..4] == [(640, 360), (960, 540), (1280, 720), (1920, 1080)] && RESOLUTIONS.iter().all(|r| r.0 <= 4096 && r.1 <= 4096));
+    }
     #[test]
     fn migrating_and_retiring_a_player_never_moves_or_reuses_saves() -> Result<()> {
         let dir = tempfile::tempdir()?;
