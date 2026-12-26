@@ -10,7 +10,7 @@ The [release review](RELEASE_REVIEW.md) lists the fixes and remaining hardware c
 | Linux x86-64-v3 | 4,982,244 | **4,999,740** | 12,154,032 | 2,203,256 |
 | Linux AArch64, Cortex-A76 cross-build | 4,750,408 | **4,764,092** | 11,294,696 | 2,143,696 |
 
-The linked Windows player leaves 15,973,760 bytes under the 30,000,000-byte limit. ARM64 staging used a local sysroot. The Pi 5 timings in the following sections belong to older binaries.
+The linked Windows player leaves 15,973,760 bytes under the 30,000,000-byte limit. ARM64 staging used a local sysroot. The packaged player and packer then ran on a 2 GB Raspberry Pi 5 with Debian 13, a 64-bit 6.18.65 kernel, 16 KiB pages and Mesa 26.2.8.
 
 ### Packed player comparison
 
@@ -20,10 +20,24 @@ Each cell shows the baseline followed by the candidate in milliseconds. The [ben
 | --- | ---: | ---: | ---: | ---: | ---: |
 | Windows, RTX 5080 | 454 → 446 | 914 → 913 | 1,105.56 → 1,091.20 | 3.040 → 3.048 | 3.457 → 3.479 |
 | Ubuntu 22.04 under WSL, llvmpipe | 317 → 315 | 7,815 → 7,812 | 7,899.08 → 7,892.19 | 62.618 → 62.619 | 67.799 → 68.387 |
+| Pi 5, V3D 7.1.10.2 | 135 → 136 | 1,831 → 1,822 | 1,965.86 → 1,957.43 | 13.923 → 13.926 | 14.754 → 14.281 |
 
-Both hosts used the same Stress cartridge, SHA-256 `ae75e0a066d454b16134c39ee49b547f200cc91c513ebb05a7148b59ab61ce24`. The runs used `--headless --frames 120 --fixed-step 16.666667 --dev-saves` with private data folders. Each host matched the baseline's first and final images. All runs presented 120 frames, produced audio and reported zero game errors or undeclared pipelines. Median elapsed times differed by less than 0.2% and both frame p95 values rose by less than 1%. WSL used software rendering, and some desktop checks ran concurrently. These short runs do not establish a performance improvement.
+All three hosts used the same Stress cartridge, SHA-256 `ae75e0a066d454b16134c39ee49b547f200cc91c513ebb05a7148b59ab61ce24`. The runs used `--headless --frames 120 --fixed-step 16.666667 --dev-saves` with private data folders. Each host matched the baseline's first and final images. All runs presented 120 frames, produced audio and reported zero game errors or undeclared pipelines. Median elapsed times differed by less than 0.5% on each host. WSL used software rendering, and some desktop checks ran concurrently. These short runs do not establish a performance improvement.
 
 An earlier unpacked comparison before the UPX and localization changes used variable frame times. On Windows, elapsed time went from 1,360 to 1,451 ms during concurrent checks and from 822 to 814 ms in a quieter repeat. WSL went from 11,537 to 11,514 ms. The change in direction on Windows illustrates the sensitivity to background load. Use the packed comparison above for this candidate.
+
+### Pi 5 windowed playback
+
+The packed builds also ran Stress uncapped at 1280 × 720 in a window on the Pi's Wayland desktop. Each six-second run excluded the first two seconds from frame statistics. The same five-pair method gave the medians below. All ten measured runs reported zero audio underruns. Throttling flags stayed clear before and after both benchmark series.
+
+| Build | FPS | Frame interval p50 / p95 | Render p50 | Readback p50 | Upload p50 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Baseline | 46.79 | 21.157 / 21.772 ms | 2.695 ms | 12.339 ms | 2.566 ms |
+| Candidate | 46.66 | 21.250 / 21.917 ms | 2.676 ms | 12.371 ms | 2.571 ms |
+
+A separate 60-second candidate run at the default frame cap averaged 46.79 FPS after the two-second warmup. The 99th percentile frame interval was 22.869 ms. The report recorded zero audio underruns, game errors or undeclared pipelines. This exercise did not measure sample-clock drift or audible quality.
+
+Both builds logged `MESA: error: Opening  failed: No such file or directory` once per game launch. The filename really is empty. A trace of the candidate showed an empty-path open returning `ENOENT` immediately before the message, followed by a successful open of `/dev/dri/renderD128`. Restricting the Vulkan loader to Broadcom's driver reproduced it. Outside the worker, `vulkaninfo` opened the primary devices as well and emitted no such message. [Mesa's V3DV driver](https://fossies.org/linux/mesa/src/broadcom/vulkan/v3dv_device.c#l1751) probes the primary node before the render node. The [Linux worker](src/sandbox/linux.rs) intentionally exposes only render nodes from `/dev/dri`. V3D remained active and all image checks passed. The review kept this access boundary and the original diagnostic intact.
 
 ## UPX release players, December 26, 2026
 

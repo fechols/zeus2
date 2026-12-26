@@ -2,7 +2,7 @@
 
 December 26, 2026 · 0.1.0 · `codex/release-review` on `803e329` · player source through `1429f1e`
 
-**Hold the three-platform release for ARM64 verification.** The Windows and Linux desktop builds have passed local automated checks. The Pi 5 build passed cross-compilation and packaging checks. No candidate code ran on Pi hardware during this review. [Build sizes and Stress measurements](MEASUREMENTS.md#release-review-december-26-2026) are recorded separately.
+**All three targets passed the automated release checks.** Keep final sign-off pending the separate ARM64 store and audio worklet checks below. The packed Pi 5 release ran on 2 GB hardware with V3D acceleration. The [build sizes and Stress measurements](MEASUREMENTS.md#release-review-december-26-2026) include the hardware results.
 
 ## What changed
 
@@ -22,22 +22,26 @@ December 26, 2026 · 0.1.0 · `codex/release-review` on `803e329` · player sour
 
 | Local check | Windows x64 | Ubuntu 22.04 x64 under WSL | Pi 5 ARM64 |
 | --- | --- | --- | --- |
-| Workspace tests | 149 passed, 3 ignored | 149 passed, 3 ignored | Pending hardware |
-| Process isolation, including the packed harness | Passed | Passed | Pending hardware |
+| Workspace tests | 149 passed, 3 ignored | 149 passed, 3 ignored | 149 passed, 3 ignored |
+| Process isolation, including the packed harness | Passed | Passed | Passed |
 | Linked imports, dependency and font checks, UPX integrity and byte-for-byte unpack | Passed | Passed | Passed in local cross-build |
-| All nine SDK examples and the console fixture | Passed | Passed | Pending hardware |
-| Scripted usability, exit and live rebuild checks | Passed | Passed | Pending hardware |
+| All nine SDK examples and the console fixture | Passed | Passed | Passed with desktop and Pi builds of the games |
+| Scripted usability, exit and live rebuild checks | Passed | Passed | Passed |
 | Player / packer third-party package counts | 195 / 32 | 184 / 32 | 183 / 32 |
 
-The ignored tests are an audio timing probe and two documentation examples. The example checks cover worker shutdown, time limits, cartridge and save checksums, GPU output, audio signal, simulated input and save isolation. The new menu check compares restored bytes and reopens the game to verify its play count. Layout checks cover nine languages, five scales and four viewport sizes. Scripted screenshots used SDL's dummy video driver. The archive checks verified both executables, all nine example manifests, SDK files, UPX notices and the restored licence texts.
+The ignored tests are an audio timing probe and two documentation examples. The example checks cover worker shutdown, time limits, cartridge and save checksums, GPU output, audio signal, simulated input and save isolation. The new menu check compares restored bytes and reopens the game to verify its play count. Layout checks cover nine languages, five scales and four viewport sizes. The archive checks verified both executables, all nine example manifests, SDK files, UPX notices and the restored licence texts.
+
+The Pi ran cross-compiled ARM64 test binaries, including 148 active unit and integration tests and one documentation example. It also rebuilt the games locally with WASI SDK 35 and the packaged packer. The desktop screenshot matrix used SDL's dummy video driver. On the Pi, a separate Wayland run captured the shelf, game options, Settings, exit dialog, pause and resume. Cancel returned to a pixel-identical shelf. The connected pad appeared in Settings. Inputs were scripted.
+
+The [Pi measurements](MEASUREMENTS.md#pi-5-windowed-playback) explain a Mesa error line present on both builds. The worker's primary device probe logged an empty filename before the render device opened successfully. All 12 headless Stress runs used V3D and matched the first and last frame on the Pi.
 
 The dependency audit found zero vulnerability matches among 255 locked packages against 1,691 RustSec advisories at `bc59f0e1` on December 24. It reported one maintenance warning for `ttf-parser 0.25.1` through `fontdue`. [RustSec lists no patched version](https://rustsec.org/advisories/RUSTSEC-2026-0192.html). Track the font renderer's upgrade path. Local `cargo deny --locked check` passed. Clippy reported warnings including large variants, argument counts and fixed-size chunks. Hosted CI was not run. The review checks specific protections and does not certify the sandbox.
 
 ## Remaining release checks
 
-1. **Before ARM64 sign-off**, verify the separate AArch64 multi-byte store fix and run the isolation harness, packed examples, save lifecycle and Stress on an idle Pi 5. The prior Pi measurements in the repository apply to older binaries.
-2. **Before audio sign-off**, verify the separate worklet stall and drift changes with sustained playback and real audio output. Short automated signal checks cannot measure long-term synchronization.
-3. **Before a public build**, check a native Linux Vulkan driver, real controller and touch gestures, rumble, and drive removal during backup and restore. Matching paths, sizes and timestamps do not uniquely identify media. Simulated changes also cannot model power loss.
+1. **Before ARM64 sign-off**, verify the separately tracked AArch64 multi-byte store fix and its specific regression on the hardware. The existing workspace tests passed on the Pi, including the bounds tests. This branch does not include the separate fix.
+2. **Before audio sign-off**, check the separately tracked worklet stall and drift changes. Windowed Stress reported zero audio underruns on the Pi, including a 60-second run. The underrun counter cannot establish long-term synchronization or audible quality.
+3. **Before a public build**, check a native x64 Linux GPU, physical controller input, touch gestures, rumble, and drive removal during backup and restore. Matching paths, sizes and timestamps do not uniquely identify media. Simulated changes also cannot model power loss.
 4. **For localization QA**, check Japanese and Chinese input with the system keyboard and IME. Their on-screen search keyboards still rely on physical input for those scripts. Review the new damage and drive warnings with native speakers.
 
 ## Reproducing desktop checks
