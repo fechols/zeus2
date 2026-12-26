@@ -77,7 +77,8 @@ WAAudioContextState waBaseAudioContextGetState(WAAudioContext context);
 /* 1 to 32 channels; all the buffers together hold at most 256 MiB. */
 WAAudioBuffer waBaseAudioContextCreateBuffer(WAAudioContext context, uint32_t numberOfChannels, uint32_t length, float sampleRate);
 /* decodeAudioData(audioData): done when it returns, the buffer at the
-   context's rate, or NULL. WAV, AIFF, FLAC, Ogg Vorbis, MP3, AAC and ALAC. */
+   context's rate, or NULL. Open formats only: FLAC, Ogg Vorbis, and Ogg
+   Opus of one or two channels. */
 WAAudioBuffer waBaseAudioContextDecodeAudioData(WAAudioContext context, const void *audioData, size_t byteLength);
 /* createPeriodicWave(real, imag, {disableNormalization}): `count` terms of
    each (2 to 8192); either may be NULL for all zeros. */

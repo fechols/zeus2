@@ -9,6 +9,12 @@ description = "The console's sound: the Web Audio API as a cartridge calls it"
 name = "zeus_audio"
 
 [dependencies]
+# libopus, of which only the decoder is called (and linked).
+opusic-c = "1.6.1"
+# Named here to decode with our own registries: FLAC, Vorbis and Opus's
+# container only. `web-audio-api` builds the rest of Symphonia, which is
+# then not linked.
+symphonia = { version = "0.6", default-features = false, features = ["flac", "vorbis", "ogg"] }
 # No sound device of its own: the cartridge's process has none. What the
 # context renders is taken by `Engine::take_audio`.
 web-audio-api = { version = "1.8", default-features = false }

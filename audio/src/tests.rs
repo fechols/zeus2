@@ -300,9 +300,36 @@ fn every_kind_of_node_is_made() {
 }
 
 #[test]
-fn sound_files_are_decoded() {
+fn open_formats_are_decoded_and_others_are_not() {
     let rig = Rig::new();
-    // A WAV file: 16 bits, one channel, 24000 Hz, 240 frames of a quarter.
+    // A fifth of a second of a 440 Hz sine, an eighth of full scale in mono.
+    let files: [(&str, &[u8], u64); 3] = [
+        ("FLAC, mono at 44100 Hz", include_bytes!("testdata/tone.flac"), 1),
+        ("Vorbis in Ogg, stereo", include_bytes!("testdata/tone.ogg"), 2),
+        ("Opus in Ogg, stereo", include_bytes!("testdata/tone.opus"), 2),
+    ];
+    for (what, file, channels) in files {
+        assert!(rig.mem.write(BASE, file));
+        let buffer = rig.ok(F::BaseAudioContextDecodeAudioData, &[rig.context, BASE, file.len() as u64]);
+        assert_ne!(buffer, 0, "{what}");
+        assert_eq!(f32::from_bits(rig.ok(F::AudioBufferGetSampleRate, &[buffer]) as u32), 48000.0, "{what}");
+        assert_eq!(rig.ok(F::AudioBufferGetNumberOfChannels, &[buffer]), channels, "{what}");
+        // The length is the sound's: no encoder's delay or padding is left in.
+        let length = rig.ok(F::AudioBufferGetLength, &[buffer]);
+        assert!((9590..=9610).contains(&length), "{what}: {length} frames");
+        for channel in 0..channels {
+            rig.ok(F::AudioBufferCopyFromChannel, &[buffer, BASE + 0x10000, 9000, channel, 300]);
+            let samples = rig.mem.floats(BASE + 0x10000, 9000);
+            let peak = samples.iter().fold(0.0f32, |peak, s| peak.max(s.abs()));
+            // (Made stereo, the tone is 3 dB quieter in each channel.)
+            let expected = if channels == 1 { 0.125 } else { 0.125 * std::f32::consts::FRAC_1_SQRT_2 };
+            assert!((peak - expected).abs() < 0.01, "{what}: a peak of {peak}");
+            // 440 Hz: 880 crossings of zero a second.
+            let crossings = samples.windows(2).filter(|pair| (pair[0] < 0.0) != (pair[1] < 0.0)).count();
+            assert!((163..=167).contains(&crossings), "{what}: {crossings} crossings");
+        }
+    }
+    // WAV is not decoded: 16 bits, one channel, 24000 Hz, 240 frames.
     let mut wav = Vec::new();
     wav.extend(b"RIFF");
     wav.extend(&(36u32 + 480).to_le_bytes());
@@ -314,14 +341,13 @@ fn sound_files_are_decoded() {
     wav.extend(&480u32.to_le_bytes());
     wav.extend([8192i16.to_le_bytes(); 240].concat());
     assert!(rig.mem.write(BASE, &wav));
-    let buffer = rig.ok(F::BaseAudioContextDecodeAudioData, &[rig.context, BASE, wav.len() as u64]);
-    assert_ne!(buffer, 0);
-    // At the context's rate.
-    assert_eq!(f32::from_bits(rig.ok(F::AudioBufferGetSampleRate, &[buffer]) as u32), 48000.0);
-    assert!((470..=490).contains(&rig.ok(F::AudioBufferGetLength, &[buffer])));
-    rig.ok(F::AudioBufferCopyFromChannel, &[buffer, BASE + 0x1000, 1, 0, 200]);
-    assert!((rig.mem.floats(BASE + 0x1000, 1)[0] - 0.25).abs() < 0.01);
+    rig.refused(F::BaseAudioContextDecodeAudioData, &[rig.context, BASE, wav.len() as u64]);
+    // Nor what is no sound file, nor a file cut off in its header.
     rig.refused(F::BaseAudioContextDecodeAudioData, &[rig.context, BASE, 20]);
+    // MP3 is not an open format, and is not decoded.
+    let mp3 = include_bytes!("testdata/tone.mp3");
+    assert!(rig.mem.write(BASE, mp3));
+    rig.refused(F::BaseAudioContextDecodeAudioData, &[rig.context, BASE, mp3.len() as u64]);
 }
 
 #[test]
@@ -574,5 +600,49 @@ fn the_sdk_is_the_table() {
         }
         let there = std::fs::read_to_string(&path).unwrap_or_default().replace("\r\n", "\n");
         assert!(there == text, "{name} is not what audio/src/calls.rs says: ZEUS_BLESS=1 cargo test");
+    }
+}
+
+/// How long many moving 3D sources take to render: `cargo test --profile
+/// checks -p zeus-audio how_long -- --ignored --nocapture`. Each source is
+/// an oscillator through a panner on a circle around the listener; the
+/// same with equal-power panning says what of the time is not the HRTF's.
+#[test]
+#[ignore]
+fn how_long_many_3d_sources_take() {
+    use web_audio_api::context::{BaseAudioContext, OfflineAudioContext};
+    use web_audio_api::node::{AudioNode, AudioScheduledSourceNode, PannerNode, PannerOptions, PanningModelType};
+    const SECONDS: usize = 4;
+    let render = |sources: usize, model: PanningModelType| {
+        let mut context = OfflineAudioContext::new(2, SECONDS * 48000, 48000.0);
+        for source in 0..sources {
+            let turn = source as f32 / sources as f32 * std::f32::consts::TAU;
+            let options = PannerOptions { panning_model: model, position_x: turn.sin() * 2.0, position_y: 0.5, position_z: turn.cos() * 2.0, ..Default::default() };
+            let panner = PannerNode::new(&context, options);
+            // Half a turn around while it plays.
+            panner.position_x().linear_ramp_to_value_at_time(-turn.sin() * 2.0, SECONDS as f64);
+            panner.position_z().linear_ramp_to_value_at_time(-turn.cos() * 2.0, SECONDS as f64);
+            panner.connect(&context.destination());
+            let mut tone = context.create_oscillator();
+            tone.frequency().set_value(110.0 + 7.0 * source as f32);
+            tone.connect(&panner);
+            tone.start();
+        }
+        let started = std::time::Instant::now();
+        let rendered = context.start_rendering_sync();
+        assert_eq!(rendered.length(), SECONDS * 48000);
+        started.elapsed().as_secs_f64()
+    };
+    render(1, PanningModelType::HRTF);
+    for sources in [16, 64, 256] {
+        let (plain, hrtf) = (render(sources, PanningModelType::EqualPower), render(sources, PanningModelType::HRTF));
+        let each = (hrtf - plain).max(0.0) / (sources * SECONDS) as f64;
+        println!(
+            "{sources:4} sources, {SECONDS} s of sound: equal-power {:7.1} ms, HRTF {:7.1} ms; the HRTF costs {:6.2} us a source a second ({:.0} sources fill one core)",
+            plain * 1e3,
+            hrtf * 1e3,
+            each * 1e6,
+            1.0 / each.max(1e-12)
+        );
     }
 }

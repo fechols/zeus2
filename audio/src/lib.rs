@@ -39,6 +39,7 @@
 //! quantum (`worklet.rs`): that call waits without holding the engine.
 
 mod calls;
+mod decode;
 #[cfg(test)]
 mod tests;
 mod worklet;
@@ -635,8 +636,9 @@ impl State {
             }
             F::BaseAudioContextDecodeAudioData => {
                 let data = guest.bytes(a.u(1)?, a.n(2)?)?;
-                let buffer = self.context(this)?.decode_audio_data_sync(std::io::Cursor::new(data)).map_err(|e| format!("EncodingError: {e}"))?;
-                self.insert_buffer(buffer)?
+                self.context(this)?;
+                let channels = decode::decode(data, SAMPLE_RATE, BUFFER_LIMIT).map_err(|e| format!("EncodingError: {e}"))?;
+                self.insert_buffer(AudioBuffer::from(channels, SAMPLE_RATE))?
             }
             F::BaseAudioContextCreatePeriodicWave => {
                 let count = a.count(3)?;

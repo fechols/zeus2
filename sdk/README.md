@@ -72,7 +72,7 @@ Each is a W3C or WHATWG interface under its own names, so its documentation is t
 |---|---|
 | `<web.h>` | The frame loop, time, language, the log; `fetch` of the cartridge's files; saves (Origin Private File System); Compression Streams; gamepads and rumble; pointer, key, wheel and text events; pointer lock |
 | `<webgpu/webgpu.h>` | WebGPU, as the standard C header has it. Shaders are SPIR-V (`WGPUShaderSourceSPIRV`) |
-| `<webaudio.h>` | Web Audio: one context at 48 kHz, stereo, with AudioWorklet and decoding of the usual formats |
+| `<webaudio.h>` | Web Audio: one context at 48 kHz, stereo, with AudioWorklet and decoding of FLAC, Ogg Vorbis and Ogg Opus |
 
 The C library is wasi-libc: `malloc`, `printf`, `pthread` and the rest are there. A game has no files but its own (through `fetchArrayBuffer`) and its saves, no network, and no clock but `performanceNow` and the C library's.
 
