@@ -104,7 +104,26 @@ enum Pending {
     Exit,
     RemovePlayer(u64),
     /// A player's slot, from, to and which of the saves' actions.
-    Saves(u64, PathBuf, PathBuf, &'static str),
+    Saves(u64, PathBuf, PathBuf, &'static str, Option<DriveCopy>),
+}
+/// The drive and catalog the player saw before choosing to overwrite or
+/// restore a backup. A mount point alone can outlive an unplugged drive.
+struct DriveCopy {
+    drive: PathBuf,
+    file: PathBuf,
+    stamp: Option<(u64, std::time::SystemTime)>,
+}
+impl DriveCopy {
+    fn stamp(file: &Path) -> std::io::Result<Option<(u64, std::time::SystemTime)>> {
+        match file.metadata() {
+            Ok(m) => Ok(Some((m.len(), m.modified()?))),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
+    fn unchanged(&self, drives: &[PathBuf]) -> bool {
+        drives.contains(&self.drive) && Self::stamp(&self.file).is_ok_and(|stamp| stamp == self.stamp)
+    }
 }
 enum SaveResult {
     Message(String),
@@ -363,7 +382,20 @@ impl Menu {
                 if let Some(day) = b.metadata().ok().filter(|_| label != "recoverSaves").and_then(|m| m.modified().ok()) {
                     about = format!("{about}\n{} {}", t["replaces"], crate::library::date(day));
                 }
-                self.ask(Pending::Saves(s.player().slot, a, b, label), about, &t[label]);
+                let media = if matches!(label, "delete" | "undoSaves") {
+                    None
+                } else {
+                    let file = if label == "backUp" { &b } else { &a };
+                    let stamp = match DriveCopy::stamp(file) {
+                        Ok(stamp) => stamp,
+                        Err(e) => {
+                            self.message = e.to_string();
+                            return;
+                        }
+                    };
+                    Some(DriveCopy { drive: lib.drives[self.drive].clone(), file: file.clone(), stamp })
+                };
+                self.ask(Pending::Saves(s.player().slot, a, b, label, media), about, &t[label]);
             }
         }
     }
@@ -469,11 +501,15 @@ impl Menu {
                     s.remove_player(slot);
                     self.nav = Nav::default();
                 }
-                Pending::Saves(slot, a, b, label) if slot == s.player().slot => {
+                Pending::Saves(slot, a, b, label, media) if slot == s.player().slot => {
                     let done = t["done"].clone();
+                    let changed = t["backupChanged"].clone();
                     self.message.clear();
                     self.work = Some(std::thread::spawn(move || {
                         use crate::saves::{self, Transfer};
+                        if media.as_ref().is_some_and(|m| !m.unchanged(&library::removable())) {
+                            return SaveResult::Message(changed);
+                        }
                         let result = match label {
                             "undoSaves" => saves::undo(&b).map(|_| done),
                             "delete" => saves::delete(&a).map(|_| done),
@@ -485,7 +521,7 @@ impl Menu {
                             _ => unreachable!(),
                         };
                         if label == "restoreSaves" && result.as_ref().is_err_and(|e| e.is::<saves::LocalDamage>()) {
-                            return SaveResult::ConfirmDamaged(Pending::Saves(slot, a, b, "replaceDamaged"), ask.title);
+                            return SaveResult::ConfirmDamaged(Pending::Saves(slot, a, b, "replaceDamaged", media), ask.title);
                         }
                         match result {
                             Ok(message) => SaveResult::Message(message),
@@ -841,6 +877,23 @@ mod tests {
     use super::*;
     use super::super::{LOCALES, draw};
 
+    #[test]
+    fn a_missing_drive_or_changed_backup_requires_a_new_confirmation() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let drive = dir.path().to_owned();
+        let file = drive.join("backup.zst");
+        let mut copy = DriveCopy { drive, file, stamp: None };
+        let mounted = [copy.drive.clone()];
+        assert!(copy.unchanged(&mounted));
+        assert!(!copy.unchanged(&[]));
+        std::fs::write(&copy.file, b"new backup")?;
+        assert!(!copy.unchanged(&mounted));
+        copy.stamp = DriveCopy::stamp(&copy.file)?;
+        assert!(copy.unchanged(&mounted));
+        std::fs::write(&copy.file, b"different backup")?;
+        assert!(!copy.unchanged(&mounted));
+        Ok(())
+    }
     #[test]
     fn shelf_and_keyboards_fit_at_every_scale() {
         let strings: Strings = serde_json::from_str(include_str!("../../assets/locales.json")).unwrap();
