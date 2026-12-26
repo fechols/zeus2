@@ -9,6 +9,10 @@
 # will likely look very different (and much more reasonable).
 # See Cargo.toml.orig for the original contents.
 
+# Zeus: its own workspace, so that its tests run from this folder
+# (`cargo test --lib`), apart from the console's.
+[workspace]
+
 [package]
 edition = "2021"
 rust-version = "1.88"
@@ -17,7 +21,6 @@ version = "1.8.0"
 authors = ["Otto <ottorottier@gmail.com>"]
 build = false
 include = [
-    "/resources",
     "/src",
     "LICENSE",
     "README.md",
@@ -40,31 +43,19 @@ license = "MIT"
 repository = "https://github.com/orottier/web-audio-api-rs"
 
 [features]
-aac = []
-alac = []
-cpal = ["dep:cpal"]
-cpal-asio = [
-    "cpal",
-    "cpal/asio",
-]
-cpal-jack = [
-    "cpal",
-    "cpal/jack",
-]
-cpal-pipewire = [
-    "cpal",
-    "cpal/pipewire",
-]
-cubeb = ["dep:cubeb"]
-default = ["cpal"]
+default = []
 diagnostics = []
-flac = []
 iai = []
-m4a = []
-mp3 = []
-ogg = []
 spec-compliant-worklet-inputs = []
-wav = []
+
+# Zeus: the device backends are gone with their features. `src/io/mod.rs`
+# still asks for them and is left as upstream has it, so what only they
+# used is unused.
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(feature, values("cpal", "cubeb"))'] }
+dead_code = "allow"
+unused_imports = "allow"
+unused_variables = "allow"
 
 [lib]
 name = "web_audio_api"
@@ -79,25 +70,8 @@ version = "1.6"
 [dependencies.arrayvec]
 version = "0.7"
 
-[dependencies.cpal]
-version = "0.18"
-optional = true
-
-[dependencies.creek]
-version = "1.2"
-features = [
-    "decode",
-    "decode-all",
-    "encode-wav",
-]
-default-features = false
-
 [dependencies.crossbeam-channel]
 version = "0.5"
-
-[dependencies.cubeb]
-version = "0.34"
-optional = true
 
 [dependencies.dasp_sample]
 version = "0.11"
@@ -121,12 +95,6 @@ version = "0.3.30"
 features = ["sink"]
 default-features = false
 
-[dependencies.hound]
-version = "3.5"
-
-[dependencies.hrtf]
-version = "0.9"
-
 [dependencies.llq]
 version = "0.1.1"
 
@@ -147,14 +115,6 @@ version = "2.1"
 
 [dependencies.smallvec]
 version = "1.11"
-
-[dependencies.symphonia]
-version = "0.6"
-features = [
-    "all",
-    "opt-simd",
-]
-default-features = false
 
 [dependencies.vecmath]
 version = "1.0"

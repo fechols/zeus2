@@ -1,2 +1,4 @@
 /target/
 __pycache__/
+/vendor/web-audio-api/target/
+/vendor/web-audio-api/Cargo.lock

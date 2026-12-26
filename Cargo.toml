@@ -2,6 +2,9 @@
 resolver = "3"
 members = ["spirv", "zap", "cart", "gpu-abi", "gpu", "audio", "runtime"]
 default-members = [".", "cart"]
+# The console's copy of web-audio-api (see its ZEUS-PATCHES.md): built
+# from, and not one of the console's own crates.
+exclude = ["vendor/web-audio-api"]
 
 [package]
 name = "zeus2"
@@ -36,6 +39,9 @@ windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Securit
 
 [target.'cfg(target_os = "linux")'.dependencies]
 libc = "0.2"
+
+[patch.crates-io]
+web-audio-api = { path = "vendor/web-audio-api" }
 
 [[test]]
 name = "isolation"

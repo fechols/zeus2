@@ -52,7 +52,7 @@ def exercise(player, carts, root):
                     check(r["fixed_step_ms"] == 16.666667, log)
         return r, log
 
-    for game in ("hello", "input", "compress", "tone", "spin", "texture", "stress"):
+    for game in ("hello", "input", "compress", "tone", "orbit", "spin", "texture", "stress"):
         assets = read_cart(carts / (game + ".zcart"))
         meta = json.loads(assets["manifest.json"])
         check(meta["version"] == 3, f"{game} needs a v3 manifest")
@@ -61,7 +61,7 @@ def exercise(player, carts, root):
         flags = []
         if game == "input":
             flags = ["--test-input"]
-        if game in ("tone", "stress"):
+        if game in ("tone", "orbit", "stress"):
             flags = ["--seconds", "0.4"]
         else:
             flags += ["--fixed-step", "16.666667"]
@@ -72,7 +72,7 @@ def exercise(player, carts, root):
             check(image and r["presented"] > 1 and r["image_sha256"], log)
             if game != "texture":
                 check(image != r["image_sha256"], f"{game} did not animate")
-        if game in ("tone", "stress"):
+        if game in ("tone", "orbit", "stress"):
             check(r["audio_frames"] > 0 and 0 < r["audio_peak"] <= 1, log)
         if game == "input":
             check("effect: pad 0" in log and "pointerdown touch" in log, log)

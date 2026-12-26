@@ -1000,60 +1000,6 @@ mod tests {
         );
     }
 
-    #[test]
-    fn test_playing_some_file() {
-        let context = OfflineAudioContext::new(2, RENDER_QUANTUM_SIZE, 44_100.);
-
-        let file = std::fs::File::open("samples/sample.wav").unwrap();
-        let expected = context.decode_audio_data_sync(file).unwrap();
-
-        // 44100 will go through fast track
-        // 48000 will go through slow track
-        [44100, 48000].iter().for_each(|sr| {
-            let decoding_context = OfflineAudioContext::new(2, RENDER_QUANTUM_SIZE, *sr as f32);
-
-            let mut filename = "samples/sample-".to_owned();
-            filename.push_str(&sr.to_string());
-            filename.push_str(".wav");
-
-            let file = std::fs::File::open("samples/sample.wav").unwrap();
-            let audio_buffer = decoding_context.decode_audio_data_sync(file).unwrap();
-
-            assert_eq!(audio_buffer.sample_rate(), *sr as f32);
-
-            let mut context = OfflineAudioContext::new(2, RENDER_QUANTUM_SIZE, 44_100.);
-
-            let mut src = context.create_buffer_source();
-            src.set_buffer(audio_buffer);
-            src.connect(&context.destination());
-            src.start_at(context.current_time());
-            src.stop_at(context.current_time() + 128.);
-
-            let res = context.start_rendering_sync();
-            let diff_abs = if *sr == 44100 {
-                0. // fast track
-            } else {
-                5e-3 // slow track w/ linear interpolation
-            };
-
-            // asserting length() is meaningless as this is controlled by the context
-            assert_eq!(res.number_of_channels(), expected.number_of_channels());
-
-            // check first 128 samples in left and right channels
-            assert_float_eq!(
-                res.channel_data(0).as_slice()[..],
-                expected.get_channel_data(0)[0..128],
-                abs_all <= diff_abs
-            );
-
-            assert_float_eq!(
-                res.channel_data(1).as_slice()[..],
-                expected.get_channel_data(1)[0..128],
-                abs_all <= diff_abs
-            );
-        });
-    }
-
     // slow track
     #[test]
     fn test_sub_quantum_start_1() {

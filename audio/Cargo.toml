@@ -11,10 +11,10 @@ name = "zeus_audio"
 [dependencies]
 # libopus, of which only the decoder is called (and linked).
 opusic-c = "1.6.1"
-# Named here to decode with our own registries: FLAC, Vorbis and Opus's
-# container only. `web-audio-api` builds the rest of Symphonia, which is
-# then not linked.
+# The decoders of FLAC and Vorbis, and the Ogg container (Opus's too): no
+# other part of Symphonia is built.
 symphonia = { version = "0.6", default-features = false, features = ["flac", "vorbis", "ogg"] }
 # No sound device of its own: the cartridge's process has none. What the
 # context renders is taken by `Engine::take_audio`.
+# (The console's copy, in vendor/web-audio-api: see its ZEUS-PATCHES.md.)
 web-audio-api = { version = "1.8", default-features = false }

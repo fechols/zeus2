@@ -128,7 +128,7 @@ The launcher hides languages that lack a supported font and falls back to Englis
 
 ## Making a game
 
-Start with the [C and C++ SDK guide](sdk/README.md#the-smallest-game) or explore the [seven example cartridges](sdk/examples). Try [Spin](sdk/examples/spin) for a first triangle, [Tone](sdk/examples/tone) for audio or [Stress](sdk/examples/stress) for a scene with 250 spinning cubes, shadows and multithreaded processing.
+Start with the [C and C++ SDK guide](sdk/README.md#the-smallest-game) or explore the [eight example cartridges](sdk/examples). Try [Spin](sdk/examples/spin) for a first triangle, [Tone](sdk/examples/tone) for audio, [Orbit](sdk/examples/orbit) for 3D sound on headphones or [Stress](sdk/examples/stress) for a scene with 250 spinning cubes, shadows and multithreaded processing.
 
 A version 3 `.zcart` contains one WASM32 program, its assets and any shaders. The packer writes checked Zstd frames for the directory and every file. Zeus checks the entire cartridge before running the game, including files only accessed through `fetchRange`. Every game shader must match a declared SPIR-V 1.6 file byte for byte. The packer and sandboxed worker use the Khronos validator. SDL and wgpu retain their private shaders. See the [migration instructions](sdk/README.md#updating-an-existing-game) for older projects.
 
@@ -136,7 +136,7 @@ Run `zeus-cart new mygame` for an animated starter. Use [developer saves](sdk/RE
 
 ## Building
 
-Use a Git checkout with the two Khronos submodules, Python 3.10+, Rust with `rust-src`, CMake and a native C/C++ toolchain. Run these commands from the repository root. On Windows, use a Visual Studio developer PowerShell with the Windows SDK, clang-cl, Ninja and either dumpbin or llvm-readobj. On Linux, use GCC, binutils, pkg-config and the development files for SDL's platform backends. Substitute `python3` for `python` on Linux.
+Use a Git checkout with the two Khronos submodules (the third folder in `vendor`, [web-audio-api](vendor/web-audio-api/ZEUS-PATCHES.md), is an ordinary one), Python 3.10+, Rust with `rust-src`, CMake and a native C/C++ toolchain. Run these commands from the repository root. On Windows, use a Visual Studio developer PowerShell with the Windows SDK, clang-cl, Ninja and either dumpbin or llvm-readobj. On Linux, use GCC, binutils, pkg-config and the development files for SDL's platform backends. Substitute `python3` for `python` on Linux.
 
 ```sh
 git submodule update --init vendor/spirv-tools vendor/spirv-headers
@@ -154,7 +154,7 @@ Native Pi builds automatically select Cortex-A76. For a Pi 5 cross-build on x64 
 
 The pinned nightly rebuilds the Rust standard library with the target CPU and optimization flags. [The build script](tools/build.py) uses one codegen unit, fat LTO, symbol stripping and panic unwinding. It checks direct imports, the embedded outline and the active player dependency tree. It enforces a **30,000,000-byte limit** on the Windows player.
 
-Run the workspace tests with Cargo. To build and play all seven examples, install the [SDK prerequisites](sdk/README.md#what-you-need) and run the example check in a POSIX shell such as Git Bash on Windows.
+Run the workspace tests with Cargo. To build and play all eight examples, install the [SDK prerequisites](sdk/README.md#what-you-need) and run the example check in a POSIX shell such as Git Bash on Windows.
 
 ```sh
 cargo test --locked --profile checks --workspace --features zeus-cart/tool

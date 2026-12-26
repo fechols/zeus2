@@ -1,10 +1,7 @@
 use std::any::Any;
-use std::collections::HashMap;
 use std::f32::consts::PI;
-use std::sync::{Mutex, OnceLock};
 
 use float_eq::float_eq;
-use hrtf::{HrirSphere, HrtfContext, HrtfProcessor, Vec3};
 
 use crate::context::{AudioContextRegistration, AudioParamId, BaseAudioContext};
 use crate::param::{AudioParam, AudioParamDescriptor};
@@ -13,6 +10,7 @@ use crate::render::{
 };
 use crate::RENDER_QUANTUM_SIZE;
 
+use super::panner_hrtf::HrtfState;
 use super::{AudioNode, AudioNodeOptions, ChannelConfig, ChannelCountMode, ChannelInterpretation};
 
 /// Assert that the given value number is a valid value for coneOuterGain
@@ -29,37 +27,6 @@ pub(crate) fn assert_valid_cone_outer_gain(value: f64) {
         value >= 0. && value <= 1.,
         "InvalidStateError - coneOuterGain must be in the range [0, 1]"
     );
-}
-
-/// Load the HRTF processor for the given sample_rate
-///
-/// The included data contains the impulse responses at 44100 Hertz, so it needs to be resampled
-/// for other values (which can easily take 100s of milliseconds). Therefore cache the result (per
-/// sample rate) in a global variable and clone it every time a new panner is created.
-pub(crate) fn load_hrtf_processor(sample_rate: u32) -> (HrtfProcessor, usize) {
-    static INSTANCE: OnceLock<Mutex<HashMap<u32, (HrtfProcessor, usize)>>> = OnceLock::new();
-    let cache = INSTANCE.get_or_init(|| Mutex::new(HashMap::new()));
-
-    // To avoid poisening the cache mutex, don't use the `entry()` API on HashMap
-    {
-        if let Some(value) = cache.lock().unwrap().get(&sample_rate) {
-            return value.clone();
-        }
-    }
-
-    // The following snippet might panic
-    let resource = include_bytes!("../../resources/IRC_1003_C.bin");
-    let hrir_sphere = HrirSphere::new(&resource[..], sample_rate).unwrap();
-    let len = hrir_sphere.len();
-
-    let interpolation_steps = 1; // TODO?
-    let samples_per_step = RENDER_QUANTUM_SIZE / interpolation_steps;
-    let processor = HrtfProcessor::new(hrir_sphere, interpolation_steps, samples_per_step);
-
-    let value = (processor, len);
-    cache.lock().unwrap().insert(sample_rate, value.clone());
-
-    value
 }
 
 /// Spatialization algorithm used to position the audio in 3D space
@@ -205,69 +172,6 @@ fn assert_valid_channel_count_mode(mode: ChannelCountMode) {
         ChannelCountMode::Max,
         "NotSupportedError - PannerNode channel count mode cannot be set to max"
     );
-}
-
-/// Internal state of the HRTF renderer
-struct HrtfState {
-    len: usize,
-    processor: HrtfProcessor,
-    output_interleaved: Vec<(f32, f32)>,
-    prev_sample_vector: Vec3,
-    prev_left_samples: Vec<f32>,
-    prev_right_samples: Vec<f32>,
-    prev_distance_gain: f32,
-}
-
-impl HrtfState {
-    fn new(processor: HrtfProcessor, len: usize) -> Self {
-        Self {
-            len,
-            processor,
-            output_interleaved: vec![(0., 0.); RENDER_QUANTUM_SIZE],
-            prev_sample_vector: Vec3::new(0., 0., 1.),
-            prev_left_samples: vec![],  // will resize accordingly
-            prev_right_samples: vec![], // will resize accordingly
-            prev_distance_gain: 0.,
-        }
-    }
-
-    fn process(
-        &mut self,
-        source: &[f32],
-        new_distance_gain: f32,
-        projected_source: [f32; 3],
-    ) -> &[(f32, f32)] {
-        // reset state of output buffer
-        self.output_interleaved.fill((0., 0.));
-
-        let new_sample_vector = Vec3 {
-            x: projected_source[0],
-            z: projected_source[1],
-            y: projected_source[2],
-        };
-
-        let context = HrtfContext {
-            source,
-            output: &mut self.output_interleaved,
-            new_sample_vector,
-            prev_sample_vector: self.prev_sample_vector,
-            prev_left_samples: &mut self.prev_left_samples,
-            prev_right_samples: &mut self.prev_right_samples,
-            new_distance_gain,
-            prev_distance_gain: self.prev_distance_gain,
-        };
-
-        self.processor.process_samples(context);
-
-        self.prev_sample_vector = new_sample_vector;
-        self.prev_distance_gain = new_distance_gain;
-
-        &self.output_interleaved
-    }
-
-    fn tail_time_samples(&self) -> usize {
-        self.len
-    }
 }
 
 /// `PannerNode` positions / spatializes an incoming audio stream in three-dimensional space.
@@ -634,14 +538,11 @@ impl PannerNode {
         self.panning_model
     }
 
-    #[allow(clippy::missing_panics_doc)] // loading the provided HRTF will not panic
     pub fn set_panning_model(&mut self, value: PanningModelType) {
         let hrtf_option = match value {
             PanningModelType::EqualPower => None,
             PanningModelType::HRTF => {
-                let sample_rate = self.context().sample_rate() as u32;
-                let (processor, len) = load_hrtf_processor(sample_rate);
-                Some(HrtfState::new(processor, len))
+                Some(HrtfState::new(self.context().sample_rate()))
             }
         };
 
@@ -691,8 +592,7 @@ impl AudioProcessor for PannerRenderer {
 
         // early exit for silence
         if input.is_silent() {
-            // HRTF panner has tail time equal to the max length of the impulse response buffers
-            // (12 ms)
+            // HRTF panner has tail time: its delays, and its filters' ringing
             let tail_time = match &self.hrtf_state {
                 None => false,
                 Some(hrtf_state) => hrtf_state.tail_time_samples() > self.tail_time_counter,
@@ -1277,7 +1177,7 @@ mod tests {
     #[test]
     fn test_hrtf_tail_time_resets_between_sounds() {
         let sample_rate = 44100.;
-        let (_processor, len) = load_hrtf_processor(sample_rate as u32);
+        let len = HrtfState::new(sample_rate).tail_time_samples();
 
         // enough silent quanta to fully exhaust the tail time counter after the first burst
         let gap_quanta = len.div_ceil(RENDER_QUANTUM_SIZE) + 4;
@@ -1317,17 +1217,6 @@ mod tests {
         assert!(
             tail_window.iter().any(|v| v.abs() >= 1E-6),
             "expected an HRTF tail after the second burst"
-        );
-    }
-
-    #[test]
-    fn test_hrtf_loads_at_minimum_sample_rate() {
-        let (_processor, len) = load_hrtf_processor(crate::MIN_SAMPLE_RATE as u32);
-
-        assert!(len > 0);
-        assert!(
-            len < 512,
-            "minimum-rate HRTF should use the resampled HRIR length, got {len}"
         );
     }
 

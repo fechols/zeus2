@@ -5,14 +5,12 @@ use crate::context::{
     AudioContextRegistration, AudioContextState, AudioParamId, ConcreteBaseAudioContext,
     DESTINATION_NODE_ID,
 };
-use crate::decoding::decode_media_data;
 use crate::events::{Event, EventHandler, EventType};
 use crate::node::{AudioNode, AudioNodeOptions};
 use crate::param::AudioParamDescriptor;
 use crate::periodic_wave::{PeriodicWave, PeriodicWaveOptions};
 use crate::{node, AudioListener, RENDER_QUANTUM_SIZE};
 
-use std::future::Future;
 
 /// The interface representing an audio-processing graph built from audio modules linked together,
 /// each represented by an `AudioNode`.
@@ -24,82 +22,6 @@ pub trait BaseAudioContext {
     /// Returns the [`BaseAudioContext`] concrete type associated with this `AudioContext`
     #[doc(hidden)] // we'd rather not expose the ConcreteBaseAudioContext
     fn base(&self) -> &ConcreteBaseAudioContext;
-
-    /// Decode an [`AudioBuffer`] from a given input stream.
-    ///
-    /// The current implementation supports Symphonia's audio formats and codecs,
-    /// including AIFF, CAF, ISO/MP4, MKV/WebM, Ogg, WAV, AAC, ADPCM, ALAC,
-    /// FLAC, MP1/MP2/MP3, PCM, and Vorbis.
-    ///
-    /// In addition to the official spec, the input parameter can be any byte stream (not just an
-    /// array). This means you can decode audio data from a file, network stream, or in memory
-    /// buffer, and any other [`std::io::Read`] implementer. The data is buffered internally so you
-    /// should not wrap the source in a `BufReader`.
-    ///
-    /// This function operates synchronously, which may be undesirable on the control thread. The
-    /// example shows how to avoid this. See also the async method [`Self::decode_audio_data`].
-    ///
-    /// # Errors
-    ///
-    /// This method returns an Error in various cases (IO, mime sniffing, decoding).
-    ///
-    /// # Usage
-    ///
-    /// ```no_run
-    /// use std::io::Cursor;
-    /// use web_audio_api::context::{BaseAudioContext, OfflineAudioContext};
-    ///
-    /// let input = Cursor::new(vec![0; 32]); // or a File, TcpStream, ...
-    ///
-    /// let context = OfflineAudioContext::new(2, 44_100, 44_100.);
-    /// let handle = std::thread::spawn(move || context.decode_audio_data_sync(input));
-    ///
-    /// // do other things
-    ///
-    /// // await result from the decoder thread
-    /// let decode_buffer_result = handle.join();
-    /// ```
-    ///
-    /// # Examples
-    ///
-    /// The following example shows how to use a thread pool for audio buffer decoding:
-    ///
-    /// `cargo run --release --example decode_multithreaded`
-    fn decode_audio_data_sync<R: std::io::Read + Send + Sync>(
-        &self,
-        input: R,
-    ) -> Result<AudioBuffer, Box<dyn std::error::Error + Send + Sync>> {
-        decode_media_data(input, self.sample_rate())
-    }
-
-    /// Decode an [`AudioBuffer`] from a given input stream.
-    ///
-    /// The current implementation supports Symphonia's audio formats and codecs,
-    /// including AIFF, CAF, ISO/MP4, MKV/WebM, Ogg, WAV, AAC, ADPCM, ALAC,
-    /// FLAC, MP1/MP2/MP3, PCM, and Vorbis.
-    ///
-    /// In addition to the official spec, the input parameter can be any byte stream (not just an
-    /// array). This means you can decode audio data from a file, network stream, or in memory
-    /// buffer, and any other [`std::io::Read`] implementer. The data is buffered internally so you
-    /// should not wrap the source in a `BufReader`.
-    ///
-    /// Warning, the current implementation still uses blocking IO so it's best to use Tokio's
-    /// `spawn_blocking` to run the decoding on a thread dedicated to blocking operations. See also
-    /// the async method [`Self::decode_audio_data_sync`].
-    ///
-    /// # Errors
-    ///
-    /// This method returns an Error in various cases (IO, mime sniffing, decoding).
-    // Use of `async fn` in public traits is discouraged as auto trait bounds cannot be specified,
-    // hence we use `-> impl Future + ..` instead.
-    fn decode_audio_data<'a, R: std::io::Read + Send + Sync + 'a>(
-        &self,
-        input: R,
-    ) -> impl Future<Output = Result<AudioBuffer, Box<dyn std::error::Error + Send + Sync>>> + Send + 'a
-    {
-        let sample_rate = self.sample_rate();
-        async move { decode_media_data(input, sample_rate) }
-    }
 
     /// Create an new "in-memory" `AudioBuffer` with the given number of channels,
     /// length (i.e. number of samples per channel) and sample rate.
@@ -371,92 +293,6 @@ mod tests {
     use crate::context::OfflineAudioContext;
 
     use float_eq::assert_float_eq;
-
-    fn require_send_sync_static<T: Send + Sync + 'static>(_: T) {}
-
-    #[test]
-    fn test_decode_audio_data_sync() {
-        let context = OfflineAudioContext::new(1, 1, 44100.);
-        let file = std::fs::File::open("samples/sample.wav").unwrap();
-        let audio_buffer = context.decode_audio_data_sync(file).unwrap();
-
-        assert_eq!(audio_buffer.sample_rate(), 44100.);
-        assert_eq!(audio_buffer.length(), 142_187);
-        assert_eq!(audio_buffer.number_of_channels(), 2);
-        assert_float_eq!(audio_buffer.duration(), 3.224, abs_all <= 0.001);
-
-        let left_start = &audio_buffer.get_channel_data(0)[0..100];
-        let right_start = &audio_buffer.get_channel_data(1)[0..100];
-        // assert distinct two channel data
-        assert!(left_start != right_start);
-    }
-
-    #[test]
-    fn test_decode_audio_data_future_send_static() {
-        let context = OfflineAudioContext::new(1, 1, 44100.);
-        let file = std::fs::File::open("samples/sample.wav").unwrap();
-        let future = context.decode_audio_data(file);
-        require_send_sync_static(future);
-    }
-
-    #[test]
-    fn test_decode_audio_data_sync_borrowed_reader() {
-        // the reader may borrow from the stack - it is only read from during the call
-        let bytes = std::fs::read("samples/sample.wav").unwrap();
-        let context = OfflineAudioContext::new(1, 1, 44100.);
-        let audio_buffer = context.decode_audio_data_sync(&bytes[..]).unwrap();
-
-        assert_eq!(audio_buffer.length(), 142_187);
-        assert_eq!(audio_buffer.number_of_channels(), 2);
-    }
-
-    #[test]
-    fn test_decode_audio_data_borrowed_reader() {
-        use futures::executor;
-        // the future borrows `bytes`, so it is not `'static`, but it can still be awaited here
-        let bytes = std::fs::read("samples/sample.wav").unwrap();
-        let context = OfflineAudioContext::new(1, 1, 44100.);
-        let audio_buffer = executor::block_on(context.decode_audio_data(&bytes[..])).unwrap();
-
-        assert_eq!(audio_buffer.length(), 142_187);
-        assert_eq!(audio_buffer.number_of_channels(), 2);
-    }
-
-    #[test]
-    fn test_decode_audio_data_async() {
-        use futures::executor;
-        let context = OfflineAudioContext::new(1, 1, 44100.);
-        let file = std::fs::File::open("samples/sample.wav").unwrap();
-        let future = context.decode_audio_data(file);
-        let audio_buffer = executor::block_on(future).unwrap();
-
-        assert_eq!(audio_buffer.sample_rate(), 44100.);
-        assert_eq!(audio_buffer.length(), 142_187);
-        assert_eq!(audio_buffer.number_of_channels(), 2);
-        assert_float_eq!(audio_buffer.duration(), 3.224, abs_all <= 0.001);
-
-        let left_start = &audio_buffer.get_channel_data(0)[0..100];
-        let right_start = &audio_buffer.get_channel_data(1)[0..100];
-        // assert distinct two channel data
-        assert!(left_start != right_start);
-    }
-
-    // #[test]
-    // disabled: symphonia cannot handle empty WAV-files
-    #[allow(dead_code)]
-    fn test_decode_audio_data_empty() {
-        let context = OfflineAudioContext::new(1, 1, 44100.);
-        let file = std::fs::File::open("samples/empty_2c.wav").unwrap();
-        let audio_buffer = context.decode_audio_data_sync(file).unwrap();
-        assert_eq!(audio_buffer.length(), 0);
-    }
-
-    #[test]
-    fn test_decode_audio_data_decoding_error() {
-        let context = OfflineAudioContext::new(1, 1, 44100.);
-        let file = std::fs::File::open("samples/corrupt.wav").unwrap();
-        assert!(context.decode_audio_data_sync(file).is_err());
-    }
 
     #[test]
     fn test_create_buffer() {

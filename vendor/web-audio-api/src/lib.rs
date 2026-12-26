@@ -32,7 +32,6 @@ pub use playback_stats::*;
 pub mod context;
 
 pub mod media_devices;
-pub mod media_recorder;
 pub mod media_streams;
 
 pub mod node;
@@ -60,11 +59,6 @@ mod io;
 
 mod analysis;
 mod message;
-
-mod decoding;
-
-mod media_element;
-pub use media_element::MediaElement;
 
 mod resampling;
 pub mod worklet;

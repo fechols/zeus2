@@ -603,46 +603,85 @@ fn the_sdk_is_the_table() {
     }
 }
 
+/// The HRTF panning model is the console's own (vendor/web-audio-api,
+/// `panner_hrtf.rs`): a source on the right is louder in the right ear and
+/// reaches it first, and one straight ahead is the same in both.
+#[test]
+fn a_3d_source_is_heard_where_it_is() {
+    use web_audio_api::context::{BaseAudioContext, OfflineAudioContext};
+    use web_audio_api::node::{AudioNode, AudioScheduledSourceNode, PannerNode, PannerOptions, PanningModelType};
+    let hear = |x: f32, z: f32| {
+        let mut context = OfflineAudioContext::new(2, 4800, 48000.0);
+        let panner = PannerNode::new(&context, PannerOptions { panning_model: PanningModelType::HRTF, position_x: x, position_z: z, ..Default::default() });
+        panner.connect(&context.destination());
+        let mut tone = context.create_oscillator();
+        tone.frequency().set_value(3000.0);
+        tone.connect(&panner);
+        tone.start();
+        let heard = context.start_rendering_sync();
+        let ear = |channel: usize| {
+            let samples = heard.get_channel_data(channel);
+            let first = samples.iter().position(|s| s.abs() > 1e-3).unwrap();
+            (first, samples.iter().map(|s| s * s).sum::<f32>())
+        };
+        (ear(0), ear(1))
+    };
+    // (The listener looks down the negative z axis.)
+    let ((left_first, left), (right_first, right)) = hear(1.0, 0.0);
+    assert!(right > 4.0 * left, "left {left}, right {right}");
+    assert!((20..=34).contains(&(left_first - right_first)), "{left_first} and {right_first}");
+    let (left, right) = hear(0.0, -1.0);
+    assert_eq!(left, right);
+}
+
 /// How long many moving 3D sources take to render: `cargo test --profile
 /// checks -p zeus-audio how_long -- --ignored --nocapture`. Each source is
-/// an oscillator through a panner on a circle around the listener; the
-/// same with equal-power panning says what of the time is not the HRTF's.
+/// an oscillator through a panner, which goes half round the listener or
+/// stays where it is; the same with no panner says what of the time is not
+/// the panner's.
 #[test]
 #[ignore]
 fn how_long_many_3d_sources_take() {
     use web_audio_api::context::{BaseAudioContext, OfflineAudioContext};
     use web_audio_api::node::{AudioNode, AudioScheduledSourceNode, PannerNode, PannerOptions, PanningModelType};
     const SECONDS: usize = 4;
-    let render = |sources: usize, model: PanningModelType| {
+    let render = |sources: usize, model: Option<PanningModelType>, moving: bool| {
         let mut context = OfflineAudioContext::new(2, SECONDS * 48000, 48000.0);
         for source in 0..sources {
-            let turn = source as f32 / sources as f32 * std::f32::consts::TAU;
-            let options = PannerOptions { panning_model: model, position_x: turn.sin() * 2.0, position_y: 0.5, position_z: turn.cos() * 2.0, ..Default::default() };
-            let panner = PannerNode::new(&context, options);
-            // Half a turn around while it plays.
-            panner.position_x().linear_ramp_to_value_at_time(-turn.sin() * 2.0, SECONDS as f64);
-            panner.position_z().linear_ramp_to_value_at_time(-turn.cos() * 2.0, SECONDS as f64);
-            panner.connect(&context.destination());
             let mut tone = context.create_oscillator();
             tone.frequency().set_value(110.0 + 7.0 * source as f32);
-            tone.connect(&panner);
+            match model {
+                Some(panning_model) => {
+                    let turn = source as f32 / sources as f32 * std::f32::consts::TAU;
+                    let options = PannerOptions { panning_model, position_x: turn.sin() * 2.0, position_y: 0.5, position_z: turn.cos() * 2.0, ..Default::default() };
+                    let panner = PannerNode::new(&context, options);
+                    if moving {
+                        panner.position_x().linear_ramp_to_value_at_time(-turn.sin() * 2.0, SECONDS as f64);
+                        panner.position_z().linear_ramp_to_value_at_time(-turn.cos() * 2.0, SECONDS as f64);
+                    }
+                    panner.connect(&context.destination());
+                    tone.connect(&panner);
+                }
+                None => {
+                    tone.connect(&context.destination());
+                }
+            }
             tone.start();
         }
         let started = std::time::Instant::now();
         let rendered = context.start_rendering_sync();
         assert_eq!(rendered.length(), SECONDS * 48000);
-        started.elapsed().as_secs_f64()
+        // Microseconds of work for one source's second of sound.
+        started.elapsed().as_secs_f64() * 1e6 / (sources * SECONDS) as f64
     };
-    render(1, PanningModelType::HRTF);
+    render(1, Some(PanningModelType::HRTF), true);
     for sources in [16, 64, 256] {
-        let (plain, hrtf) = (render(sources, PanningModelType::EqualPower), render(sources, PanningModelType::HRTF));
-        let each = (hrtf - plain).max(0.0) / (sources * SECONDS) as f64;
+        let none = render(sources, None, false);
+        let (plain, hrtf, still) = (render(sources, Some(PanningModelType::EqualPower), true), render(sources, Some(PanningModelType::HRTF), true), render(sources, Some(PanningModelType::HRTF), false));
         println!(
-            "{sources:4} sources, {SECONDS} s of sound: equal-power {:7.1} ms, HRTF {:7.1} ms; the HRTF costs {:6.2} us a source a second ({:.0} sources fill one core)",
-            plain * 1e3,
-            hrtf * 1e3,
-            each * 1e6,
-            1.0 / each.max(1e-12)
+            "{sources:4} sources, microseconds a source a second: no panner {none:5.0}, moving equal-power {plain:5.0}, moving HRTF {hrtf:5.0}, still HRTF {still:5.0}; a moving HRTF panner alone {:5.0} ({:.0} of them fill one core)",
+            hrtf - none,
+            1e6 / (hrtf - none).max(1.0)
         );
     }
 }

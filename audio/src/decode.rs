@@ -3,8 +3,8 @@
 //! Open formats only, and three of them: FLAC, and Vorbis and Opus in Ogg.
 //! (Not WAV: FLAC holds the same samples in less of a cartridge.) Symphonia
 //! reads the containers and decodes all but Opus, which libopus decodes.
-//! Only these are named in the registries below, so no other decoder that
-//! Symphonia was built with is linked into the console. Nothing here encodes.
+//! Only these are built and named in the registries below. Nothing here
+//! encodes.
 
 use std::sync::OnceLock;
 use symphonia::core::codecs::CodecParameters;

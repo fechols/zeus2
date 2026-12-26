@@ -144,6 +144,8 @@ def main():
             shutil.copy2(ROOT / "vendor" / project / "LICENSE", options.out / (project + "-LICENSE.txt"))
         if not options.cart:
             shutil.copy2(ROOT / "assets/NotoSans-OFL.txt", options.out)
+            shutil.copy2(ROOT / "vendor/web-audio-api/LICENSE", options.out / "web-audio-api-LICENSE.txt")
+            shutil.copy2(ROOT / "assets/opus-COPYING.txt", options.out)
 
 
 if __name__ == "__main__":

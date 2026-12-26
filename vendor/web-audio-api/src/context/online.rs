@@ -15,7 +15,6 @@ use crate::media_streams::{MediaStream, MediaStreamTrack};
 use crate::message::{ControlMessage, OneshotNotify};
 use crate::node::{self, AudioNodeOptions};
 use crate::render::graph::Graph;
-use crate::MediaElement;
 use crate::{is_valid_sample_rate, AudioPlaybackStats, AudioRenderCapacity, Event};
 
 use futures_channel::oneshot;
@@ -814,17 +813,6 @@ impl AudioContext {
             media_stream_track: media,
         };
         node::MediaStreamTrackAudioSourceNode::new(self, opts)
-    }
-
-    /// Creates a [`MediaElementAudioSourceNode`](node::MediaElementAudioSourceNode) from a
-    /// [`MediaElement`]
-    #[must_use]
-    pub fn create_media_element_source(
-        &self,
-        media_element: &mut MediaElement,
-    ) -> node::MediaElementAudioSourceNode {
-        let opts = node::MediaElementAudioSourceOptions { media_element };
-        node::MediaElementAudioSourceNode::new(self, opts)
     }
 }
 
