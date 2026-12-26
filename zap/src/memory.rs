@@ -128,6 +128,15 @@ struct Memory {
     waiters: Mutex<Vec<Arc<Waiter>>>,
 }
 
+impl Drop for Memory {
+    fn drop(&mut self) {
+        // Charge once per memory, however many instances share it.
+        if let Some(budget) = &self.budget {
+            budget.give((*self.len.get_mut() / PAGE) as u64);
+        }
+    }
+}
+
 /// Cloneable, non-moving linear memory. Addresses and sizes are bytes, except
 /// for the page counts supplied to new and grow.
 #[derive(Clone)]
@@ -200,10 +209,14 @@ impl SharedMemory {
     /// A memory of this type that grows to its declared maximum or to
     /// `limit_bytes` of host RAM, whichever is less.
     pub fn within(t: MemoryType, limit_bytes: u64) -> Result<Self> {
+        Self::within_budget(t, limit_bytes, None)
+    }
+    /// Charge committed pages to the same allowance as GPU resources.
+    pub fn within_budget(t: MemoryType, limit_bytes: u64, budget: Option<Arc<Budget>>) -> Result<Self> {
         Self::validate_type(t)?;
         let maximum = t.maximum.unwrap_or(65536).min(limit_bytes / PAGE as u64);
         ensure!(t.initial <= maximum, "the program needs {} pages of memory and the host allows {maximum}", t.initial);
-        Self::for_type(MemoryType { maximum: Some(maximum), ..t })
+        Self::for_type_within(MemoryType { maximum: Some(maximum), ..t }, budget)
     }
     pub fn for_type(t: MemoryType) -> Result<Self> {
         Self::for_type_within(t, None)

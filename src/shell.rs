@@ -22,6 +22,7 @@ use std::{
 use zeus_runtime::ipc::Frame;
 
 mod draw;
+mod gestures;
 mod menu;
 use draw::{AMBER, CYAN, INK, Keys, Nav, Ui, WHITE};
 use menu::{Action, Menu};
@@ -47,9 +48,10 @@ pub struct Bench {
     /// Copy each of the game's pictures, even where they could be shared.
     pub copy: bool,
     pub seconds: Option<f64>,
-    pub report: Option<PathBuf>,
+    pub collect: bool,
     /// Start the cartridge again whenever its file is written anew.
     pub watch: bool,
+    pub dev_saves: bool,
 }
 /// A cartridge's file, looked at for `--watch`.
 struct Watch {
@@ -98,9 +100,12 @@ const WARMUP: f64 = 2.;
 /// What a run measures once warm, for its report. Times are microseconds.
 #[derive(Default)]
 struct Stats {
+    collect: bool,
+    startup: Option<zeus_runtime::ipc::Startup>,
+    ready_ms: u128,
     /// When the first picture and the last one were presented.
-    first: Option<Instant>,
-    last: Option<Instant>,
+    first: Option<Duration>,
+    last: Option<Duration>,
     /// A picture not presented yet: the child's render and readback, and our upload.
     fresh: Option<[u64; 3]>,
     received: u64,
@@ -113,33 +118,35 @@ struct Stats {
     driver: Option<String>,
 }
 impl Stats {
-    fn warm(&self) -> bool {
-        self.first.is_some_and(|f| f.elapsed().as_secs_f64() >= WARMUP)
+    fn warm(&self, now: Duration) -> bool {
+        self.first.is_some_and(|f| now.saturating_sub(f).as_secs_f64() >= WARMUP)
     }
     /// The window was presented, having taken `tick` to; perhaps with a new picture.
-    fn presented(&mut self, tick: Instant) {
+    fn presented(&mut self, tick: Instant, now: Duration) {
         let Some([render, readback, upload]) = self.fresh.take() else { return };
-        let now = Instant::now();
         self.first.get_or_insert(now);
-        if self.warm() {
-            let since = self.last.map_or(0, |l| now.duration_since(l).as_micros() as u64);
+        if self.collect && self.warm(now) {
+            let since = self.last.map_or(0, |l| now.saturating_sub(l).as_micros() as u64);
             for (v, n) in self.series.iter_mut().zip([since, render, readback, upload, tick.elapsed().as_micros() as u64]) {
                 v.push(n)
             }
         }
         self.last = Some(now);
     }
-    fn report(mut self, ui: &Ui, picture: (u32, u32), fullscreen: bool) -> serde_json::Value {
-        let seconds = self.first.map_or(0., |f| f.elapsed().as_secs_f64() - WARMUP).max(0.);
+    fn report(mut self, elapsed: Duration, ui: &Ui, picture: (u32, u32), fullscreen: bool) -> serde_json::Value {
+        let seconds = self.first.map_or(0., |f| elapsed.saturating_sub(f).as_secs_f64() - WARMUP).max(0.);
         let hz = ui.canvas.window().get_display().and_then(|d| d.get_mode()).map_or(0., |m| m.refresh_rate);
         let presented = self.series[0].len() as u64;
         self.series.iter_mut().for_each(|v| v.sort_unstable());
         let [interval, render, readback, upload, present] = &self.series;
         let p = crate::percentile;
         serde_json::json!({
+            "startup": self.startup, "ready_ms": self.ready_ms,
+            "startup_ms": self.first.map_or(0, |d| self.ready_ms + d.as_millis()),
             "driver": self.driver, "fullscreen": fullscreen, "refresh_hz": hz,
             "output": ui.canvas.output_size().unwrap_or_default(), "picture": picture,
             "warmup_seconds": WARMUP, "seconds": seconds,
+            "play_ms": elapsed.as_millis(),
             "received": self.received, "presented": presented,
             "repeats": ((seconds * f64::from(hz)).round() as u64).saturating_sub(presented),
             "fps": presented as f64 / seconds.max(0.001),
@@ -173,36 +180,52 @@ struct Player {
     /// Since when, with the overlay's rows and its message.
     paused: Option<(Instant, Nav, String)>,
     sent_hidden: bool,
+    pressed: input::Pressed,
     pointer_lock: bool,
     /// The game's asking for the keyboard, the one the player put away,
     /// the keyboard, and where the game was last told it is.
     keyboard: (u32, u32, menu::Osk, [f64; 4]),
     /// The sensors the game has started.
     sensors: u8,
+    gestures: gestures::Gestures,
     accounted: u64,
     next: Instant,
     fps: f32,
     last: Option<Instant>,
     /// When the game's first picture was drawn.
     shown: Option<Instant>,
-    /// No button has been held since the menu closed: the press that
-    /// closed it is not the game's.
-    neutral: bool,
     /// Sound has been given to the device since the game last had the screen.
     sounded: bool,
     /// A screenshot was asked for: the next picture drawn is saved.
     shoot: bool,
 }
 impl Player {
+    fn finish(mut self, settings: &mut Settings, root: &Path, ui: &Ui, bench: &Bench, report: &mut serde_json::Value, reason: &str) -> Result<()> {
+        let elapsed = self.elapsed();
+        if bench.collect {
+            *report = self.stats.report(elapsed, ui, self.size, bench.fullscreen);
+            report["elapsed_ms"] = (elapsed.as_millis() as u64).into();
+            report["end_reason"] = reason.into();
+        }
+        let (guest_exit, stop) = self.session.stop();
+        if bench.collect {
+            report["guest_exit_status"] = guest_exit.into();
+        }
+        settings.account(root, elapsed.as_secs(), &mut self.accounted, true)?;
+        stop
+    }
     /// The on-screen keyboard is up.
     fn typing(&self) -> bool {
         self.paused.is_none() && self.keyboard.0 != 0 && self.keyboard.0 != self.keyboard.1
     }
     fn elapsed(&self) -> Duration {
-        self.paused.as_ref().map_or_else(Instant::now, |v| v.0).duration_since(self.start)
+        if self.stats.startup.is_none() { return Duration::ZERO; }
+        self.paused.as_ref().map_or_else(Instant::now, |v| v.0).saturating_duration_since(self.start)
     }
     fn pause(&mut self, input: &mut Input, sound: Option<&AudioStreamOwner>) {
+        self.gestures = Default::default();
         self.paused.get_or_insert_with(|| (Instant::now(), Nav::default(), String::new()));
+        self.pressed.cancel();
         input.silence();
         self.sounded = false;
         if let Some(s) = sound {
@@ -211,11 +234,11 @@ impl Player {
     }
     fn resume(&mut self, input: &mut Input) {
         if let Some((at, ..)) = self.paused.take() {
-            self.start += at.elapsed();
+            if self.stats.startup.is_some() { self.start += at.elapsed(); }
+            self.gestures = Default::default();
             self.next = Instant::now();
             self.last = None;
-            self.neutral = false;
-            input.events();
+            input.reset_controls();
         }
     }
     fn shot(&self, root: &Path, ui: &Ui) -> Result<PathBuf> {
@@ -249,19 +272,13 @@ impl Player {
     fn ask(&mut self, input: &mut Input, pads: &[u8], fps: u16) -> Result<()> {
         let hidden = self.paused.is_some();
         let now = Instant::now();
-        self.neutral |= held(pads) == 0;
         if self.pending.is_none() && (hidden != self.sent_hidden || !hidden && now >= self.next) {
             self.session.send(&Frame {
                 hidden,
                 elapsed: self.elapsed().as_secs_f64() * 1000.,
                 // The keyboard has the controllers while it is up.
-                gamepads: match (hidden || self.typing(), self.neutral) {
-                    (true, _) => vec![0; pads.len()],
-                    (false, true) => pads.to_vec(),
-                    // Still connected, with nothing held.
-                    (false, false) => pads.chunks_exact(input::GAMEPAD_BYTES).flat_map(|r| r[..80].iter().copied().chain([0; input::GAMEPAD_BYTES - 80])).collect(),
-                },
-                events: if hidden { vec![] } else { input.events() },
+                gamepads: if hidden || self.typing() { vec![0; pads.len()] } else { self.gestures.frame(pads) },
+                events: self.pressed.deliver(if hidden { vec![] } else { input.events() }),
                 sensors: input.sensors(if hidden { 0 } else { self.sensors }, self.elapsed().as_secs_f64() * 1000.),
                 quit: false,
             })?;
@@ -279,11 +296,23 @@ impl Player {
         Ok(())
     }
     /// Ask for a frame when one is due and take one when it has come; true when the game is over.
-    fn advance(&mut self, ui: &mut Ui, input: &mut Input, pads: &[u8], sound: Option<&AudioStreamOwner>, fps: u16) -> Result<bool> {
+    fn advance(&mut self, ui: &mut Ui, input: &mut Input, pads: &[u8], sound: Option<&AudioStreamOwner>, c: Console) -> Result<bool> {
+        let fps = c.fps;
+        if self.stats.startup.is_none() {
+            let Some(startup) = self.session.ready(Duration::from_millis(2))? else {
+                ensure!(self.start.elapsed() < Duration::from_secs(90), "startup timed out");
+                return Ok(false);
+            };
+            self.stats.ready_ms = self.start.elapsed().as_millis();
+            self.stats.startup = Some(startup);
+            self.start = Instant::now();
+            self.next = self.start;
+            if let Some((at, ..)) = &mut self.paused { *at = self.start; }
+        }
         let hidden = self.paused.is_some();
         self.ask(input, pads, fps)?;
         if self.pending.is_some()
-            && let Some(frame) = self.session.receive(Duration::from_millis(2))?
+            && let Some(mut frame) = self.session.receive(Duration::from_millis(2))?
         {
             self.pending = None;
             self.stats.undeclared = frame.undeclared_pipelines;
@@ -309,7 +338,7 @@ impl Player {
                         self.size = (frame.width, frame.height)
                     }
                 }
-                self.stats.received += u64::from(self.stats.warm());
+                self.stats.received += u64::from(self.stats.warm(self.elapsed()));
                 self.stats.fresh = Some([frame.render_us, frame.readback_us, now.elapsed().as_micros() as u64]);
                 self.pixels = (frame.width, frame.height, frame.rgba);
             }
@@ -317,6 +346,9 @@ impl Player {
                 if let Some(stream) = sound
                     && !frame.audio.is_empty()
                 {
+                    if c.mono {
+                        mix_mono(&mut frame.audio);
+                    }
                     let mut audio = &frame.audio[..];
                     let queued = stream.queued_bytes()?;
                     if queued == 0 {
@@ -333,11 +365,15 @@ impl Player {
                         stream.put_data(audio)?
                     }
                 }
-                for e in &frame.effects {
-                    input.effect(e)
+                if c.vibration {
+                    for e in &frame.effects {
+                        input.effect(e)
+                    }
                 }
                 self.pointer_lock = frame.pointer_lock;
+                let typing = self.typing();
                 self.keyboard.0 = frame.keyboard;
+                if self.typing() != typing { self.gestures = Default::default(); }
                 self.sensors = frame.sensors;
             }
             if frame.done {
@@ -364,6 +400,13 @@ impl Player {
             }
         }
         let mut covered = [0.; 4];
+        if self.paused.is_none() && view.is_none() {
+            if self.stats.startup.is_some() {
+                ui.centered(&t["running"], 0., ui.h * 0.35, ui.w, 20., CYAN);
+            } else {
+                splash(ui, &self.session.manifest.title, self.session.progress.load(std::sync::atomic::Ordering::Relaxed));
+            }
+        }
         if self.typing() {
             let (typed, place) = self.keyboard.2.draw(ui, pad);
             match typed {
@@ -374,6 +417,7 @@ impl Player {
             }
             // The player puts it away; the game's next `show` brings it back.
             if pad.on(draw::BACK) {
+                self.gestures = Default::default();
                 self.keyboard.1 = self.keyboard.0
             }
             // In the picture's own pixels, as a pointer's place is.
@@ -408,9 +452,7 @@ impl Player {
                 action = Some(Control::Quit)
             }
             nav.end(ui);
-        } else if view.is_none() {
-            splash(ui, &self.session.manifest.title, self.session.progress.load(std::sync::atomic::Ordering::Relaxed));
-        } else {
+        } else if view.is_some() {
             // It gives way to the game's first picture.
             let left = 1. - self.shown.get_or_insert_with(Instant::now).elapsed().as_secs_f32() / FADE;
             if left > 0. {
@@ -427,6 +469,15 @@ impl Player {
     }
 }
 
+// Apply mono at the speaker output. Leave the game's stereo graph intact.
+fn mix_mono(audio: &mut [u8]) {
+    for [l, r] in audio.as_chunks_mut::<4>().0.as_chunks_mut::<2>().0 {
+        let m = (f32::from_le_bytes(*l) * 0.5 + f32::from_le_bytes(*r) * 0.5).to_le_bytes();
+        *l = m;
+        *r = m;
+    }
+}
+
 fn audio(sdl: &sdl3::Sdl) -> Result<AudioStreamOwner> {
     let spec = sdl3::audio::AudioSpec { freq: Some(48000), channels: Some(2), format: Some(sdl3::audio::AudioFormat::F32LE) };
     let stream = sdl.audio()?.open_playback_device(&spec)?.open_device_stream(Some(&spec))?;
@@ -438,6 +489,8 @@ fn audio(sdl: &sdl3::Sdl) -> Result<AudioStreamOwner> {
 /// console's mark is on the screen meanwhile.
 struct Opening {
     session: crossbeam_channel::Receiver<Result<Session>>,
+    approval: Option<Session>,
+    nav: Nav,
     path: PathBuf,
     expected: Option<String>,
     share: bool,
@@ -460,7 +513,7 @@ impl Opening {
         });
         let (tx, session) = crossbeam_channel::bounded(1);
         let _ = OPENER.send((path.to_owned(), tx));
-        Self { session, path: path.into(), expected: expected.map(Into::into), share, title: title.into() }
+        Self { session, approval: None, nav: Nav::default(), path: path.into(), expected: expected.map(Into::into), share, title: title.into() }
     }
 }
 /// A game that a fault stopped: what there is to say of it, and what is
@@ -490,7 +543,6 @@ impl Stopped {
         Self { message, path: path.into(), digest: digest.map(Into::into), title: title.into(), started, nav: Nav::default() }
     }
 }
-/// The console's mark and a game's title, while the game is made ready.
 /// The console's mark and the game's name, while the game is made ready:
 /// how far along it is once its process has said, of 100.
 fn splash(ui: &mut Ui, title: &str, progress: u8) {
@@ -505,20 +557,23 @@ fn splash(ui: &mut Ui, title: &str, progress: u8) {
     ui.fill(x, y, w * f32::from(progress) / 100., 6., CYAN);
 }
 
-fn start(mut session: Session, path: &Path, expected: Option<&str>, share: bool, settings: &mut Settings, root: &Path, ui: &mut Ui) -> Result<Player> {
+fn start(mut session: Session, path: &Path, expected: Option<&str>, share: bool, settings: &mut Settings, root: &Path, ui: &mut Ui, bench: &Bench) -> Result<Player> {
     ensure!(expected.is_none_or(|hash| hash == session.digest), "cartridge changed, rescan the library");
     let p = settings.active();
     p.reset_day();
     ensure!(p.can_play(&session.manifest), "profile restricted");
-    p.launch(&session.manifest.id, &session.digest, share);
-    settings.save(root)?;
+    if !bench.dev_saves && !(bench.watch && p.changed(&session.manifest.id, &session.digest)) {
+        p.launch(&session.manifest.id, &session.digest, share);
+        settings.save(root)?;
+    }
     let mut launch = settings.launch_options();
     launch.share = ui.gpu.map(|g| g.uuid);
     launch.layout = crate::input::layout();
-    session.start(settings.store(root, &session.digest), launch)?;
+    let store = settings.play_store(root, &session.digest, &session.manifest.id, bench.dev_saves);
+    session.start(store, launch)?;
     ui.forget();
     let (start, path, pixels) = (Instant::now(), path.into(), (0, 0, vec![]));
-    Ok(Player { stats: Stats::default(), size: (0, 0), session, path, pixels, start, pending: None, paused: None, sent_hidden: false, pointer_lock: false, keyboard: Default::default(), sensors: 0, accounted: 0, next: start, fps: 0., last: None, shown: None, neutral: true, sounded: false, shoot: false })
+    Ok(Player { stats: Stats::default(), size: (0, 0), session, path, pixels, start, pending: None, paused: None, sent_hidden: false, pressed: input::Pressed::default(), pointer_lock: false, keyboard: Default::default(), sensors: 0, gestures: Default::default(), accounted: 0, next: start, fps: 0., last: None, shown: None, sounded: false, shoot: false })
 }
 
 const STEPS: [(&str, u32); 10] = [("up", 1 << 12), ("down", 1 << 13), ("left", 1 << 14), ("right", 1 << 15), ("ok", 1), ("back", 2), ("search", 4), ("more", 8), ("lb", 1 << 4), ("rb", 1 << 5)];
@@ -547,12 +602,19 @@ fn capture(ui: &Ui, path: &Path) -> Result<()> {
     crate::save_png(path, w, s.height(), &data)
 }
 
+// Let both a normal close and a failed frame return through the same
+// worker shutdown and playtime accounting path.
+fn until_closed(mut frame: impl FnMut() -> Result<bool>) -> Result<()> {
+    while frame()? {}
+    Ok(())
+}
+
 /// The launcher, or with `cart` just that cartridge. `script` is a test
 /// aid: words played as if a player pressed them, a moment apart —
 /// `up down left right ok back more search lb rb pause f11`, `type:TEXT`,
 /// `click:X,Y` (layout units), `wait:MS`, and `shot:NAME`, which writes the
 /// window to `shots/NAME.png` in the data folder. The launcher closes at the end.
-pub fn run(cart: Option<PathBuf>, mut roots: Vec<PathBuf>, script: Option<String>, root: PathBuf, mut settings: Settings, bench: Bench) -> Result<()> {
+pub fn run(cart: Option<PathBuf>, mut roots: Vec<PathBuf>, script: Option<String>, root: PathBuf, mut settings: Settings, bench: Bench, report: &mut serde_json::Value) -> Result<()> {
     input::hints();
     let sdl = sdl3::init()?;
     let video = sdl.video()?;
@@ -595,20 +657,20 @@ pub fn run(cart: Option<PathBuf>, mut roots: Vec<PathBuf>, script: Option<String
     }
     let mut script = script.map(|s| (s.split_whitespace().map(String::from).collect::<std::collections::VecDeque<_>>(), Instant::now()));
     let (mut drives, mut library) = (vec![], library::remembered(&root));
+    let mut problems = vec![];
+    let mut gamepad_hints = input.has_gamepad();
     let mut menu = Menu::default();
     let mut player = None::<Player>;
     let mut stopped = None::<Stopped>;
     let mut opening = cart.as_ref().map(|path| Opening::new(path, None, false, ""));
     let mut watch = cart.as_ref().filter(|_| bench.watch).map(|path| Watch::new(path));
     let mut refresh = Instant::now();
-    let mut scanning = None::<crossbeam_channel::Receiver<(Vec<PathBuf>, Vec<library::Item>)>>;
+    let mut scanning = None::<crossbeam_channel::Receiver<(Vec<PathBuf>, library::Scan)>>;
     let (mut applied, mut saved) = (None, String::new());
     let (mut view, mut locked) = (View::default(), false);
     let (mut buttons, mut repeat) = (0, Instant::now());
-    let (mut start_held, mut menu_was_asked) = (None::<Instant>, false);
-    let mut report = None;
     let mut desktop = None::<crate::display::Desktop>;
-    loop {
+    let run = until_closed(|| {
         let c = settings.console;
         if applied != Some(c) {
             let window = ui.canvas.window_mut();
@@ -633,6 +695,9 @@ pub fn run(cart: Option<PathBuf>, mut roots: Vec<PathBuf>, script: Option<String
             // SAFETY: the canvas's own renderer.
             unsafe { sdl3::sys::render::SDL_SetRenderVSync(ui.canvas.raw(), i32::from(c.fps != 0)) };
             input.deadzone = c.deadzone;
+            if !c.vibration && applied.is_none_or(|old| old.vibration) {
+                input.stop_vibration();
+            }
             if let Some(stream) = &sound {
                 stream.set_gain(if c.mute { 0. } else { f32::from(c.volume) / 100. })?;
             }
@@ -649,6 +714,9 @@ pub fn run(cart: Option<PathBuf>, mut roots: Vec<PathBuf>, script: Option<String
         let points = ui.canvas.window().pixel_density() / ui.u;
         for e in pump.poll_iter() {
             input.event(&e, view);
+            if matches!(e, Event::KeyDown { .. } | Event::MouseButtonDown { .. } | Event::FingerDown { .. }) {
+                gamepad_hints = false;
+            }
             match e {
                 Event::Quit { .. } => quit = true,
                 Event::KeyDown { keycode: Some(Keycode::F11), repeat: false, .. } => settings.console.mode = if c.mode == 2 { 0 } else { 2 },
@@ -670,7 +738,7 @@ pub fn run(cart: Option<PathBuf>, mut roots: Vec<PathBuf>, script: Option<String
             && script.is_none()
             && bench.seconds.is_none()
             && let Some(p) = &mut player
-            && p.fps > 0.
+            && p.stats.startup.is_some()
         {
             p.pause(&mut input, sound.as_ref())
         }
@@ -678,6 +746,11 @@ pub fn run(cart: Option<PathBuf>, mut roots: Vec<PathBuf>, script: Option<String
         let pads = input.gamepads(player.as_ref().map_or(0., |p| p.elapsed().as_secs_f64() * 1000.));
         let (now, bits) = (Instant::now(), held(&pads));
         let mut fresh = bits & !buttons;
+        if fresh != 0 {
+            gamepad_hints = true;
+        } else if !input.has_gamepad() {
+            gamepad_hints = false;
+        }
         if (bits ^ buttons) & 0xf000 != 0 {
             repeat = now + Duration::from_millis(400)
         } else if bits & 0xf000 != 0 && now >= repeat {
@@ -686,22 +759,17 @@ pub fn run(cart: Option<PathBuf>, mut roots: Vec<PathBuf>, script: Option<String
         }
         buttons = bits;
         keys.0 |= fresh & 0xf03f;
-        // The menu is Guide, which a desktop may keep for itself; or Start
-        // with Select; or Start held for a second: every controller has those.
-        if bits & 0x200 == 0 {
-            start_held = None
+        if let Some(p) = &mut player {
+            let playing = p.paused.is_none() && !p.typing();
+            toggled |= p.gestures.poll(&pads, now, playing);
         }
-        let long = bits & 0x200 != 0 && now.duration_since(*start_held.get_or_insert(now)) >= HOLD;
-        let menu_asked = bits & 0x300 == 0x300 || long;
-        toggled |= (fresh >> 16 & 1 != 0 || menu_asked && !menu_was_asked) && player.is_some();
-        menu_was_asked = menu_asked;
         // The on-screen keyboard is the controller's (and the pointer's): a
         // real keyboard's own keys go to the game.
         let mut pad = Keys(fresh & 0xf03f);
         if let Some((steps, due)) = &mut script
             && now >= *due
         {
-            let Some(step) = steps.pop_front() else { break };
+            let Some(step) = steps.pop_front() else { return Ok(false) };
             *due = now + Duration::from_millis(150);
             match step.split_once(':').unwrap_or((&step, "")) {
                 ("pause", _) => toggled = true,
@@ -720,7 +788,7 @@ pub fn run(cart: Option<PathBuf>, mut roots: Vec<PathBuf>, script: Option<String
             }
         }
         if quit {
-            break;
+            return Ok(false);
         }
         if toggled && let Some(p) = &mut player {
             keys = Keys::default();
@@ -732,9 +800,8 @@ pub fn run(cart: Option<PathBuf>, mut roots: Vec<PathBuf>, script: Option<String
             let hz = ui.canvas.window().get_display().and_then(|d| d.get_mode()).map_or(0., |m| m.refresh_rate);
             let fps = if f32::from(c.fps) >= hz - 1. && hz > 0. { 0 } else { c.fps };
             let mut fault = None;
-            let mut stop = match p.advance(&mut ui, &mut input, &pads, sound.as_ref(), fps) {
+            let mut stop = match p.advance(&mut ui, &mut input, &pads, sound.as_ref(), Console { fps, ..c }) {
                 Ok(finished) => finished,
-                Err(e) if cart.is_some() && watch.is_none() => return Err(e),
                 Err(e) => {
                     fault = Some(format!("{e:#}"));
                     true
@@ -750,7 +817,7 @@ pub fn run(cart: Option<PathBuf>, mut roots: Vec<PathBuf>, script: Option<String
                 ui.text(&format!("{}:{:02}", left / 60, left % 60), ui.w - 72., 15., 15., AMBER);
             }
             // Start held: how long until the menu.
-            let share = start_held.map_or(0., |since| since.elapsed().as_secs_f32() / HOLD.as_secs_f32());
+            let share = p.gestures.progress();
             if p.paused.is_none() && (0.25..1.).contains(&share) {
                 ui.shade(ui.w / 2. - 102., 22., 204., 12., INK, 225);
                 ui.fill(ui.w / 2. - 100., 24., 200. * share, 8., CYAN)
@@ -759,50 +826,85 @@ pub fn run(cart: Option<PathBuf>, mut roots: Vec<PathBuf>, script: Option<String
             if control == Some(Control::Resume) {
                 p.resume(&mut input);
             }
-            let elapsed = p.elapsed().as_secs();
-            if elapsed != p.accounted {
-                settings.active().reset_day();
-                settings.active().seconds += elapsed - p.accounted;
-                p.accounted = elapsed;
-                if elapsed % 10 == 0 {
-                    settings.save(&root)?
-                }
-            }
+            let elapsed = p.elapsed();
+            settings.account(&root, elapsed.as_secs(), &mut p.accounted, false)?;
             let restart = control == Some(Control::Restart) || rebuilt;
-            stop |= restart || control == Some(Control::Quit) || settings.player().expired();
-            stop |= bench.seconds.is_some_and(|s| p.stats.first.is_some_and(|f| f.elapsed().as_secs_f64() >= s));
+            let reason = if settings.player().expired() { "time_limit" }
+                else if restart { "restart" }
+                else if control == Some(Control::Quit) { "quit" }
+                else if bench.seconds.is_some_and(|s| elapsed.as_secs_f64() >= s) { "seconds" }
+                else { "game_exit" };
+            stop |= reason != "game_exit";
             if stop {
-                let mut finished = player.take().unwrap();
+                let finished = player.take().unwrap();
                 ui.forget();
                 let driver = finished.stats.driver.clone();
-                report = Some(std::mem::take(&mut finished.stats).report(&ui, finished.size, bench.fullscreen));
                 let (hash, path, title) = (finished.session.digest.clone(), finished.path.clone(), finished.session.manifest.title.clone());
                 // The game is told, and may save, whatever it was doing.
-                let _ = finished.session.stop();
+                if let Err(e) = finished.finish(&mut settings, &root, &ui, &bench, report, reason) {
+                    fault.get_or_insert_with(|| format!("{e:#}"));
+                }
+                let failed = fault.is_some();
                 if let Some(message) = fault {
+                    if cart.is_some() && watch.is_none() { anyhow::bail!(message) }
+                    report["error"] = message.clone().into();
+                    report["end_reason"] = "failure".into();
                     stopped = Some(Stopped::new(&root, message, &path, Some(&hash), &title, driver.as_deref(), true))
                 }
                 input.silence();
                 if let Some(stream) = &sound {
                     let _ = stream.clear();
                 }
-                if restart {
+                if reason == "seconds" && !failed { return Ok(false); }
+                if restart && !failed && !settings.player().expired() {
                     opening = Some(Opening::new(&path, watch.is_none().then_some(hash.as_str()), false, &title))
                 } else if stopped.is_none() && watch.is_some() && control != Some(Control::Quit) {
                     // It closed itself: the next build starts it again.
                     stopped = Some(Stopped::new(&root, String::new(), &path, None, &title, None, true))
                 } else if cart.is_some() && stopped.is_none() {
-                    break;
+                    return Ok(false);
                 }
                 refresh = Instant::now();
             }
-        } else if let Some(o) = &opening {
-            splash(&mut ui, &o.title, 0);
-            if let Ok(session) = o.session.try_recv() {
+        } else if let Some(o) = &mut opening {
+            // Hold the inspected snapshot, so the user's choice applies to
+            // exactly the version that will receive the previous saves.
+            let mut ready = o.session.try_recv().ok();
+            if cart.is_some() && !bench.dev_saves && !bench.watch && o.expected.is_none()
+                && let Some(Ok(s)) = &ready
+                && settings.player().can_play(&s.manifest)
+                && settings.player().changed(&s.manifest.id, &s.digest)
+            {
+                o.approval = ready.take().and_then(Result::ok);
+            }
+            if let Some(s) = &o.approval {
+                let t = &strings[&settings.locale];
+                let (x, bottom) = ((ui.w - 640.) / 2., ui.h - 24.);
+                o.nav.begin(&mut ui, keys, x, 54., 640., bottom);
+                o.nav.label(&mut ui, s.manifest.localized(&settings.locale).0, 26., CYAN);
+                o.nav.label(&mut ui, &t["saveTrust"], 17., AMBER);
+                let fresh = o.nav.press(&mut ui, &t["fresh"]);
+                let share = o.nav.press(&mut ui, &t["shareSaves"]);
+                let cancel = o.nav.press(&mut ui, &t["cancel"]) || keys.on(draw::BACK);
+                o.nav.end(&mut ui);
+                if cancel { return Ok(false); }
+                if fresh || share {
+                    o.share = share;
+                    ready = o.approval.take().map(Ok);
+                }
+            } else {
+                splash(&mut ui, &o.title, 0);
+            }
+            if let Some(session) = ready {
                 let o = opening.take().unwrap();
-                match session.and_then(|s| start(s, &o.path, o.expected.as_deref(), o.share, &mut settings, &root, &mut ui)) {
-                    Ok(p) => player = Some(p),
-                    Err(e) if cart.is_none() || watch.is_some() => stopped = Some(Stopped::new(&root, format!("{e:#}"), &o.path, o.expected.as_deref(), &o.title, None, false)),
+                input.enter_game();
+                match session.and_then(|s| start(s, &o.path, o.expected.as_deref(), o.share, &mut settings, &root, &mut ui, &bench)) {
+                    Ok(mut p) => { p.stats.collect = bench.collect; player = Some(p); }
+                    Err(e) if cart.is_none() || watch.is_some() => {
+                        let message = format!("{e:#}");
+                        *report = serde_json::json!({"end_reason":"failure", "error":message});
+                        stopped = Some(Stopped::new(&root, message, &o.path, o.expected.as_deref(), &o.title, None, false))
+                    }
                     Err(e) => return Err(e),
                 }
             }
@@ -819,15 +921,17 @@ pub fn run(cart: Option<PathBuf>, mut roots: Vec<PathBuf>, script: Option<String
             if again || rebuilt {
                 opening = Some(Opening::new(&s.path, s.digest.as_deref().filter(|_| watch.is_none()), false, &s.title))
             } else if back && cart.is_some() {
-                break;
+                return Ok(false);
             }
             if again || back || rebuilt {
                 stopped = None
             }
         } else {
             settings.active().reset_day();
-            if let Some((d, items)) = scanning.as_ref().and_then(|rx| rx.try_recv().ok()) {
+            if let Some((d, scan)) = scanning.as_ref().and_then(|rx| rx.try_recv().ok()) {
                 scanning = None;
+                let items = scan.items;
+                problems = scan.problems;
                 if d != drives || library.iter().map(|g| &g.digest).ne(items.iter().map(|g| &g.digest)) {
                     menu.reset()
                 }
@@ -841,17 +945,21 @@ pub fn run(cart: Option<PathBuf>, mut roots: Vec<PathBuf>, script: Option<String
                 std::thread::spawn(move || {
                     let disks = library::removable();
                     dirs.extend(disks.iter().cloned());
-                    let items = library::scan(&dirs, previous);
-                    if let Err(e) = library::remember(&root, &items) {
+                    let scan = library::scan(&dirs, previous);
+                    if let Err(e) = library::remember(&root, &scan.items) {
                         eprintln!("zeus2: the shelf is not remembered: {e:#}")
                     }
-                    let _ = tx.send((disks, items));
+                    let _ = tx.send((disks, scan));
                 });
             }
             input.events();
-            let shelf = menu::Library { root: &root, drives: &drives, items: &library, pads: &pads, scanning: scanning.is_some() };
+            let shelf = menu::Library {
+                root: &root, drives: &drives, items: &library, pads: &pads, scanning: scanning.is_some(),
+                roots: &roots, problems: &problems, gamepad_hints,
+            };
             match menu.draw(&mut ui, &mut settings, &strings, shelf, keys) {
-                Some(Action::Exit) => break,
+                Some(Action::Exit) => return Ok(false),
+                Some(Action::Rescan) => refresh = Instant::now(),
                 Some(Action::Launch(i, share)) => {
                     let item = library.get(i).context("missing game")?;
                     menu.reset();
@@ -879,28 +987,44 @@ pub fn run(cart: Option<PathBuf>, mut roots: Vec<PathBuf>, script: Option<String
         let tick = Instant::now();
         ui.canvas.present();
         if let Some(p) = &mut player {
-            p.stats.presented(tick)
+            p.stats.presented(tick, p.elapsed())
         }
         if !waited {
             std::thread::sleep(Duration::from_millis(if player.is_none() { 8 } else { 1 }))
         }
-    }
-    // A window closed over a game: the game is told, as for any other end.
-    if let Some(p) = player.take() {
-        let _ = p.session.stop();
-    }
+        Ok(true)
+    });
+    // A closed window and a failing display both give the game a final turn.
+    let finish = player.take().map(|p| p.finish(&mut settings, &root, &ui, &bench, report, "quit"));
     input.silence();
     drop(desktop);
-    if let (Some(path), Some(report)) = (bench.report, report) {
-        let data = serde_json::to_string_pretty(&report)?;
-        std::fs::write(path, &data)?;
-        println!("{data}");
-    }
+    run?;
+    finish.transpose()?;
     settings.save(&root)
 }
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn mono_keeps_both_channels_and_does_not_double_the_volume() {
+        let mut audio = [1., 0., 0., -1., 1., -1., 1., 1.].map(f32::to_le_bytes).concat();
+        mix_mono(&mut audio);
+        assert_eq!(audio, [0.5, 0.5, -0.5, -0.5, 0., 0., 1., 1.].map(f32::to_le_bytes).concat());
+    }
+    #[test]
+    fn only_requested_reports_keep_frame_samples() {
+        let mut stats = Stats::default();
+        for second in 0..100 {
+            stats.fresh = Some([1, 2, 3]);
+            stats.presented(Instant::now(), Duration::from_secs(second));
+        }
+        assert!(stats.series.iter().all(Vec::is_empty));
+        stats.collect = true;
+        stats.fresh = Some([1, 2, 3]);
+        stats.presented(Instant::now(), Duration::from_secs(100));
+        assert_eq!(stats.series[0], [1_000_000]);
+    }
+
     #[test]
     fn locale_parity() {
         let strings: Strings = serde_json::from_str(include_str!("../assets/locales.json")).unwrap();

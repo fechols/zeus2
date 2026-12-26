@@ -577,12 +577,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "4bdf85a5bc8b49a7a104626cda0d7687a65acf630529b5486b88f92a0d1160c1"
 
 [[package]]
-name = "fixedbitset"
-version = "0.5.9"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5905ec755cc8386d7928353e4d356d2be3e89e81e5ca01fe630a1ca4d08dc175"
-
-[[package]]
 name = "flate2"
 version = "1.1.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -961,7 +955,6 @@ dependencies = [
  "naga-types",
  "num-traits",
  "once_cell",
- "petgraph",
  "rustc-hash 1.1.0",
  "spirv",
  "thiserror",
@@ -1185,17 +1178,6 @@ name = "pastey"
 version = "0.2.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7a28d003a040eac4d70a6c40185593e79451f27a6e870dcdfb90b53fa7b2083b"
-
-[[package]]
-name = "petgraph"
-version = "0.8.3"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8701b58ea97060d5e5b155d383a69952a60943f0e6dfe30b04c287beb0b27455"
-dependencies = [
- "fixedbitset",
- "hashbrown 0.15.5",
- "indexmap",
-]
 
 [[package]]
 name = "pin-project-lite"
@@ -2849,14 +2831,61 @@ dependencies = [
  "anyhow",
  "basisu",
  "memmap2",
- "naga",
  "serde",
  "serde_json",
  "tempfile",
  "walkdir",
  "wasmparser 0.263.0",
  "wat",
+ "zeus-gpu-abi",
+ "zeus-spirv",
  "zip",
+]
+
+[[package]]
+name = "zeus-gpu"
+version = "0.1.0"
+dependencies = [
+ "ash",
+ "pollster",
+ "wgpu",
+ "zeus-gpu-abi",
+ "zeus-spirv",
+]
+
+[[package]]
+name = "zeus-gpu-abi"
+version = "0.1.0"
+dependencies = [
+ "serde_json",
+]
+
+[[package]]
+name = "zeus-runtime"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "flate2",
+ "getrandom",
+ "memmap2",
+ "postcard",
+ "ruzstd",
+ "serde",
+ "serde_bytes",
+ "wat",
+ "zap",
+ "zeus-audio",
+ "zeus-cart",
+ "zeus-gpu",
+]
+
+[[package]]
+name = "zeus-spirv"
+version = "0.1.0"
+dependencies = [
+ "cc",
+ "cmake",
+ "zeus-gpu-abi",
 ]
 
 [[package]]
@@ -2886,39 +2915,6 @@ dependencies = [
  "zeus-cart",
  "zeus-gpu",
  "zeus-runtime",
-]
-
-[[package]]
-name = "zeus-gpu"
-version = "0.1.0"
-dependencies = [
- "ash",
- "pollster",
- "wgpu",
- "zeus-gpu-abi",
-]
-
-[[package]]
-name = "zeus-gpu-abi"
-version = "0.1.0"
-
-[[package]]
-name = "zeus-runtime"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "flate2",
- "getrandom",
- "memmap2",
- "postcard",
- "ruzstd",
- "serde",
- "serde_bytes",
- "wat",
- "zap",
- "zeus-audio",
- "zeus-cart",
- "zeus-gpu",
 ]
 
 [[package]]

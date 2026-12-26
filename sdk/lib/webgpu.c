@@ -64,6 +64,7 @@ static struct pending *pending_new(uint64_t future, uint32_t kind, uint32_t mode
             pending[i] = (struct pending){ .future = future, .kind = kind, .mode = mode, .callback = callback, .userdata1 = userdata1, .userdata2 = userdata2 };
             return &pending[i];
         }
+    consoleLog("WebGPU: all 256 future slots are in use. Process events or wait for pending work.");
     return 0;
 }
 
@@ -253,6 +254,8 @@ void wgpuDeviceRelease(WGPUDevice device) {
         lock();
         for (int d = 0; d < DEVICES; d++)
             if (devices[d].device == device) devices[d].device = 0;
+        for (int i = 0; i < PENDING; i++)
+            if (pending[i].kind == LOST && pending[i].value == (uintptr_t)device) pending[i].future = 0;
         unlock();
     }
 }
@@ -312,13 +315,19 @@ WGPUFuture wgpuShaderModuleGetCompilationInfo(WGPUShaderModule shaderModule, WGP
                     WGPUCompilationInfoRequestStatus_Success, 0, 0, 0);
 }
 
-/* The console's GPU is not lost while the console runs: this never
- * finishes. */
+/* One loss event per live device, even if the game checks it every frame. */
 WGPUFuture wgpuDeviceGetLostFuture(WGPUDevice device) {
-    (void)device;
     lock();
+    for (int i = 0; i < PENDING; i++) {
+        if (pending[i].future && pending[i].kind == LOST && pending[i].value == (uintptr_t)device) {
+            WGPUFuture existing = { pending[i].future };
+            unlock();
+            return existing;
+        }
+    }
     const uint64_t future = 1ull << 63 | next_future++;
     struct pending *p = pending_new(future, LOST, WGPUCallbackMode_WaitAnyOnly, 0, 0, 0);
+    if (p) p->value = (uintptr_t)device;
     unlock();
     return (WGPUFuture){ p ? future : 0 };
 }

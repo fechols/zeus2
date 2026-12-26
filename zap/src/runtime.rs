@@ -210,6 +210,7 @@ pub struct Linker<T> {
     cancellation: Option<Cancellation>,
     imports: HashMap<(String, String), Definition<T>>,
     memory: Option<SharedMemory>,
+    defined_limit: Option<(u64, Arc<crate::Budget>)>,
 }
 impl<T> Default for Linker<T> {
     fn default() -> Self {
@@ -222,11 +223,16 @@ impl<T> Linker<T> {
             imports: HashMap::new(),
             cancellation: None,
             memory: None,
+            defined_limit: None,
         }
     }
     /// Interruptible images observe this flag even without calling the host.
     pub fn cancellation(&mut self, token: Cancellation) {
         self.cancellation = Some(token);
+    }
+    /// Apply the same limits to a module that defines its own memory.
+    pub fn limit_defined_memory(&mut self, bytes: u64, budget: Arc<crate::Budget>) {
+        self.defined_limit = Some((bytes, budget));
     }
     pub fn memory(&mut self, memory: SharedMemory) -> &mut Self {
         self.memory = Some(memory);
@@ -324,7 +330,10 @@ impl<T> Linker<T> {
                 );
                 mem
             }
-            Some(t) => SharedMemory::for_type(t)?,
+            Some(t) => match &self.defined_limit {
+                Some((limit, budget)) => SharedMemory::within_budget(t, *limit, Some(budget.clone()))?,
+                None => SharedMemory::for_type(t)?,
+            },
             None => SharedMemory::new(0, 0)?,
         };
         ensure!(

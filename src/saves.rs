@@ -157,6 +157,34 @@ mod tests {
         }
     }
     #[test]
+    fn backup_survives_player_removal_and_restart() -> anyhow::Result<()> {
+        use crate::library::{Settings, copy_save};
+        let local = tempfile::tempdir()?;
+        let drive = tempfile::tempdir()?;
+        let root = local.path();
+        let usb = drive.path().join("Zeus 2");
+        let mut settings = Settings::load(root)?;
+        settings.add_player("Two".into())?;
+        let digest = "ab".repeat(32);
+        let file = settings.store(root, &digest);
+        let backup = settings.store(&usb, &digest);
+        let mut store = Store::open(file.clone())?;
+        store.handle(request("write", "level", vec![4, 2]))?;
+        drop(store);
+        copy_save(&file, &backup)?;
+        settings.current = 0;
+        settings.remove_player(0);
+        settings.save(root)?;
+        let settings = Settings::load(root)?;
+        assert_eq!(settings.player().name, "Two");
+        assert_eq!(settings.store(root, &digest), file);
+        assert_eq!(settings.store(&usb, &digest), backup);
+        std::fs::remove_file(&file)?;
+        copy_save(&backup, &file)?;
+        assert_eq!(used(&file)?, 2);
+        Ok(())
+    }
+    #[test]
     fn restore_is_atomic() {
         let d = tempfile::tempdir().unwrap();
         let save = d.path().join("save");

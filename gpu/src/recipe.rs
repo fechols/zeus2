@@ -52,22 +52,7 @@ pub(crate) struct Fragment {
     pub targets: Vec<Target>,
 }
 
-/// A binding of a bind group layout, as `webgpu.h` numbers it
-/// (`WGPUBindGroupLayoutEntry`).
-#[derive(Clone, Copy, Debug, PartialEq, Default)]
-pub(crate) struct Binding {
-    pub binding: u32,
-    pub visibility: u64,
-    pub array_size: u32,
-    /// A buffer's type and whether its offset is dynamic, and its least size.
-    pub buffer: [u32; 2],
-    pub min_size: u64,
-    pub sampler: u32,
-    /// A texture's sample type, view dimension and whether it is multisampled.
-    pub texture: [u32; 3],
-    /// A storage texture's access, format and view dimension.
-    pub storage: [u32; 3],
-}
+pub(crate) use zeus_spirv::Binding;
 
 /// A pipeline layout: each group's bindings (none for a group left out)
 /// and the bytes of immediate data.

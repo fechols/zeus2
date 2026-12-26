@@ -5,6 +5,7 @@ edition = "2024"
 license = "MIT"
 
 [dependencies]
+zeus-spirv = { path = "../spirv" }
 zeus-gpu-abi = { path = "../gpu-abi" }
 # Vulkan only, and no shader compiler's front end: SPIR-V goes to the driver.
 wgpu = { version = "31", default-features = false, features = ["std", "vulkan"] }

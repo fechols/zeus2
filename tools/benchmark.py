@@ -11,8 +11,11 @@ import time
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    for flag in ("s", "z", "cart", "output"):
+    for flag in ("s", "cart", "output"):
         parser.add_argument("--" + flag, type=Path, required=True)
+    compare = parser.add_mutually_exclusive_group(required=True)
+    compare.add_argument("--z", type=Path)
+    compare.add_argument("--baseline", type=Path, help="compare a previous release against --s")
     parser.add_argument("--o2", type=Path, help="include the optional -O2 comparison")
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--frames", type=int, default=120)
@@ -22,7 +25,13 @@ def main():
     args = parser.parse_args()
     if args.uncapped and not args.seconds:
         parser.error("--uncapped requires --seconds")
-    candidates = {"s": args.s.resolve(), "z": args.z.resolve()}
+    candidates = {"s": args.s.resolve()}
+    if args.baseline:
+        candidates["baseline"] = args.baseline.resolve()
+    else:
+        candidates["z"] = args.z.resolve()
+    def label(opt):
+        return opt if opt == "baseline" else "-O" + opt
     if args.o2:
         candidates["2"] = args.o2.resolve()
     if args.frames < 2 or (args.seconds is not None and args.seconds <= 2):
@@ -72,7 +81,7 @@ def main():
                     failed |= (run["presented"] != args.frames or not run["first_image_sha256"] or
                                not run["audio_frames"] or not run["audio_peak"])
                 if failed:
-                    raise SystemExit(f"Stress run failed for -O{opt} {run}")
+                    raise SystemExit(f"Stress run failed for {label(opt)} {run}")
                 for key in identity:
                     if results.setdefault(key, run[key]) != run[key]:
                         raise SystemExit(f"Stress runs disagree on {key}")
@@ -86,7 +95,7 @@ def main():
         stats = {key: median(run[key] for run in runs) for key in runs[0]}
         stats["bytes"] = candidates[opt].stat().st_size
         results["builds"][opt] = stats
-        print(f"-O{opt}", stats)
+        print(label(opt), stats)
 
     def score(opt):
         stats = results["builds"][opt]
@@ -99,7 +108,7 @@ def main():
     if args.stage:
         args.stage.parent.mkdir(parents=True, exist_ok=True)
         shutil.copy2(candidates[winner], args.stage)
-    print(f"Selected -O{winner} on {results['driver']}")
+    print(f"Selected {label(winner)} on {results['driver']}")
 
 
 if __name__ == "__main__":

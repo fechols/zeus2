@@ -8,9 +8,11 @@ use std::{
 };
 #[cfg(feature = "tool")]
 use std::{fs::File, path::Path};
-use wasmparser::{Parser, Payload, TypeRef, Validator};
+use wasmparser::{Parser, Validator};
 use zip::{CompressionMethod, ZipArchive};
 
+mod program;
+pub use program::IMPORTS;
 pub mod shader;
 pub mod texture;
 const MANIFEST: &str = "manifest.json";
@@ -108,27 +110,11 @@ pub fn program(bytes: &[u8]) -> Result<Memory> {
         Parser::is_core_wasm(bytes),
         "expected a core WebAssembly module"
     );
-    Validator::new_with_features(features()).validate_all(bytes)?;
-    let mut memories = Vec::new();
-    for part in Parser::new(0).parse_all(bytes) {
-        match part? {
-            Payload::ImportSection(section) => {
-                for import in section.into_imports() {
-                    if let TypeRef::Memory(m) = import?.ty {
-                        memories.push((true, m));
-                    }
-                }
-            }
-            Payload::MemorySection(section) => {
-                for m in section {
-                    memories.push((false, m?));
-                }
-            }
-            _ => (),
-        }
-    }
-    ensure!(memories.len() == 1, "expected exactly one memory");
-    let (imported, m) = memories[0];
+    let types = Validator::new_with_features(features()).validate_all(bytes)?;
+    let types = types.as_ref();
+    ensure!(types.memory_count() == 1, "expected exactly one memory");
+    let m = types.memory_at(0);
+    let imported = program::contract(types, m)?;
     let most = MAX_PAGES;
     ensure!(
         m.initial <= most
@@ -147,6 +133,7 @@ pub fn program(bytes: &[u8]) -> Result<Memory> {
 pub struct Cart<B> {
     bytes: B,
     pub manifest: Manifest,
+    pub memory: Memory,
     files: HashMap<String, Range<usize>>,
 }
 impl<B: AsRef<[u8]>> Cart<B> {
@@ -204,12 +191,7 @@ impl<B: AsRef<[u8]>> Cart<B> {
             "invalid version, id, title or age"
         );
         ensure!(m.entry.ends_with(".wasm"), "expected a .wasm entry");
-        program(get(&m.entry)?)?;
-        imports(get(&m.entry)?)?;
-        ensure!(
-            exports(get(&m.entry)?)?.iter().any(|e| matches!(*e, "_start" | "main")),
-            "cart must export main or _start"
-        );
+        let memory = program(get(&m.entry)?).with_context(|| format!("invalid program {}", m.entry))?;
         for name in &m.shaders {
             shader::header(get(name)?).with_context(|| format!("invalid SPIR-V shader {name}"))?;
         }
@@ -255,6 +237,7 @@ impl<B: AsRef<[u8]>> Cart<B> {
             bytes,
             files,
             manifest: m,
+            memory,
         })
     }
     pub fn file(&self, name: &str) -> Result<&[u8]> {
@@ -272,55 +255,13 @@ impl<B: AsRef<[u8]>> Cart<B> {
         Ok(())
     }
 }
-/// Every function the console gives a program to import, but for WASI
-/// preview 1's, each of which it answers (the table of `runtime/src/web.rs`,
-/// which a test of the runtime's holds this to).
-pub const IMPORTS: &[(&str, &str)] = &[
-    ("web", "now"), ("web", "log"), ("web", "close"), ("web", "hidden"), ("web", "language"), ("web", "inner"),
-    ("web", "asset"), ("web", "fonts"), ("web", "font"), ("web", "estimate"), ("web", "key_label"),
-    ("web", "compression"), ("web", "file_read"), ("web", "file_write"), ("web", "file_remove"),
-    ("web", "file_mkdir"), ("web", "file_list"), ("web", "gamepads"), ("web", "event"), ("web", "effect"),
-    ("web", "pointer_lock"), ("web", "keyboard"), ("web", "sensor"), ("web", "sensor_read"), ("web", "wgpu"), ("web", "audio"),
-    ("zeus", "wait"), ("zeus", "wake"), ("zeus", "cpu_free"),
-    ("wasi", "thread-spawn"),
-];
-/// A program that imports a function the console does not have could not
-/// start: it is refused here, by the function's name.
-fn imports(bytes: &[u8]) -> Result<()> {
-    for part in Parser::new(0).parse_all(bytes) {
-        if let Payload::ImportSection(section) = part? {
-            for import in section.into_imports() {
-                let i = import?;
-                ensure!(
-                    !matches!(i.ty, TypeRef::Func(_))
-                        || (i.module == "wasi_snapshot_preview1" && !i.name.starts_with("sock_"))
-                        || IMPORTS.contains(&(i.module, i.name)),
-                    "the program imports {}.{}, a function the console does not have",
-                    i.module,
-                    i.name
-                );
-            }
-        }
-    }
-    Ok(())
-}
-fn exports(bytes: &[u8]) -> Result<Vec<&str>> {
-    let mut names = Vec::new();
-    for part in Parser::new(0).parse_all(bytes) {
-        if let Payload::ExportSection(section) = part? {
-            for export in section {
-                let e = export?;
-                if e.kind == wasmparser::ExternalKind::Func {
-                    names.push(e.name)
-                }
-            }
-        }
-    }
-    Ok(names)
+#[cfg(feature = "tool")]
+pub fn pack(root: &Path, output: &Path) -> Result<()> {
+    pack_with_manifest(root, output).map(drop)
 }
 
 #[cfg(feature = "tool")]
-pub fn pack(root: &Path, output: &Path) -> Result<()> {
+pub fn pack_with_manifest(root: &Path, output: &Path) -> Result<Manifest> {
     use std::io::Write;
     use zip::{ZipWriter, write::SimpleFileOptions};
     let root = root.canonicalize()?;
@@ -365,9 +306,9 @@ pub fn pack(root: &Path, output: &Path) -> Result<()> {
         io::copy(&mut src, &mut writer)?;
     }
     writer.finish()?.flush()?;
-    validate(temp.path())?;
+    let manifest = validate(temp.path())?;
     temp.persist(dst)?;
-    Ok(())
+    Ok(manifest)
 }
 /// Everything the player checks, then each shader in full.
 #[cfg(feature = "tool")]
@@ -377,7 +318,7 @@ pub fn validate(path: &Path) -> Result<Manifest> {
     let cart = Cart::open(unsafe { memmap2::Mmap::map(&f)? })?;
     cart.verify()?;
     for name in &cart.manifest.shaders {
-        shader::parse(cart.file(name)?).with_context(|| format!("invalid SPIR-V shader {name}"))?;
+        shader::validate(cart.file(name)?).with_context(|| format!("invalid SPIR-V shader {name}"))?;
     }
     Ok(cart.manifest)
 }
@@ -386,20 +327,31 @@ pub fn validate(path: &Path) -> Result<Manifest> {
 mod tests {
     use super::*;
     #[test]
-    fn memory_width() {
+    fn program_contract() {
+        let check = |body: &str| program(&wat::parse_str(format!(r#"(module {body} (func (export "main")))"#)).unwrap());
+        assert!(check(r#"(import "env" "memory" (memory i64 1 10 shared))"#).is_err());
+        assert!(check(r#"(import "web" "asset" (func (param i32 i32 i64 i32 i32) (result i64))) (memory 1)"#).is_ok());
+        for body in ["(memory 1)", r#"(import "env" "memory" (memory 1 10 shared))"#] {
+            assert!(check(body).is_ok());
+        }
         for body in [
-            "(memory i64 1)",
+            r#"(import "zeus" "link" (func)) (memory 1)"#,
+            r#"(import "web" "online" (func)) (memory 1)"#,
+            r#"(import "wasi_snapshot_preview1" "sock_accept" (func (result i32))) (memory 1)"#,
+            r#"(import "wasi_snapshot_preview1" "nonexistent" (func (result i32))) (memory 1)"#,
+            r#"(import "other" "memory" (memory 1 2 shared))"#,
             "(memory 1) (table i64 1 funcref)",
-            "(import \"env\" \"memory\" (memory i64 1 10 shared))",
-        ] {
-            assert!(program(&wat::parse_str(format!("(module {body})")).unwrap()).is_err());
-        }
-        for body in ["(memory 1)", "(import \"env\" \"memory\" (memory 1 10 shared))"] {
-            assert!(program(&wat::parse_str(format!("(module {body})")).unwrap()).is_ok());
-        }
-        for body in ["", "(memory i64 1)(memory 1)"] {
-            assert!(program(&wat::parse_str(format!("(module {body})")).unwrap()).is_err());
-        }
+            "", "(memory i64 1)", "(memory i64 1)(memory 1)",
+            r#"(import "env" "memory" (memory i64 1 2))"#,
+            r#"(import "other" "memory" (memory i64 1 2 shared))"#,
+            r#"(memory 1)(func (export "__web_frame") (param i32))"#,
+            r#"(memory (export "__web_frame") 1)"#,
+            r#"(import "web" "asset" (func (param i32 i32 i32 i32) (result i64))) (memory 1)"#,
+            r#"(import "wasi" "thread-spawn" (func (param i32) (result i32))) (memory 1)"#,
+            r#"(import "web" "log" (func (param i64 i64)))(memory 1)"#,
+            r#"(import "wasi_snapshot_preview1" "fd_write" (func))(memory 1)"#,
+        ] { assert!(check(body).is_err(), "{body}"); }
+        assert!(program(&wat::parse_str(r#"(module (memory 1) (func (export "_start")))"#).unwrap()).is_err());
     }
     #[test]
     fn paths() {
@@ -418,6 +370,18 @@ mod tests {
         assert!(valid_path("assets/世界.png"));
     }
     #[test]
+    fn cartridge_entry_points() {
+        for (exports, missing) in [
+            (r#"(func (export "_start"))"#, "main"),
+            (r#"(func (export "main") (param f64))"#, "signature for export main"),
+            (r#"(func (export "_initialize") (result i32) i32.const 0)"#, "signature for export _initialize"),
+            (r#"(func (export "main"))(func (export "__web_frame") (param f32))"#, "signature for export __web_frame"),
+        ] {
+            let bytes = wat::parse_str(format!("(module (memory 1) {exports})")).unwrap();
+            assert!(program(&bytes).unwrap_err().to_string().contains(missing));
+        }
+    }
+    #[test]
     fn pack_roundtrip() {
         let d = tempfile::tempdir().unwrap();
         let src = d.path().join("src");
@@ -432,28 +396,28 @@ mod tests {
         };
         manifest("");
         let wasm = |body: &str| wat::parse_str(format!("(module {body})")).unwrap();
-        std::fs::write(src.join("main.wasm"), wasm(r#"(memory 1)(func (export "main"))"#)).unwrap();
+        std::fs::write(src.join("main.wasm"), wasm(r#"(import "env" "memory" (memory 1 10 shared))(func (export "main"))"#)).unwrap();
         pack(&src, &dest).unwrap();
         assert_eq!(validate(&dest).unwrap().id, "test");
         // Code the manifest does not name is refused.
-        std::fs::write(src.join("helper.wasm"), wasm("(memory 1)")).unwrap();
+        std::fs::write(src.join("helper.wasm"), wasm("(memory i64 1)")).unwrap();
         assert!(pack(&src, &dest).is_err());
         std::fs::remove_file(src.join("helper.wasm")).unwrap();
         std::fs::write(src.join("a.spv"), shader::tests::COMPUTE.map(u32::to_le_bytes).concat()).unwrap();
         assert!(pack(&src, &dest).is_err());
         manifest(r#""a.spv""#);
         pack(&src, &dest).unwrap();
-        for import in [
-            r#"(import "zeus" "link" (func))"#,
-            r#"(import "web" "online" (func))"#,
-            r#"(import "wasi_snapshot_preview1" "sock_send" (func))"#,
-        ] {
-            let body = format!(r#"{import} (memory 1) (func (export "main"))"#);
-            std::fs::write(src.join("main.wasm"), wasm(&body)).unwrap();
-            assert!(pack(&src, &dest).is_err());
-        }
-        std::fs::write(src.join("main.wasm"), wasm(r#"(memory i64 1)(func (export "main"))"#)).unwrap();
-        assert!(pack(&src, &dest).is_err());
+        // A failed upgrade names the file and leaves the previous good cart intact.
+        let mut old = shader::tests::COMPUTE;
+        old[1] = 0x0001_0300;
+        std::fs::write(src.join("a.spv"), old.map(u32::to_le_bytes).concat()).unwrap();
+        let err = format!("{:#}", pack(&src, &dest).err().unwrap());
+        assert!(err.contains("a.spv") && err.contains("SPIR-V 1.3") && err.contains("spv1.6"), "{err}");
+        validate(&dest).unwrap();
+        std::fs::write(src.join("a.spv"), shader::tests::COMPUTE.map(u32::to_le_bytes).concat()).unwrap();
+        // A program with private memory and a frame callback works too.
+        std::fs::write(src.join("main.wasm"), wasm(r#"(memory 1)(func (export "main"))(func (export "__web_frame") (param f64))"#)).unwrap();
+        pack(&src, &dest).unwrap();
         validate(&dest).unwrap();
     }
 }

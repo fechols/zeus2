@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["zap", "cart", "gpu-abi", "gpu", "audio", "runtime"]
+members = ["spirv", "zap", "cart", "gpu-abi", "gpu", "audio", "runtime"]
 default-members = [".", "cart"]
 
 [package]
@@ -37,6 +37,10 @@ windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Securit
 
 [target.'cfg(target_os = "linux")'.dependencies]
 libc = "0.2"
+
+[[test]]
+name = "isolation"
+harness = false
 
 [profile.release]
 opt-level = "s"

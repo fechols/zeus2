@@ -5,12 +5,27 @@ Zeus 2 packs a wasm32 program, SPIR-V 1.6 shaders and game data in one `.zcart` 
 ## What you need
 
 - [wasi-sdk 35](https://github.com/WebAssembly/wasi-sdk/releases), at `$WASI_SDK` (by default `~/opt/wasi-sdk-35.0-x86_64-windows` or `~/opt/wasi-sdk-35.0-x86_64-linux`).
-- `glslc` and `spirv-val` from the Vulkan SDK, if the game draws.
+- `glslc` and `spirv-val` from the Vulkan SDK to rebuild shader binaries. The starter and examples build without them.
 - `zeus-cart` and `zeus2`, built as the main README says.
 
-The scripts are POSIX shell: on Windows they run in Git Bash.
+Run the POSIX shell scripts in Git Bash on Windows.
+
+## A first picture
+
+Create a project that changes the background colour every frame. It uses WebGPU without any shaders.
+
+```sh
+zeus-cart new mygame
+sh sdk/build.sh -o mygame/game/main.wasm mygame/main.c
+zeus-cart pack mygame/game -o mygame.zcart
+zeus2 mygame.zcart --watch --dev-saves --data mygame/.zeus/data
+```
+
+Edit `main.c`, then repeat the build and pack commands. The watcher reloads the updated cartridge.
 
 ## The smallest game
+
+This minimal frame loop logs a greeting and leaves drawing to you.
 
 ```c
 #include <stdio.h>
@@ -39,8 +54,6 @@ zeus-cart pack game -o hello.zcart
 zeus2 hello.zcart
 ```
 
-`zeus-cart new mygame` writes that source and manifest into a new folder `mygame`.
-
 `sdk/examples` has more: `spin` (a triangle), `texture`, `input`, `tone` (sound), `compress`, and `stress` (shadows, many pipelines, a pipeline list).
 
 ## The interfaces
@@ -55,16 +68,18 @@ Each is a W3C or WHATWG interface under its own names, so its documentation is t
 
 The C library is wasi-libc: `malloc`, `printf`, `pthread` and the rest are there. A game has no files but its own (through `fetchArrayBuffer`) and its saves, no network, and no clock but `performanceNow` and the C library's.
 
-Things worth knowing:
+### Lifecycle and saves
 
-- **The game is told before it stops.** Listen for `EVENT_PAGEHIDE` and save there: the game has two seconds. `EVENT_VISIBILITYCHANGE` says that the player has paused or come back (`documentHidden()`); while paused the game gets no frames.
-- **Saves are whole files.** `createWritable(path, data, size)` writes one, `getFile` reads one. A file in a folder needs the folder first: `getDirectoryHandle("slots")`, then `createWritable("slots/1", ...)`. A game and player have 64 MiB and 4,096 entries.
+- **The game is told before it stops.** Save on `EVENT_PAGEHIDE`. The player allows two seconds for one final event dispatch on orderly exit, including `windowClose()`, restart, a time limit and watch reload. A timeout or trap fails the run. Checkpoint during play as well. A crash or power loss can prevent shutdown events. Use `EVENT_VISIBILITYCHANGE` and `documentHidden()` for pause and resume. The SDK suspends animation callbacks while hidden.
+- **Saves are whole files.** `createWritable(path, data, size)` writes one, `getFile` reads one. A file in a folder needs the folder first: `getDirectoryHandle("slots")`, then `createWritable("slots/1", ...)`. Each game and player have 64 MiB and 4,096 entries. Check the return value. An oversized write returns false so you can retry a smaller checkpoint.
 - **Threads** are pthreads. Each is another instance of the program on the same memory.
 - **What goes wrong is logged.** `printf`, `consoleLog`, WebGPU errors that no error scope caught and refused calls go to the player's standard error. A game that calls `exit` with a status, returns one from `main`, or traps, is reported to the player as stopped.
 
 ## Cartridge profile
 
 Compile for `wasm32-wasip1-threads`. The SDK enables shared memory, SIMD, bulk memory and pthreads. Pointers, handles, table indexes and `size_t` are 32 bits. The integer type `i64` remains available for arithmetic and large file offsets. Set `ZEUS_MAX_MEMORY` in bytes to override the 2 GiB SDK default. A single linear memory has a 4 GiB address space and must fit the host budget.
+
+The packer and worker check import and export signatures. Export `main` with no parameters or two i32 parameters and a void or i32 result. An optional `_initialize` takes no parameters and returns nothing. Without `__web_frame(f64) -> void`, the program finishes after `main`. For pthreads, import shared `env.memory` and export `wasi_thread_start(i32, i32) -> void`. On systems with integrated graphics, including Pi 5, GPU resources and WASM memory draw from the same allowance.
 
 The player has no network API. Fetch reads from this cartridge only. WASI socket imports are rejected. `queryLocalFonts` returns one common face, Noto Sans Regular. Call `fontDataBlob(0, ...)` for the 569,208-byte TrueType file. Package any additional fonts the game needs, including East Asian outlines, as game assets. The game cannot enumerate installed host fonts.
 
@@ -73,7 +88,7 @@ The player has no network API. Fetch reads from this cartridge only. WASI socket
 | Key | |
 |---|---|
 | `version` | 2 |
-| `id` | The game's own name, as `org.example.game`. Saves follow it |
+| `id` | Stable ID such as `org.example.game`. Sharing normal saves across builds requires player approval |
 | `title`, `description` | Shown on the shelf. `translations` holds others by language: `{"de": {"title": "..."}}` |
 | `age` | The youngest player it is for, in years. `content` lists why, in words |
 | `entry` | The program. It exports `main` |
@@ -91,12 +106,19 @@ glslc --target-env=vulkan1.3 --target-spv=spv1.6 -Os -o game/tri.vert.spv tri.ve
 spirv-val --target-env vulkan1.3 game/tri.vert.spv
 ```
 
-Cartridge modules must be little-endian SPIR-V **exactly 1.6**. Use the same format for shader files and `WGPUShaderSourceSPIRV`. WGSL is unavailable to games. `zeus-cart pack` checks the SPIR-V header and validates the module with Naga. Device features and limits still apply. When migrating a game, recompile its shaders from source and regenerate its pipeline list. Editing the version word alone can leave invalid interfaces.
+Cartridge shaders use little-endian SPIR-V **exactly 1.6** for Vulkan 1.3. `zeus-cart pack`, `zeus-cart validate` and the restricted worker check the declared modules with Khronos SPIRV-Tools and the console's shader profile. Device features and limits still apply. The worker also validates changed binding numbers before passing a module to Vulkan.
+
+### Updating an existing game
+
+1. Rebuild the WASM32 program with the current SDK to pick up the shutdown and WebGPU fixes.
+2. Compile each shader variant ahead of time. For an older SPIR-V version, recompile from source. Changing only the version word can leave invalid interfaces.
+3. Put the resulting files inside `game/` and list them in the manifest, for example `"shaders": ["tri.vert.spv", "tri.frag.spv"]`. Pass the identical bytes to `WGPUShaderSourceSPIRV`. Any undeclared or modified module is rejected on creation.
+4. Temporarily remove any old `pipelines` entry and move its file out of the game folder. Run `zeus-cart pack game -o game.zcart` and `zeus-cart validate game.zcart`. Record a fresh pipeline list if needed, then repack. The cartridge format remains version 2.
 
 A pipeline takes a driver a moment to build, which is a stutter if it happens in play. Record what the game builds and ship the list, and the console builds them all behind the loading screen:
 
 ```sh
-zeus2 game.zcart --headless --data target/test --seconds 30 --record-pipelines game/pipelines.bin
+zeus2 game.zcart --headless --data target/test --dev-saves --seconds 30 --record-pipelines game/pipelines.bin
 ```
 
 Then name it in the manifest (`"pipelines": "pipelines.bin"`) and pack again. A pipeline that is not in the list still works, and is counted as `undeclared_pipelines` in a report. Run `sh tools/check-examples.sh record` to rebuild the SDK shaders and pipeline lists or `sh sdk/examples/stress/build.sh record` for the stress variants.
@@ -108,19 +130,33 @@ A texture is UASTC in a KTX2 file, one file for every GPU. The console transcode
 ## Testing with no window
 
 ```sh
-zeus2 game.zcart --headless --frames 120 --data /tmp/data --screenshot shot.png --report report.json
+zeus2 game.zcart --headless --frames 120 --fixed-step 16.666667 --data target/test --dev-saves --screenshot shot.png --report report.json
 ```
 
-The run fails if the game does. The report has the time to the first picture, frame times, the hash of the first and last pictures, `errors` (what the log holds of the game's mistakes) and `undeclared_pipelines`. Always give `--data` in a test, or the run uses your own saves and settings.
+Use a positive finite `--fixed-step MS` with a headless frame count. Frame and scripted device timestamps become 0, MS, 2 × MS and so on. Wall clocks, threads and GPU scheduling still vary. Use `--seconds N` separately for wall-clock tests. The time budget begins when initialization finishes, even for an audio-only game.
+
+Headless stdout contains one JSON report. Logs and rumble diagnostics go to stderr. A trap, timeout or failed shutdown produces a nonzero exit status. Check `errors`, `undeclared_pipelines`, `presented`, first and last image hashes, `audio_frames` and `audio_peak` as appropriate. Zero pictures can be valid for sound or compute.
+
+| Headless field | Meaning |
+| --- | --- |
+| `ready_ms` | Time to completed initialization |
+| `startup_ms` | Time to first picture, zero without a picture |
+| `play_ms` | Active play time |
+| `elapsed_ms` | Total measured time including startup and shutdown |
+| `fixed_step_ms` | Requested timestamp interval, otherwise null |
 
 `--input 60:a,90:,120:right+a` plays a controller: A is held from frame 60, nothing from frame 90, right and A from frame 120. The buttons are `a b x y lb rb select start guide ls rs up down left right`.
 
 ## While you work
 
 ```sh
-zeus2 game.zcart --watch
+zeus2 game.zcart --watch --data target/test --dev-saves
 ```
 
 The game starts again each time `zeus-cart pack` writes the file anew. A build that stops with a fault shows why and waits for the next one.
+
+Always pass `--data DIR` in tests to keep your own library separate. `--dev-saves` requires an explicit data directory and a cartridge. It shares progress across builds of the same manifest ID under `DIR/dev-saves/`, independently for each player. It leaves normal saves, approvals and recent games alone. Use this only with projects you trust. Family restrictions and playtime accounting still apply.
+
+Without this option, an unapproved update gets separate saves during headless and watch runs. The next normal launch still asks whether to share earlier progress.
 
 In a window, `--seconds N --report FILE` measures how evenly pictures reach the screen, and counts the times the sound ran dry.

@@ -59,6 +59,9 @@ impl Memory for Ram {
 /// An engine with an instance and a device; None on a host with no GPU.
 fn engine(ram: &Ram) -> Option<(Engine, u64, u64)> {
     let mut e = Engine::new().ok()?;
+    for shader in [vertex_shader(), fragment_shader(Fragment::Colour), compute_shader()] {
+        e.prepare_shader(&words_bytes(&shader)).unwrap();
+    }
     let instance = e.call(ram, call::CREATE_INSTANCE, &[0]);
     let adapter = e.call(ram, spec::REQUEST_ADAPTER, &[instance, 0]);
     let device = e.call(ram, spec::REQUEST_DEVICE, &[adapter, 0]);
@@ -84,7 +87,7 @@ fn named(code: u32, before: &[u32], name: &str, after: &[u32]) -> Vec<u32> {
 }
 
 fn module(instructions: &[Vec<u32>]) -> Vec<u32> {
-    [vec![0x0723_0203, 0x0001_0600, 0, 64, 0], op(17, &[1]), op(14, &[0, 1])].iter().chain(instructions).flatten().copied().collect()
+    [vec![0x0723_0203, zeus_gpu_abi::spirv::VERSION, 0, 64, 0], op(17, &[1]), op(14, &[0, 1])].iter().chain(instructions).flatten().copied().collect()
 }
 
 // Ids every module here has: void, its function type, float, vec4, vec2,
@@ -123,9 +126,15 @@ fn vertex_shader() -> Vec<u32> {
     module(&[head, types(), globals, code].concat())
 }
 
-/// A fragment shader: its colour is the vec4 of a uniform block at binding
-/// 3 of group 0.
-fn fragment_shader() -> Vec<u32> {
+#[derive(Clone, Copy, Debug)]
+enum Fragment {
+    Colour,
+    Demote,
+    Terminate,
+}
+
+/// Load a vec4 at group 0, binding 3. Discard or write the colour.
+fn fragment_shader(mode: Fragment) -> Vec<u32> {
     let (colour, block_type, block, p_block, p_member, p_out, zero) = (10, 11, 12, 13, 14, 15, 16);
     let head = vec![
         named(15, &[4, MAIN], "main", &[colour, block]),
@@ -145,8 +154,22 @@ fn fragment_shader() -> Vec<u32> {
         op(32, &[p_out, 3, V4]),
         op(59, &[p_out, colour, 3]),
     ];
-    let code = body(vec![op(65, &[p_member, 20, block, zero]), op(61, &[V4, 21, 20]), op(62, &[colour, 21])]);
-    module(&[head, types(), globals, code].concat())
+    let mut code = vec![op(54, &[VOID, MAIN, 0, FN]), op(248, &[LABEL]), op(65, &[p_member, 20, block, zero]), op(61, &[V4, 21, 20])];
+    match mode {
+        Fragment::Terminate => code.push(op(4416, &[])), // OpTerminateInvocation
+        Fragment::Demote | Fragment::Colour => {
+            if matches!(mode, Fragment::Demote) {
+                code.push(op(5380, &[])); // OpDemoteToHelperInvocation suppresses the next store
+            }
+            code.extend([op(62, &[colour, 21]), op(253, &[])]);
+        }
+    }
+    code.push(op(56, &[]));
+    let mut words = module(&[head, types(), globals, code].concat());
+    if matches!(mode, Fragment::Demote) {
+        words.splice(5..5, op(17, &[5379])); // OpCapability DemoteToHelperInvocation
+    }
+    words
 }
 
 /// A compute shader of a 2x1x1 workgroup: stores 42 in the uint of a
@@ -223,7 +246,11 @@ fn shadow_shader() -> Vec<u32> {
 #[test]
 fn the_shaders_here_can_be_written_out() {
     let Ok(dir) = std::env::var("ZEUS_SPIRV_OUT") else { return };
-    for (name, words) in [("vertex", vertex_shader()), ("fragment", fragment_shader()), ("compute", compute_shader()), ("shadow", shadow_shader())] {
+    for (name, words) in [
+        ("vertex", vertex_shader()), ("fragment", fragment_shader(Fragment::Colour)),
+        ("demote", fragment_shader(Fragment::Demote)), ("terminate", fragment_shader(Fragment::Terminate)),
+        ("compute", compute_shader()), ("shadow", shadow_shader()),
+    ] {
         std::fs::write(format!("{dir}/{name}.spv"), words_bytes(&words)).unwrap();
     }
 }
@@ -237,7 +264,7 @@ fn a_module_is_read_for_its_entry_points_and_bindings() {
     assert_eq!((e.stage, e.name.as_str(), e.inputs.as_slice()), (spirv::Stage::Vertex, "main", &[0][..]));
     assert!(vertex.bound.is_empty());
 
-    let words = fragment_shader();
+    let words = fragment_shader(Fragment::Colour);
     let fragment = spirv::read(&words).unwrap();
     let b = &fragment.bound[0];
     assert_eq!((b.group, b.binding, b.kind, words[b.at], words[b.at - 1]), (0, 3, spirv::Kind::Uniform, 3, 33));
@@ -264,18 +291,22 @@ fn a_module_is_read_for_its_entry_points_and_bindings() {
 fn what_is_outside_the_profile_is_refused() {
     let good = vertex_shader();
     assert!(spirv::read(&good[..3]).is_err());
-    assert!(spirv::read(&good[..good.len() - 3]).unwrap_err().contains("runs past its end"));
-    for minor in [0, 3, 5, 7] {
-        let mut other = good.clone();
-        other[1] = 0x0001_0000 | minor << 8;
-        assert!(spirv::read(&other).unwrap_err().contains("SPIR-V 1.6"));
-    }
-    let mut schema = good.clone();
-    schema[4] = 1;
-    assert!(spirv::read(&schema).unwrap_err().contains("schema"));
+    assert!(spirv::read(&good[..good.len() - 3]).is_err());
+    let mut older = good.clone();
+    older[1] = 0x0001_0500;
+    assert!(spirv::read(&older).unwrap_err().contains("SPIR-V 1.5"));
+    let mut compute = compute_shader();
+    let mode = compute.iter().position(|&word| word == (6 << 16 | 16)).unwrap();
+    compute[mode] = 6 << 16 | 331;
+    compute[mode + 2] = 38;
+    assert!(zeus_gpu_abi::spirv::visit(&compute, |_, _, _| {}).unwrap_err().contains("LocalSizeId"));
+    let mut specialized = compute_shader();
+    specialized.extend(op(71, &[45, 11, 25])); // BuiltIn WorkgroupSize
+    specialized.extend(op(51, &[44, 45, 46, 47, 48])); // OpSpecConstantComposite
+    assert!(zeus_gpu_abi::spirv::visit(&specialized, |_, _, _| {}).unwrap_err().contains("specialized WorkgroupSize"));
     let mut geometry = good.clone();
     geometry[6] = 2;
-    assert!(spirv::read(&geometry).unwrap_err().contains("capability 2"));
+    assert!(spirv::read(&geometry).is_err());
     // Nothing read of any words panics.
     for cut in 0..good.len() {
         let _ = spirv::read(&good[..cut]);
@@ -324,9 +355,9 @@ fn bind_group(e: &mut Engine, ram: &Ram, device: u64, layout: u64, binding: u32,
     e.call(ram, call::DEVICE_CREATE_BIND_GROUP, &[device, desc])
 }
 
-fn render_pipeline(e: &mut Engine, ram: &Ram, device: u64, layout: u64) -> u64 {
+fn render_pipeline(e: &mut Engine, ram: &Ram, device: u64, layout: u64, mode: Fragment) -> u64 {
     let vertex = shader_module(e, ram, device, &vertex_shader(), abi::enums::s_type::SHADER_SOURCE_SPIRV);
-    let fragment = shader_module(e, ram, device, &fragment_shader(), abi::enums::s_type::SHADER_SOURCE_SPIRV);
+    let fragment = shader_module(e, ram, device, &fragment_shader(mode), abi::enums::s_type::SHADER_SOURCE_SPIRV);
     let attribute = ram.put(abi::VertexAttribute { format: abi::enums::vertex_format::FLOAT32X2, ..Default::default() });
     let buffers = ram.put(abi::VertexBufferLayout { step_mode: 1, array_stride: 8, attribute_count: 1, attributes: attribute as u32, ..Default::default() });
     let target = ram.put(abi::ColorTargetState { format: abi::enums::texture_format::RGBA8_UNORM, write_mask: 15, ..Default::default() });
@@ -344,10 +375,10 @@ fn render_pipeline(e: &mut Engine, ram: &Ram, device: u64, layout: u64) -> u64 {
 
 /// A frame of 8 by 4: cleared to blue, then one triangle over all of it
 /// in the colour of a uniform block (magenta). What the host is given.
-fn frame(e: &mut Engine, ram: &Ram, instance: u64, device: u64, automatic: bool) -> (u32, u32, Vec<u8>) {
+fn frame(e: &mut Engine, ram: &Ram, instance: u64, device: u64, automatic: bool, mode: Fragment) -> (u32, u32, Vec<u8>) {
     let fragment = flags::shader_stage::FRAGMENT;
     let (group_layout, layout) = if automatic { (0, 0) } else { layouts(e, ram, device, 3, fragment, abi::enums::buffer_binding_type::UNIFORM) };
-    let pipeline = render_pipeline(e, ram, device, layout);
+    let pipeline = render_pipeline(e, ram, device, layout, mode);
     let group_layout = if automatic { e.call(ram, call::RENDER_PIPELINE_GET_BIND_GROUP_LAYOUT, &[pipeline, 0]) } else { group_layout };
     let floats = |v: &[f32]| v.iter().flat_map(|f| f.to_le_bytes()).collect::<Vec<u8>>();
     let tint = buffer(e, ram, device, flags::buffer_usage::UNIFORM, &floats(&[1.0, 0.0, 1.0, 1.0]));
@@ -413,10 +444,21 @@ fn a_frame_is_drawn_presented_and_taken_with_either_layout() {
     for automatic in [false, true] {
         let ram = Ram::new();
         let Some((mut e, instance, device)) = engine(&ram) else { return };
-        let (width, height, rgba) = frame(&mut e, &ram, instance, device, automatic);
+        let (width, height, rgba) = frame(&mut e, &ram, instance, device, automatic, Fragment::Colour);
         assert_eq!((width, height, rgba.len()), (8, 4, 8 * 4 * 4));
         assert!(rgba.chunks(4).all(|texel| texel == MAGENTA), "automatic {automatic}: {:?}", &rgba[..8]);
         assert!(e.vram_held() >= 8 * 4 * 4 + 16 + 24);
+    }
+}
+
+#[test]
+fn discarded_fragments_leave_the_clear_colour_intact() {
+    for mode in [Fragment::Demote, Fragment::Terminate] {
+        let ram = Ram::new();
+        let Some((mut e, instance, device)) = engine(&ram) else { return };
+        e.prepare_shader(&words_bytes(&fragment_shader(mode))).unwrap();
+        let (_, _, rgba) = frame(&mut e, &ram, instance, device, true, mode);
+        assert_eq!(rgba, [0, 0, 255, 255].repeat(8 * 4), "{mode:?}");
     }
 }
 
@@ -425,9 +467,9 @@ fn what_a_cartridge_lists_is_made_before_it_starts() {
     let ram = Ram::new();
     let Some((mut e, instance, device)) = engine(&ram) else { return };
     // Not in a list: made while it runs, and counted. The same again is not.
-    frame(&mut e, &ram, instance, device, true);
+    frame(&mut e, &ram, instance, device, true, Fragment::Colour);
     assert_eq!(e.undeclared_pipelines(), 1);
-    render_pipeline(&mut e, &ram, device, 0);
+    render_pipeline(&mut e, &ram, device, 0, Fragment::Colour);
     assert_eq!(e.undeclared_pipelines(), 1);
     let (list, cache) = (e.pipeline_list(), e.pipeline_cache_data());
     assert!(cache.is_none());
@@ -436,11 +478,11 @@ fn what_a_cartridge_lists_is_made_before_it_starts() {
     let ram = Ram::new();
     let (mut e, instance, device) = engine(&ram).unwrap();
     e.set_pipeline_cache(None);
-    let shaders = [words_bytes(&vertex_shader()), words_bytes(&fragment_shader()), b"junk".to_vec()];
+    let shaders = [words_bytes(&vertex_shader()), words_bytes(&fragment_shader(Fragment::Colour)), b"junk".to_vec()];
     let wrong = e.prepare_shaders(&shaders, |_| {});
     assert!(wrong.len() == 1 && wrong[0].starts_with("shader 2: "), "{wrong:?}");
     assert_eq!(e.prepare_pipelines(&list, |_, _| {}), 1);
-    assert!(frame(&mut e, &ram, instance, device, true).2.chunks(4).all(|texel| texel == MAGENTA));
+    assert!(frame(&mut e, &ram, instance, device, true, Fragment::Colour).2.chunks(4).all(|texel| texel == MAGENTA));
     assert_eq!(e.undeclared_pipelines(), 0);
     assert_eq!(e.pipeline_list(), list);
     // A list of pipelines whose shaders it has not makes none.
@@ -490,7 +532,7 @@ fn what_a_shader_uses_and_a_layout_lacks_is_said_and_wgsl_is_refused() {
     // The block at binding 2, where the shader has it at 3; and at 3 as storage.
     for (binding, type_, why) in [(2, abi::enums::buffer_binding_type::UNIFORM, "uses binding 3 of group 0"), (3, abi::enums::buffer_binding_type::STORAGE, "is a uniform buffer")] {
         let (_, layout) = layouts(&mut e, &ram, device, binding, flags::shader_stage::FRAGMENT, type_);
-        assert_eq!(render_pipeline(&mut e, &ram, device, layout), 0);
+        assert_eq!(render_pipeline(&mut e, &ram, device, layout, Fragment::Colour), 0);
         let refused = e.refusals();
         assert!(refused.len() == 1 && refused[0].contains(why), "{refused:?}");
     }
@@ -499,11 +541,66 @@ fn what_a_shader_uses_and_a_layout_lacks_is_said_and_wgsl_is_refused() {
     let desc = ram.put(abi::ShaderModuleDescriptor::default());
     assert_eq!(e.call(&ram, call::DEVICE_CREATE_SHADER_MODULE, &[device, desc]), 0);
     let refused = e.refusals();
-    assert!(refused.len() == 2 && refused.iter().all(|r| r.contains("the console compiles no WGSL")), "{refused:?}");
+    assert!(refused.len() == 2 && refused.iter().all(|r| r.contains("expected SPIR-V 1.6")), "{refused:?}");
+    let mut old = vertex_shader();
+    old[1] = 0x0001_0300;
+    assert_eq!(shader_module(&mut e, &ram, device, &old, abi::enums::s_type::SHADER_SOURCE_SPIRV), 0);
+    assert!(e.refusals()[0].contains("found SPIR-V 1.3"));
     // Each was the device's error too.
     let told = events(&mut e, &ram);
-    assert!(told.len() == 4 && told.iter().all(|t| (t.0, t.1) == (spec::EVENT_ERROR_UNCAPTURED, abi::enums::error_type::VALIDATION)), "{told:?}");
+    assert!(told.len() == 5 && told.iter().all(|t| (t.0, t.1) == (spec::EVENT_ERROR_UNCAPTURED, abi::enums::error_type::VALIDATION)), "{told:?}");
     assert_eq!(e.undeclared_pipelines(), 0);
+    assert!(e.seen.is_empty() && e.pipelines.is_empty() && e.compute_pipelines.is_empty());
+}
+
+#[test]
+fn a_hash_hit_alone_never_authorizes_a_shader() {
+    let ram = Ram::new();
+    let Some((mut e, _, device)) = engine(&ram) else { return };
+    let kind = abi::enums::s_type::SHADER_SOURCE_SPIRV;
+    let mut changed = vertex_shader();
+    let key = source_hash(&words_bytes(&changed));
+    changed[2] ^= 1;
+    assert!(spirv::read(&changed).is_ok());
+    assert_eq!(shader_module(&mut e, &ram, device, &changed, kind), 0);
+    let bytes = words_bytes(&changed);
+    // Place a different declared module under the lookup key.
+    let original = e.shaders.remove(&key).unwrap();
+    e.shaders.insert(source_hash(&bytes), original);
+    assert_eq!(shader_module(&mut e, &ram, device, &changed, kind), 0);
+    assert!(e.prepare_shader(&bytes).is_err());
+    assert_eq!(e.refusals().len(), 2);
+}
+
+#[test]
+fn shared_memory_counts_aggregate_pages_and_refunds_releases() {
+    struct Budget(Arc<Mutex<u64>>);
+    impl SharedBudget for Budget {
+        fn take(&self, pages: u64) -> bool {
+            let mut left = self.0.lock().unwrap();
+            if *left < pages { return false; }
+            *left -= pages;
+            true
+        }
+        fn give(&self, pages: u64) { *self.0.lock().unwrap() += pages; }
+    }
+    let Some((mut e, _, _)) = engine(&Ram::new()) else { return };
+    let remaining = Arc::new(Mutex::new(1));
+    e.shared_budget = Some(Box::new(Budget(remaining.clone())));
+    e.hold(1).unwrap();
+    e.hold(PAGE - 1).unwrap();
+    assert!(e.hold(1).is_err());
+    assert_eq!(e.vram_held(), PAGE);
+    e.give(PAGE - 1);
+    assert_eq!(*remaining.lock().unwrap(), 0);
+    e.give(1);
+    assert_eq!(*remaining.lock().unwrap(), 1);
+    e.set_vram_budget(PAGE - 1);
+    assert!(e.hold(PAGE).is_err());
+    assert_eq!(*remaining.lock().unwrap(), 1);
+    e.hold(32).unwrap();
+    drop(e);
+    assert_eq!(*remaining.lock().unwrap(), 1);
 }
 
 #[test]

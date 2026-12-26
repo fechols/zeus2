@@ -1,0 +1,145 @@
+"""Exercise packed SDK examples on this machine or a cross-build target."""
+
+import argparse
+import json
+import os
+from pathlib import Path
+import subprocess
+import tempfile
+import zipfile
+
+
+def check(ok, message):
+    if not ok:
+        raise RuntimeError(message)
+
+
+def variant(source, destination, changes):
+    # Like an unsigned cart from another packer. Keep valid ZIP checksums.
+    with zipfile.ZipFile(source) as src, zipfile.ZipFile(destination, "w") as dst:
+        for name in src.namelist():
+            dst.writestr(name, changes.get(name, src.read(name)))
+        for name in changes.keys() - set(src.namelist()):
+            dst.writestr(name, changes[name])
+
+
+def exercise(player, carts, root):
+    def run(name, *flags, data="local", failure=None, window=False):
+        report = root / (data + ".json")
+        report.unlink(missing_ok=True)
+        path = name if isinstance(name, Path) else carts / (name + ".zcart")
+        env = os.environ.copy()
+        if window:
+            env.update(SDL_VIDEO_DRIVER="dummy", SDL_RENDER_DRIVER="software", SDL_AUDIO_DRIVER="dummy")
+        result = subprocess.run(
+            [player, path, "--copy" if window else "--headless", "--data", root / data,
+             "--frames", "20", "--report", report, *flags],
+            capture_output=True, timeout=110, env=env,
+        )
+        log = (result.stdout + result.stderr).decode(errors="replace")
+        check(report.exists(), f"{name} produced no report\n{log}")
+        r = json.loads(report.read_text())
+        check(json.loads(result.stdout) == r, log)
+        check(r["exit_status"] == result.returncode, log)
+        if failure:
+            check(result.returncode != 0 and r["end_reason"] == "failure"
+                  and failure in r["error"], log)
+        else:
+            check(result.returncode == 0 and not r["error"] and r["errors"] == 0, log)
+            check(r["startup"]["compile_us"] > 0, log)
+            check(r["ready_ms"] >= 0 and r["play_ms"] >= 0, log)
+            if not window:
+                check(r["frames"] > 0 and r["elapsed_ms"] >= r["play_ms"], log)
+                if "--fixed-step" in flags:
+                    check(r["fixed_step_ms"] == 16.666667, log)
+        return r, log
+
+    for game in ("hello", "input", "compress", "tone", "spin", "texture", "stress"):
+        flags = []
+        if game == "input":
+            flags = ["--test-input"]
+        if game in ("tone", "stress"):
+            flags = ["--seconds", "0.4"]
+        else:
+            flags += ["--fixed-step", "16.666667"]
+        r, log = run(game, *flags)
+        check(r["undeclared_pipelines"] == 0, log)
+        if game in ("spin", "stress", "texture"):
+            image = r["first_image_sha256"]
+            check(image and r["presented"] > 1 and r["image_sha256"], log)
+            if game != "texture":
+                check(image != r["image_sha256"], f"{game} did not animate")
+        if game in ("tone", "stress"):
+            check(r["audio_frames"] > 0 and 0 < r["audio_peak"] <= 1, log)
+        if game == "input":
+            check("effect: pad 0" in log and "pointerdown touch" in log, log)
+        if game == "compress":
+            check("compression: all well" in log, log)
+        if game == "hello":
+            check("frame 1 at 0.0 ms" in log and r["end_reason"] == "game_exit", log)
+        print(f"{game} passed", flush=True)
+
+    cart = carts / "console.zcart"
+    recorded = root / "pipelines.bin"
+    for count in range(2):
+        r, log = run(cart, "--seconds", "0.4", "--record-pipelines", recorded)
+        check(f"saved {count}" in log and f"pagehide {count+1}" in log, log)
+        check("compute ok" in log and r["undeclared_pipelines"] == 1, log)
+        check(r["presented"] == 0 and r["end_reason"] == "seconds", log)
+    # New bytes with the same ID must have private saves. Replaying the
+    # recorded recipe should avoid the first run's late pipeline.
+    with zipfile.ZipFile(cart) as src:
+        manifest = json.loads(src.read("manifest.json"))
+        shader = src.read("answer.spv")
+    manifest["pipelines"] = "pipelines.bin"
+    other = root / "variant.zcart"
+    variant(cart, other, {"manifest.json": json.dumps(manifest),
+                          "pipelines.bin": recorded.read_bytes()})
+    r, log = run(other, "--seconds", "0.4")
+    check("saved 0" in log and r["undeclared_pipelines"] == 0, log)
+    # An unattended watch run must not opt this build into the player's saves.
+    changed = r["sha256"]
+    r, log = run(other, "--watch", "--seconds", "0.4", window=True)
+    check("saved 1" in log and "pagehide 2" in log, log)
+    profile = json.loads((root / "local" / "library.json").read_text())["players"][0]
+    check(profile["versions"][manifest["id"]] != changed, log)
+    check(changed not in profile["approved"], "watch recorded an approval")
+    variant(cart, other, {"answer.spv": shader[:-4]})
+    run(other, failure="answer.spv")
+    variant(cart, other, {"mode": b"u"})
+    run(other, failure="main returned 3")
+    variant(cart, other, {"mode": b"f"})
+    r, log = run(other, "--seconds", "0.4", failure="status 7")
+    check(r["guest_exit_status"] == 7, log)
+    print("WASM32 compute, save isolation and worker failures passed", flush=True)
+
+    # Each window starts with a fresh profile. The save-sharing prompt on a
+    # changed build is exercised separately by check-usability.sh.
+    r, log = run(other, "--seconds", "0.4", failure="status 7", window=True, data="window-failure")
+    check(r["guest_exit_status"] == 7, log)
+    r, log = run(cart, "--seconds", "0.4", window=True, data="window-timed")
+    check(r["elapsed_ms"] >= 400 and r["end_reason"] == "seconds", log)
+    variant(cart, other, {"mode": b"h"})
+    run(other, "--seconds", "0.4", failure="shutdown timed out")
+    library = root / "local" / "library.json"
+    settings = json.loads(library.read_text())
+    profile = settings["players"][0]
+    profile.update(minutes=1, seconds=59)
+    library.write_text(json.dumps(settings))
+    r, log = run(cart, "--seconds", "4")
+    check(r["end_reason"] == "time_limit" and 1000 <= r["play_ms"] < 4000, log)
+    check(json.loads(library.read_text())["players"][0]["seconds"] >= 60, log)
+    run(cart, failure="profile restricted")
+    profile.update(minutes=0, age=0)
+    library.write_text(json.dumps(settings))
+    run(cart, failure="profile restricted")
+    print("Shutdown timeout and family limits passed", flush=True)
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("player", type=Path)
+    parser.add_argument("carts", type=Path)
+    args = parser.parse_args()
+    with tempfile.TemporaryDirectory() as directory:
+        exercise(args.player.resolve(), args.carts, Path(directory))

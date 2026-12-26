@@ -15,6 +15,7 @@ use alloc::vec::Vec;
 
 mod abi;
 pub use abi::*;
+pub mod spirv;
 
 /// The structures as a wasm32 cartridge lays them out (ILP32): a pointer,
 /// an object's handle and a `size_t` are 4 bytes.

@@ -140,6 +140,8 @@ def main():
         options.out.mkdir(exist_ok=True, parents=True)
         shutil.copy2(path, options.out)
         shutil.copy2(ROOT / "LICENSE", options.out)
+        for project in ("spirv-tools", "spirv-headers"):
+            shutil.copy2(ROOT / "vendor" / project / "LICENSE", options.out / (project + "-LICENSE.txt"))
         if not options.cart:
             shutil.copy2(ROOT / "assets/NotoSans-OFL.txt", options.out)
 

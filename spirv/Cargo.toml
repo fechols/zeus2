@@ -1,0 +1,12 @@
+[package]
+name = "zeus-spirv"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+
+[dependencies]
+zeus-gpu-abi = { path = "../gpu-abi" }
+
+[build-dependencies]
+cmake = "0.1"
+cc = "1"

@@ -2,28 +2,15 @@ use anyhow::{Result, bail};
 use std::path::Path;
 
 const USAGE: &str = "usage: zeus-cart new <dir>\n       zeus-cart pack <dir> -o <game.zcart>\n       zeus-cart validate <game.zcart>";
-const MAIN: &str = r#"#include <stdio.h>
-#include <web.h>
-
-static void frame(double milliseconds) {
-    (void)milliseconds;
-    /* Draw here, then ask for the frame after this one. */
-    requestAnimationFrame(frame);
-}
-
-int main(void) {
-    printf("hello\n");
-    requestAnimationFrame(frame);
-    return 0; /* main sets up and returns: the console calls `frame` */
-}
-"#;
+const MAIN: &str = include_str!("starter.c");
 /// A folder to start a game in: its source, and what is packed.
 fn new(dir: &Path) -> Result<()> {
     let name = dir.file_name().and_then(|n| n.to_str()).unwrap_or_default();
     let id: String = name.chars().filter(char::is_ascii_alphanumeric).collect::<String>().to_lowercase();
-    anyhow::ensure!(!id.is_empty(), "the folder's name gives the game its: letters or digits, please");
+    anyhow::ensure!(!id.is_empty() && id.len() <= 116, "use 1 to 116 ASCII letters or digits in the game's folder name");
     anyhow::ensure!(!dir.exists(), "{} is there already", dir.display());
     std::fs::create_dir_all(dir.join("game"))?;
+    std::fs::write(dir.join(".gitignore"), "/.zeus/\n/game/main.wasm\n")?;
     std::fs::write(dir.join("main.c"), MAIN)?;
     let manifest = format!(
         "{{\n  \"version\": 2,\n  \"id\": \"org.example.{id}\",\n  \"title\": {},\n  \"age\": 0,\n  \"entry\": \"main.wasm\"\n}}\n",
@@ -37,16 +24,14 @@ fn new(dir: &Path) -> Result<()> {
 fn main() -> Result<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
-    let file = match args[..] {
+    let (file, m) = match args[..] {
         ["pack", dir, "-o", out] | ["pack", "-o", out, dir] => {
-            zeus_cart::pack(Path::new(dir), Path::new(out))?;
-            out
+            (out, zeus_cart::pack_with_manifest(Path::new(dir), Path::new(out))?)
         }
         ["new", dir] => return new(Path::new(dir)),
-        ["validate", cart] => cart,
+        ["validate", cart] => (cart, zeus_cart::validate(Path::new(cart))?),
         _ => bail!(USAGE),
     };
-    let m = zeus_cart::validate(Path::new(file))?;
     println!("{}  {}  {file}", m.id, m.title);
     Ok(())
 }

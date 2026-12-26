@@ -1,0 +1,6 @@
+[submodule "vendor/spirv-tools"]
+	path = vendor/spirv-tools
+	url = https://github.com/KhronosGroup/SPIRV-Tools
+[submodule "vendor/spirv-headers"]
+	path = vendor/spirv-headers
+	url = https://github.com/KhronosGroup/SPIRV-Headers

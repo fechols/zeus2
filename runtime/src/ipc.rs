@@ -9,6 +9,8 @@ pub struct Launch {
     pub height: u32,
     /// The most linear memory the cart may grow to.
     pub memory_bytes: u64,
+    /// Available physical memory sampled by the broker before compilation.
+    pub available_bytes: u64,
     /// Report every pipeline the cart makes, for its pipeline list.
     pub record_pipelines: bool,
     /// The console draws with the GPU of this id and can open pictures
@@ -54,8 +56,18 @@ pub const QUIT_GRACE_MS: u64 = 2000;
 /// `sizeof(SensorReading)` in `web.h`, and how many `SensorType`s there are.
 pub const SENSOR_BYTES: usize = 32;
 pub const SENSORS: usize = 2;
+/// Sent once after the guest's initialization, before any frame request.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, Default)]
+pub struct Startup {
+    pub compile_us: u64,
+    pub device_us: u64,
+    pub shaders_us: u64,
+    pub pipelines_us: u64,
+    pub init_us: u64,
+}
 #[derive(Serialize, Deserialize, Default)]
 pub struct Output {
+    pub ready: Option<Startup>,
     pub driver: Option<String>,
     /// Pipelines the cart made that its list did not declare.
     pub undeclared_pipelines: u64,

@@ -182,6 +182,8 @@ __attribute__((export_name("__web_frame"))) void __web_frame(double milliseconds
             for (int i = 0; i < LISTENERS; i++)
                 if (listeners[event.type][i]) listeners[event.type][i](&event);
     }
+    /* Pause and pagehide dispatch their events without advancing the game. */
+    if (documentHidden()) return;
     /* A callback asks for the frame after this one, not this one again. */
     FrameRequestCallback now[FRAMES];
     for (int i = 0; i < FRAMES; i++) {

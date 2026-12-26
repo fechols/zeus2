@@ -16,9 +16,9 @@ use std::{
     fs::File,
     io::{self, PipeWriter, Read, Write},
     path::{Path, PathBuf},
-    sync::{Arc, LazyLock,Mutex, atomic::{AtomicU8, Ordering}},
+    sync::{Arc, LazyLock, Mutex, OnceLock, atomic::{AtomicU8, Ordering}},
     thread,
-    time::Duration,
+    time::{Duration, Instant},
 };
 use zeus_cart::Manifest;
 use zeus_runtime::ipc::{self, Frame, Output, Reply, Request};
@@ -126,6 +126,7 @@ pub fn worker() -> Result<()> {
 }
 
 pub struct Session {
+    guest_exit: Arc<OnceLock<u32>>,
     save_thread: Option<thread::JoinHandle<()>>,
     log:Arc<Mutex<String>>,
     process: Process,
@@ -259,6 +260,7 @@ impl Session {
             }
         };
         Ok(Self {
+            guest_exit: Default::default(),
             save_thread:None,
             log:messages,
             process,
@@ -286,8 +288,15 @@ impl Session {
         let (mut req, mut reply) = self.saves.take().context("already playing")?;
         let mut store = crate::saves::Store::open(root)?;
         let progress = self.progress.clone();
+        let guest_exit = self.guest_exit.clone();
         self.save_thread=Some(thread::spawn(move || {
             while let Ok(request) = ipc::read::<Request>(&mut req, ipc::QUOTA + 4096) {
+                if request.op == "exit_status" {
+                    if let Ok(bytes) = request.bytes.try_into() {
+                        let _ = guest_exit.set(u32::from_le_bytes(bytes));
+                    }
+                    continue;
+                }
                 if request.op == "progress" {
                     // Said, not asked: there is no reply.
                     progress.store(request.bytes.first().map_or(0, |p| *p.min(&100)), Ordering::Relaxed);
@@ -341,8 +350,11 @@ impl Session {
             ),
         }
     }
-    pub fn stop(mut self) -> Result<()> {
-        let _ = self.send(&Frame {
+    pub fn ready(&mut self, delay: Duration) -> Result<Option<ipc::Startup>> {
+        self.receive(delay)?.map(|v| v.ready.context("worker did not signal readiness")).transpose()
+    }
+    pub fn stop(mut self) -> (Option<u32>, Result<()>) {
+        let quit = self.send(&Frame {
             hidden: false,
             sensors: vec![],
             quit: true,
@@ -350,17 +362,23 @@ impl Session {
             events: vec![],
             elapsed: 0.,
         });
-        self.wait_for_exit()
+        let status = self.guest_exit.clone();
+        // Prefer the worker's actual failure to a subsequent broken pipe.
+        let result = self.wait_for_exit().and(quit.context("sending the final save event"));
+        drop(self); // Join the broker thread before reading its last message.
+        (status.get().copied(), result)
     }
     fn wait_for_exit(&mut self) -> Result<()> {
         // As long as a game has to save in, once told that it is closing.
-        for _ in 0..ipc::QUIT_GRACE_MS / 5 {
+        let deadline = Instant::now() + Duration::from_millis(ipc::QUIT_GRACE_MS);
+        loop {
             if let Some(code) = self.process.try_wait()? {
-                ensure!(code == 0, "worker exited with {code}");
+                ensure!(code == 0, "worker exited with {code}: {}", self.log.lock().unwrap().trim());
                 return Ok(());
             }
-            thread::sleep(Duration::from_millis(5))
+            let left = deadline.saturating_duration_since(Instant::now());
+            ensure!(!left.is_zero(), "worker shutdown timed out after {} ms", ipc::QUIT_GRACE_MS);
+            thread::sleep(left.min(Duration::from_millis(5)))
         }
-        anyhow::bail!("worker did not stop")
     }
 }

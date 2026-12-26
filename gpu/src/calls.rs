@@ -173,7 +173,8 @@ impl Calls for Engine {
                 };
                 // The surface's memory is the cartridge's too; what it had
                 // is given back first.
-                self.held -= std::mem::take(&mut self.surface_held);
+                let old = std::mem::take(&mut self.surface_held);
+                self.give(old);
                 self.surface.unconfigure();
                 let mut held = self.surface.bytes(config.width, config.height);
                 self.hold(held)?;
@@ -187,7 +188,7 @@ impl Calls for Engine {
                         Err(e) => {
                             eprintln!("zeus2: the surface's pictures are copied, not shared: {e}");
                             self.surface.share = false;
-                            self.held -= held;
+                            self.give(held);
                             held = self.surface.bytes(config.width, config.height);
                             self.hold(held)?;
                         }
@@ -214,7 +215,8 @@ impl Calls for Engine {
             call::SURFACE_UNCONFIGURE => {
                 self.surface(a(0)?)?;
                 self.surface.unconfigure();
-                self.held -= std::mem::take(&mut self.surface_held);
+                let old = std::mem::take(&mut self.surface_held);
+                self.give(old);
                 Ok(0)
             }
             call::SURFACE_GET_CURRENT_TEXTURE => {
@@ -319,18 +321,18 @@ impl Calls for Engine {
                 self.device(a(0)?)?;
                 let desc: abi::ShaderModuleDescriptor = g.get(a(1)?)?;
                 g.string(desc.label)?;
-                let words = match g.chain(desc.next_in_chain)?.as_slice() {
+                let bytes = match g.chain(desc.next_in_chain)?.as_slice() {
                     [(enums::s_type::SHADER_SOURCE_SPIRV, at)] => {
                         let s: abi::ShaderSourceSPIRV = g.get(*at)?;
-                        g.array::<u32>(s.code, s.code_size as u64)?
+                        g.bytes(s.code, s.code_size as usize * 4)?
                     }
-                    _ => return Err("a shader module is SPIR-V 1.6 (one WGPUShaderSourceSPIRV in nextInChain): the console compiles no WGSL".into()),
+                    _ => return Err("expected SPIR-V 1.6 in one WGPUShaderSourceSPIRV in nextInChain. Compile shaders to SPIR-V before packaging".into()),
                 };
                 // One the cartridge carries was read before it started.
-                let hash = source_hash(&words_bytes(&words));
-                if !self.shaders.contains_key(&hash) {
-                    let module = shader::Shader::new(&self.device, words)?;
-                    self.shaders.insert(hash, module);
+                let hash = source_hash(&bytes);
+                if !self.shaders.get(&hash).is_some_and(|s| s.matches(&bytes)) {
+                    zeus_gpu_abi::spirv::header_bytes(&bytes)?;
+                    return Err("shader bytes do not match any declared manifest shader".into());
                 }
                 Ok(self.insert(Object::ShaderModule(hash)))
             }

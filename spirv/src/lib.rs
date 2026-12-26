@@ -5,23 +5,46 @@
 //! (where each one's number is in the words, what it is, which entry points
 //! use it, and the bind group layout entry WebGPU's `layout: auto` gives it).
 //!
-//! Nothing here validates the module: that is the driver's to answer for.
+//! The packer and restricted worker share the same Vulkan validator and profile.
 
-use crate::abi::enums;
-use crate::recipe;
+use zeus_gpu_abi::enums;
+use zeus_gpu_abi::spirv::{self as profile, string};
 use std::collections::{HashMap, HashSet};
 
 type R<T> = Result<T, String>;
 
-/// The SPIR-V capabilities a module may declare: Matrix, Shader,
-/// ClipDistance, ImageCubeArray, SampleRateShading, Sampled1D, Image1D,
-/// SampledCubeArray, StorageImageExtendedFormats, ImageQuery,
-/// DerivativeControl, and GroupNonUniform with its Vote, Arithmetic,
-/// Ballot, Shuffle, ShuffleRelative and Quad operations.
-const CAPABILITIES: [u32; 18] = [0, 1, 32, 34, 35, 43, 44, 45, 49, 50, 51, 61, 62, 63, 64, 65, 66, 68];
-/// The SPIR-V extensions a module may name.
-const EXTENSIONS: [&str; 2] = ["SPV_KHR_storage_buffer_storage_class", "SPV_KHR_non_semantic_info"];
+/// A binding of a bind group layout, as `webgpu.h` numbers it
+/// (`WGPUBindGroupLayoutEntry`).
+#[derive(Clone, Copy, Debug, PartialEq, Default)]
+pub struct Binding {
+    pub binding: u32,
+    pub visibility: u64,
+    pub array_size: u32,
+    /// A buffer's type and whether its offset is dynamic, and its least size.
+    pub buffer: [u32; 2],
+    pub min_size: u64,
+    pub sampler: u32,
+    /// A texture's sample type, view dimension and whether it is multisampled.
+    pub texture: [u32; 3],
+    /// A storage texture's access, format and view dimension.
+    pub storage: [u32; 3],
+}
 
+unsafe extern "C" {
+    fn zeus_spirv_validate(words: *const u32, count: usize, message: *mut u8, room: usize) -> i32;
+}
+
+/// Validate the exact words to be sent to Vulkan, including a remapped layout.
+pub fn validate(words: &[u32]) -> R<()> {
+    let mut diagnostic = [0; 2048];
+    // SAFETY: the shim only borrows these slices for this call.
+    let failed = unsafe { zeus_spirv_validate(words.as_ptr(), words.len(), diagnostic.as_mut_ptr(), diagnostic.len()) };
+    if failed != 0 {
+        let len = diagnostic.iter().position(|&v| v == 0).unwrap_or(diagnostic.len());
+        return Err(format!("Vulkan 1.3 validation failed: {}", String::from_utf8_lossy(&diagnostic[..len])));
+    }
+    Ok(())
+}
 /// What a binding is.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Kind {
@@ -62,7 +85,7 @@ pub struct Bound {
     pub kind: Kind,
     /// Its entry in a layout the shader implies, with no visibility yet;
     /// or why the shader does not say enough for one.
-    pub auto: R<recipe::Binding>,
+    pub auto: R<Binding>,
 }
 
 /// An entry point.
@@ -114,12 +137,6 @@ struct Function {
     calls: Vec<u32>,
 }
 
-/// A literal string's text, from the words it begins at.
-fn string(words: &[u32]) -> String {
-    let bytes: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).take_while(|&b| b != 0).collect();
-    String::from_utf8_lossy(&bytes).to_string()
-}
-
 /// `WGPUTextureFormat` of a SPIR-V image format; 0 for one WebGPU has not.
 fn image_format(format: u32) -> u32 {
     use enums::texture_format as f;
@@ -149,15 +166,11 @@ fn view_dimension(dim: u32, arrayed: u32) -> R<u32> {
 
 /// The module's profile checked, and what the engine needs of it.
 pub fn read(words: &[u32]) -> R<Module> {
-    if words.len() < 5 || words[0] != 0x0723_0203 {
-        return Err("not a SPIR-V module".into());
-    }
-    if words[1] != 0x0001_0600 {
-        return Err(format!("SPIR-V {}.{}: the console's shaders are SPIR-V 1.6", words[1] >> 16 & 0xFF, words[1] >> 8 & 0xFF));
-    }
-
-    if words[4] != 0 {
-        return Err("unsupported SPIR-V schema".into());
+    profile::header(words)?;
+    if let Err(problem) = validate(words) {
+        // Prefer a specific profile diagnostic when both checks reject a module.
+        profile::visit(words, |_, _, _| {})?;
+        return Err(problem);
     }
     let mut set = HashMap::new();
     let mut binding = HashMap::new(); // variable -> (number, where it is)
@@ -174,7 +187,6 @@ pub fn read(words: &[u32]) -> R<Module> {
     let (mut subgroups, mut clip_distance) = (false, false);
     let mut entry_points = Vec::new(); // (model, function, name, interface)
     let mut local_size: HashMap<u32, [u32; 3]> = HashMap::new();
-    let mut local_size_id: HashMap<u32, [u32; 3]> = HashMap::new();
     let mut functions: HashMap<u32, Function> = HashMap::new();
     let mut current: Option<u32> = None;
     // What a load gave (its pointer), an image and a sampler put together,
@@ -185,10 +197,7 @@ pub fn read(words: &[u32]) -> R<Module> {
     // Variables given to a function, which then uses them by another name.
     let mut passed: HashSet<u32> = HashSet::new();
 
-    let mut at = 5;
-    while at < words.len() {
-        let (op, count) = (words[at] & 0xFFFF, (words[at] >> 16) as usize);
-        let inst = words.get(at..at + count).filter(|_| count > 0).ok_or("not a SPIR-V module: an instruction runs past its end")?;
+    profile::visit(words, |at, op, inst| {
         let w = |i: usize| inst.get(i).copied().unwrap_or(0);
         let rest = |i: usize| inst.get(i..).unwrap_or(&[]);
         match op {
@@ -196,26 +205,7 @@ pub fn read(words: &[u32]) -> R<Module> {
             17 => {
                 subgroups |= matches!(w(1), 61..=68);
                 clip_distance |= w(1) == 32;
-                if !CAPABILITIES.contains(&w(1)) {
-                    return Err(format!("it declares the SPIR-V capability {}, which the console's shaders have not", w(1)));
-                }
             }
-            // OpExtension
-            10 => {
-                let name = string(rest(1));
-                if !EXTENSIONS.contains(&name.as_str()) {
-                    return Err(format!("it names the SPIR-V extension {name}, which the console's shaders have not"));
-                }
-            }
-            // OpExtInstImport
-            11 => {
-                let name = string(rest(2));
-                if name != "GLSL.std.450" && !name.starts_with("NonSemantic.") {
-                    return Err(format!("it imports the instructions {name}, which the console's shaders have not"));
-                }
-            }
-            // OpMemoryModel: Logical, GLSL450
-            14 if (w(1), w(2)) != (0, 1) => return Err("its memory model is not the logical one of GLSL (Logical GLSL450)".into()),
             // OpEntryPoint: the name's words end with the one that has a zero byte.
             15 => {
                 let name_words = rest(3).iter().position(|w| w.to_le_bytes().contains(&0)).map_or(rest(3).len(), |i| i + 1);
@@ -223,8 +213,6 @@ pub fn read(words: &[u32]) -> R<Module> {
             }
             // OpExecutionMode: LocalSize
             16 if w(2) == 17 => drop(local_size.insert(w(1), [w(3), w(4), w(5)])),
-            // OpExecutionModeId: LocalSizeId
-            331 if w(2) == 38 => drop(local_size_id.insert(w(1), [w(3), w(4), w(5)])),
             // OpDecorate
             71 => match w(2) {
                 2 => drop(block.insert(w(1))),
@@ -289,8 +277,7 @@ pub fn read(words: &[u32]) -> R<Module> {
                 _ => {}
             }
         }
-        at += count;
-    }
+    })?;
 
     // The textures and samplers sampled against a depth.
     let mut depth = HashSet::new();
@@ -311,7 +298,7 @@ pub fn read(words: &[u32]) -> R<Module> {
         let group = set.get(&id).copied().unwrap_or(0);
         let ty = pointee(pointer).and_then(|t| types.get(&t).cloned().map(|ty| (t, ty)));
         let what = format!("binding {number} of group {group}");
-        let mut entry = recipe::Binding { binding: number, ..Default::default() };
+        let mut entry = Binding { binding: number, ..Default::default() };
         let mut auto = Ok(());
         let read_only = |t: u32| {
             no_write.contains(&id)
@@ -440,8 +427,6 @@ pub fn read(words: &[u32]) -> R<Module> {
         if stage == Stage::Compute {
             if let Some(size) = local_size.get(&function) {
                 workgroup_size = *size;
-            } else if let Some(ids) = local_size_id.get(&function) {
-                workgroup_size = ids.map(|id| constants.get(&id).copied().unwrap_or(1));
             }
             // A WorkgroupSize built-in, where there is one, is the size.
             for (id, parts) in &composites {
@@ -458,5 +443,6 @@ pub fn read(words: &[u32]) -> R<Module> {
         let immediates = variables.iter().any(|&(id, _, class)| class == 9 && uses.contains(&id));
         entries.push(Entry { stage, name, inputs, workgroup_size, workgroup_bytes, uses, immediates });
     }
+    if entries.is_empty() { return Err("expected a shader entry point".into()); }
     Ok(Module { bound, entries, subgroups, clip_distance })
 }

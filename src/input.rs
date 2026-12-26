@@ -18,6 +18,7 @@ const KEYUP: u32 = 2;
 const POINTERDOWN: u32 = 3;
 const POINTERMOVE: u32 = 4;
 const POINTERUP: u32 = 5;
+const POINTERCANCEL: u32 = 6;
 const WHEEL: u32 = 7;
 const GAMEPADCONNECTED: u32 = 8;
 const GAMEPADDISCONNECTED: u32 = 9;
@@ -79,6 +80,56 @@ pub struct View {
     pub width: f32,
     pub height: f32,
 }
+/// Track only events actually handed to this game. A release while the
+/// console menu owns the devices will never reach the game on its own.
+#[derive(Default)]
+pub struct Pressed {
+    held: std::collections::BTreeMap<(u32, u8), [u8; EVENT_BYTES]>,
+    releases: Vec<u8>,
+}
+impl Pressed {
+    pub fn cancel(&mut self) {
+        for mut record in std::mem::take(&mut self.held).into_values() {
+            record[4..8].fill(0); // modifiers
+            if record[0] == KEYDOWN as u8 {
+                record[0] = KEYUP as u8;
+                record[12] = 0; // repeat
+            } else {
+                record[0] = POINTERCANCEL as u8;
+                record[14] = u8::MAX; // button = -1
+                record[15..20].fill(0); // buttons and pressure
+                record[28..36].fill(0); // movement
+            }
+            self.releases.extend(record);
+        }
+    }
+    pub fn deliver(&mut self, events: Vec<u8>) -> Vec<u8> {
+        for r in events.chunks_exact(EVENT_BYTES) {
+            let id = u32::from_le_bytes(r[8..12].try_into().unwrap());
+            let pointer = (id, r[12]);
+            let key = (id, u8::MAX);
+            match u32::from_le_bytes(r[..4].try_into().unwrap()) {
+                KEYDOWN => { self.held.insert(key, r.try_into().unwrap()); }
+                KEYUP => { self.held.remove(&key); }
+                POINTERDOWN => { self.held.insert(pointer, r.try_into().unwrap()); }
+                POINTERCANCEL => { self.held.remove(&pointer); }
+                POINTERUP if r[15] == 0 => { self.held.remove(&pointer); }
+                POINTERMOVE | POINTERUP => {
+                    if let Some(old) = self.held.get_mut(&pointer) {
+                        old.copy_from_slice(r);
+                    }
+                }
+                _ => {}
+            }
+        }
+        if self.releases.is_empty() {
+            return events;
+        }
+        let mut all = std::mem::take(&mut self.releases);
+        all.extend(events);
+        all
+    }
+}
 pub struct Input {
     pub deadzone: u8,
     subsystem: sdl3::GamepadSubsystem,
@@ -92,6 +143,9 @@ pub struct Input {
     pub lost: bool,
 }
 impl Input {
+    pub fn has_gamepad(&self) -> bool {
+        self.pads.iter().any(Option::is_some)
+    }
     pub fn new(sdl: &sdl3::Sdl) -> Result<Self> {
         let mut input = Self {
             deadzone: 10,
@@ -148,11 +202,30 @@ impl Input {
         let _ = p.device.set_rumble_triggers(power(e.left), power(e.right), ms);
     }
     pub fn silence(&mut self) {
+        self.stop_vibration();
+        self.reset_controls();
+    }
+    pub fn stop_vibration(&mut self) {
         for p in self.pads.iter_mut().flatten() {
             let _ = p.device.set_rumble(0, 0, 0);
             let _ = p.device.set_rumble_triggers(0, 0, 0);
         }
+    }
+    /// Inputs the menu used must not reappear in a game as held modifiers
+    /// or a mouse drag, even if focus was lost before the release arrived.
+    pub fn reset_controls(&mut self) {
         self.events.clear();
+        self.buttons = 0;
+        self.mods = 0;
+        self.fingers.clear();
+    }
+    pub fn enter_game(&mut self) {
+        self.reset_controls();
+        for index in 0..self.pads.len() {
+            if self.pads[index].is_some() {
+                self.push(GAMEPADCONNECTED, |b| b[..4].copy_from_slice(&(index as i32).to_le_bytes()));
+            }
+        }
     }
     /// A `SensorReading` for each sensor in `wanted` (a bit for each
     /// `SensorType`), from the first controller that has it. A sensor
@@ -243,6 +316,9 @@ impl Input {
     }
     #[allow(clippy::too_many_arguments)]
     fn pointer(&mut self, ty: u32, id: i32, kind: u8, button: i8, pressure: f32, at: (f32, f32), moved: Option<(f32, f32)>, v: View) {
+        if v.scale <= 0. {
+            return;
+        }
         let (x, y) = ((at.0 - v.x) / v.scale, (at.1 - v.y) / v.scale);
         let slot = usize::from(kind != MOUSE);
         // A pointer that has just come down has not moved yet.
@@ -409,7 +485,7 @@ impl Script {
     }
     /// What frame `n` sends: gamepads, events, and readings of the sensors
     /// in `wanted`.
-    pub fn frame(&mut self, n: u32, wanted: u8) -> (Vec<u8>, Vec<u8>, Vec<u8>) {
+    pub fn frame(&mut self, n: u32, wanted: u8, elapsed_ms: f64) -> (Vec<u8>, Vec<u8>, Vec<u8>) {
         use sdl3::{keyboard::*, mouse::MouseButton};
         let view = View { x: 100., y: 0., scale: 2., width: 640., height: 360. };
         let key = |down: bool, scancode, keycode, keymod| {
@@ -428,8 +504,8 @@ impl Script {
                 }
             }
             self.pump.pump_events();
-            let sensors = self.input.sensors(wanted, f64::from(n));
-            return (self.input.gamepads(f64::from(n)), self.input.events(), sensors);
+            let sensors = self.input.sensors(wanted, elapsed_ms);
+            return (self.input.gamepads(elapsed_ms), self.input.events(), sensors);
         }
         let events = match n {
             1 => vec![key(true, Scancode::A, Keycode::A, Mod::NOMOD), key(false, Scancode::A, Keycode::A, Mod::NOMOD), key(true, Scancode::Up, Keycode::Up, Mod::LSHIFTMOD)],
@@ -460,8 +536,8 @@ impl Script {
         for e in &events {
             self.input.event(e, view)
         }
-        let sensors = self.input.sensors(wanted, f64::from(n));
-        (self.input.gamepads(f64::from(n)), self.input.events(), sensors)
+        let sensors = self.input.sensors(wanted, elapsed_ms);
+        (self.input.gamepads(elapsed_ms), self.input.events(), sensors)
     }
 }
 /// What each writing-system key types with the keyboard's layout now, for
@@ -479,6 +555,24 @@ pub fn layout() -> Vec<(u32, char)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn pause_releases_only_held_devices_once() {
+        let mut held = Pressed::default();
+        let event = |ty: u32, id: u8| {
+            let mut r = [0; EVENT_BYTES];
+            r[..4].copy_from_slice(&ty.to_le_bytes());
+            r[8] = id;
+            r
+        };
+        held.deliver([event(KEYDOWN, 4), event(KEYDOWN, 5), event(KEYUP, 5),
+                      event(POINTERDOWN, 1), event(POINTERMOVE, 1)].concat());
+        held.cancel();
+        let mut cancel = event(POINTERCANCEL, 1);
+        cancel[14] = u8::MAX;
+        assert_eq!(held.deliver(vec![]), [cancel, event(KEYUP, 4)].concat());
+        held.cancel();
+        assert!(held.deliver(vec![]).is_empty());
+    }
     #[test]
     fn standard_layout() {
         assert_eq!(stick(-0.1, 10), 0.);

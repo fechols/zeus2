@@ -47,6 +47,7 @@ pub(crate) fn import(ns: &str, name: &str) -> Option<Host> {
         ("wasi_snapshot_preview1", "fd_write") => fd_write,
         ("wasi_snapshot_preview1", "random_get") => random,
         ("wasi_snapshot_preview1", "proc_exit") => |c, a| {
+            c.data.report_exit(a[0] as u32);
             if a[0] as u32 != 0 {
                 c.data.fault.lock().unwrap().get_or_insert(format!("the game exited with status {}", a[0] as u32));
             }
@@ -258,6 +259,9 @@ fn file_read(c: &mut Call<'_>, a: &[u64]) -> Result<u64> {
 }
 /// `createWritable`, `write` and `close` in one: (path, length, from, size).
 fn file_write(c: &mut Call<'_>, a: &[u64]) -> Result<u64> {
+    if a[3] > ipc::QUOTA as u64 {
+        return Ok(0);
+    }
     let data = bytes(c, a[2], a[3])?;
     Ok(store(c, "write", text(c, a[0], a[1])?, data).is_ok() as u64)
 }
@@ -336,8 +340,21 @@ fn sensor_read(c: &mut Call<'_>, a: &[u64]) -> Result<u64> {
 /// number of its own, so one after the player put the keyboard away is new.
 fn keyboard(c: &mut Call<'_>, a: &[u64]) -> Result<u64> {
     let shows = &c.data.keyboard;
-    shows.store(if a[0] == 0 { 0 } else { (shows.load(Relaxed) & !1).wrapping_add(3) }, Relaxed);
+    shows.update(Relaxed, Relaxed, |old| keyboard_request(old, a[0] != 0));
     Ok(0)
+}
+// Even generations are hidden. Keep the counter when hiding so a dismissed
+// keyboard can never suppress the next request to show it.
+fn keyboard_request(old: u32, show: bool) -> u32 {
+    if show { (old & !1).wrapping_add(3) } else { old & !1 }
+}
+#[test]
+fn show_after_hide_has_a_new_generation() {
+    let first = keyboard_request(0, true);
+    let hidden = keyboard_request(first, false);
+    assert_eq!(hidden & 1, 0);
+    assert_ne!(keyboard_request(hidden, true), first);
+    assert_ne!(keyboard_request(first, true), first);
 }
 /// Every `webgpu.h` function: (its number, its arguments, how many).
 fn wgpu(c: &mut Call<'_>, a: &[u64]) -> Result<u64> {

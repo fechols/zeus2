@@ -9,8 +9,13 @@ use std::{
 };
 use zeus_cart::Manifest;
 
+// Only libraries written before permanent slots lack both fields.
+fn missing_slot() -> u64 { u64::MAX }
+
 #[derive(Serialize, Deserialize)]
 pub struct Profile {
+    #[serde(default = "missing_slot")]
+    pub slot: u64,
     pub name: String,
     pub age: u8,
     pub minutes: u32,
@@ -29,8 +34,9 @@ fn day() -> String {
         .to_string()
 }
 impl Profile {
-    pub fn new(name: String) -> Self {
+    fn new(slot: u64, name: String) -> Self {
         Self {
+            slot,
             name,
             age: 18,
             minutes: 0,
@@ -85,6 +91,8 @@ impl Profile {
 #[derive(Serialize, Deserialize)]
 pub struct Settings {
     #[serde(default)]
+    next_slot: u64,
+    #[serde(default)]
     pub console: Console,
     pub locale: String,
     pub players: Vec<Profile>,
@@ -99,6 +107,8 @@ pub struct Console {
     pub resolution: usize,
     pub volume: u8,
     pub mute: bool,
+    pub mono: bool,
+    pub vibration: bool,
     pub fps: u16,
     pub stats: bool,
     pub deadzone: u8,
@@ -112,6 +122,8 @@ impl Default for Console {
             resolution: 2,
             volume: 80,
             mute: false,
+            mono: false,
+            vibration: true,
             fps: 60,
             stats: false,
             deadzone: 10,
@@ -121,9 +133,28 @@ impl Default for Console {
     }
 }
 impl Settings {
+    /// Charge only whole seconds of active play. A slow frame can skip a
+    /// checkpoint boundary. Always persist the final partial interval.
+    pub fn account(&mut self, root: &Path, seconds: u64, charged: &mut u64, finish: bool) -> Result<()> {
+        let old = *charged;
+        if seconds > old {
+            let p = self.active();
+            p.reset_day();
+            p.seconds = p.seconds.saturating_add(seconds - old);
+            *charged = seconds;
+        }
+        if finish || seconds / 10 > old / 10 {
+            self.save(root)?;
+        }
+        Ok(())
+    }
+
     pub fn launch_options(&self) -> zeus_runtime::ipc::Launch {
         let (width, height) = RESOLUTIONS[self.console.resolution];
+        let mut system = sysinfo::System::new();
+        system.refresh_memory();
         zeus_runtime::ipc::Launch {
+            available_bytes: system.available_memory(),
             locale: self.locale.clone(),
             width,
             height,
@@ -139,7 +170,8 @@ impl Settings {
             return Ok(Self {
                 console: Console::default(),
                 locale: "en".into(),
-                players: vec![Profile::new("Player 1".into())],
+                next_slot: 1,
+                players: vec![Profile::new(0, "Player 1".into())],
                 current: 0,
                 pin: None,
             });
@@ -159,7 +191,17 @@ impl Settings {
             data.current < data.players.len() && data.players.len() <= 16,
             "invalid profile"
         );
+        let legacy = data.next_slot == 0 && data.players.iter().all(|p| p.slot == missing_slot());
+        if legacy {
+            // An existing directory or removable backup stays at its old number.
+            for (index, p) in data.players.iter_mut().enumerate() {
+                p.slot = index as u64;
+            }
+            data.next_slot = data.players.len() as u64;
+        }
+        let mut slots = BTreeSet::new();
         for p in &mut data.players {
+            ensure!(p.slot < data.next_slot && slots.insert(p.slot), "invalid or duplicate profile slot");
             ensure!(
                 p.approved
                     .values()
@@ -169,7 +211,23 @@ impl Settings {
             );
             p.reset_day()
         }
+        if legacy { data.save(root)?; }
         Ok(data)
+    }
+    pub fn add_player(&mut self, name: String) -> Result<()> {
+        ensure!(self.players.len() < 16, "16 profiles maximum");
+        let slot = self.next_slot;
+        self.next_slot = slot.checked_add(1).context("profile numbers exhausted")?;
+        self.current = self.players.len();
+        self.players.push(Profile::new(slot, name));
+        Ok(())
+    }
+    pub fn remove_player(&mut self, confirmed_slot: u64) {
+        if self.players.len() > 1 && self.player().slot == confirmed_slot {
+            // The unused slot stays on disk and is never assigned again.
+            self.players.remove(self.current);
+            self.current = self.current.min(self.players.len() - 1);
+        }
     }
     pub fn save(&self, root: &Path) -> Result<()> {
         let mut out = tempfile::NamedTempFile::new_in(root)?;
@@ -186,8 +244,19 @@ impl Settings {
     }
     pub fn store(&self, root: &Path, digest: &str) -> PathBuf {
         root.join("saves")
-            .join(self.current.to_string())
+            .join(self.player().slot.to_string())
             .join(self.player().key(digest))
+    }
+    /// Development builds can share progress by id only in a separate
+    /// store. They never acquire approval to see this player's regular saves.
+    pub fn play_store(&self, root: &Path, digest: &str, id: &str, dev_saves: bool) -> PathBuf {
+        if !dev_saves {
+            return self.store(root, digest);
+        }
+        use sha2::{Digest, Sha256};
+        root.join("dev-saves")
+            .join(self.player().slot.to_string())
+            .join(hex::encode(Sha256::digest(id.as_bytes())))
     }
     pub fn locked(&self) -> bool {
         self.pin.is_some()
@@ -238,12 +307,25 @@ pub struct Item {
     pub digest: String,
     pub cover: Option<crate::sandbox::Cover>,
 }
-pub fn scan(roots: &[PathBuf], prior: Vec<Item>) -> Vec<Item> {
+#[derive(Default)]
+pub struct Scan {
+    pub items: Vec<Item>,
+    pub problems: Vec<String>,
+}
+pub fn scan(roots: &[PathBuf], prior: Vec<Item>) -> Scan {
     let mut paths = BTreeSet::new();
+    let mut problems = Vec::new();
     for root in roots {
         // The folder itself and the folders in it: no deeper.
+        let entries = match fs::read_dir(root) {
+            Ok(entries) => entries,
+            Err(e) => {
+                problems.push(format!("{} — {e}", root.display()));
+                continue;
+            }
+        };
         let list = |dir: &Path| fs::read_dir(dir).into_iter().flatten().flatten().map(|e| e.path());
-        for path in list(root).flat_map(|p| if p.is_dir() { list(&p).collect() } else { vec![p] }) {
+        for path in entries.flatten().map(|e| e.path()).flat_map(|p| if p.is_dir() { list(&p).collect() } else { vec![p] }) {
             if path.is_file() && path.extension().is_some_and(|s| s.eq_ignore_ascii_case("zcart")) {
                 paths.insert(path);
             }
@@ -284,11 +366,14 @@ pub fn scan(roots: &[PathBuf], prior: Vec<Item>) -> Vec<Item> {
                     true
                 }),
             }),
-            Err(e) => eprintln!("{}: {e:#}", path.display()),
+            Err(e) => {
+                eprintln!("{}: {e:#}", path.display());
+                problems.push(format!("{} — {e}", path.file_name().unwrap_or_default().to_string_lossy()));
+            }
         }
     }
     items.sort_by_key(|i| i.meta.title.to_lowercase());
-    items
+    Scan { items, problems }
 }
 /// The shelf as it was last seen, kept from run to run: a cartridge whose
 /// file has not changed is not opened again just to be listed. (Its cover
@@ -373,8 +458,69 @@ pub fn copy_save(src: &Path, dst: &Path) -> Result<()> {
 mod tests {
     use super::*;
     #[test]
+    fn migrating_and_retiring_a_player_never_moves_or_reuses_saves() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let root = dir.path();
+        let file = root.join("library.json");
+        let mut s = Settings::load(root)?;
+        s.add_player("second".into())?;
+        let retired = s.store(root, "file");
+        fs::create_dir_all(retired.parent().unwrap())?;
+        fs::write(&retired, b"second")?;
+        s.add_player("third".into())?;
+        let third = s.store(root, "file");
+        let mut old = serde_json::to_value(s)?;
+        old.as_object_mut().unwrap().remove("next_slot");
+        for p in old["players"].as_array_mut().unwrap() {
+            p.as_object_mut().unwrap().remove("slot");
+        }
+        fs::write(&file, serde_json::to_vec(&old)?)?;
+        let mut s = Settings::load(root)?;
+        assert_eq!(s.store(root, "file"), third);
+        s.current = 1;
+        s.remove_player(s.player().slot);
+        assert_eq!(s.store(root, "file"), third);
+        s.save(root)?;
+        let mut s = Settings::load(root)?;
+        s.add_player("fourth".into())?;
+        assert_eq!(s.player().slot, 3);
+        assert_eq!(fs::read(retired)?, b"second");
+        s.active().slot = 0;
+        s.save(root)?;
+        assert!(Settings::load(root).is_err());
+        Ok(())
+    }
+    #[test]
+    fn time_checkpoints_survive_slow_frames_and_final_flush() -> Result<()> {
+        let folder = tempfile::tempdir()?;
+        let root = folder.path();
+        let mut s = Settings::load(root)?;
+        s.active().minutes = 1;
+        s.active().seconds = 48;
+        s.save(root)?;
+        let mut charged = 0;
+        s.account(root, 9, &mut charged, false)?;
+        assert_eq!(Settings::load(root)?.player().seconds, 48);
+        s.account(root, 11, &mut charged, false)?;
+        assert_eq!(Settings::load(root)?.player().seconds, 59);
+        s.account(root, 11, &mut charged, false)?;
+        assert!(!s.player().expired());
+        s.account(root, 12, &mut charged, true)?;
+        assert!(Settings::load(root)?.player().expired());
+        Ok(())
+    }
+
+    #[test]
+    fn a_missing_folder_is_different_from_an_empty_folder() {
+        let d = tempfile::tempdir().unwrap();
+        let result = scan(&[d.path().into(), d.path().join("missing")], vec![]);
+        assert!(result.items.is_empty());
+        assert_eq!(result.problems.len(), 1);
+        assert!(result.problems[0].contains("missing"));
+    }
+    #[test]
     fn version_approval() {
-        let mut p = Profile::new("Example".into());
+        let mut p = Profile::new(0, "Example".into());
         p.launch("a", "first", false);
         assert!(p.changed("a", "other"));
         assert_eq!(p.key("other"), "other");
@@ -395,8 +541,58 @@ mod tests {
         let mut s = Settings::load(d.path()).unwrap();
         assert!(!s.verify("1111") && s.verify("3725"));
         let path = s.store(d.path(), "game");
-        s.players.push(Profile::new("Other".into()));
-        s.current = 1;
+        s.add_player("Other".into()).unwrap();
         assert_ne!(path, s.store(d.path(), "game"));
+    }
+    #[test]
+    fn legacy_slots_survive_removal_and_restart() {
+        let d = tempfile::tempdir().unwrap();
+        let mut s = Settings::load(d.path()).unwrap();
+        s.add_player("Two".into()).unwrap();
+        let mut old = serde_json::to_value(&s).unwrap();
+        old.as_object_mut().unwrap().remove("next_slot");
+        for p in old["players"].as_array_mut().unwrap() {
+            p.as_object_mut().unwrap().remove("slot");
+        }
+        fs::write(d.path().join("library.json"), old.to_string()).unwrap();
+        let mut s = Settings::load(d.path()).unwrap();
+        let path = s.store(d.path(), "save");
+        assert_eq!(path, d.path().join("saves/1/save"));
+        s.current = 0;
+        s.remove_player(1);
+        assert_eq!(s.players.len(), 2);
+        s.remove_player(0);
+        s.save(d.path()).unwrap();
+        let mut s = Settings::load(d.path()).unwrap();
+        assert_eq!(s.store(d.path(), "save"), path);
+        s.add_player("Three".into()).unwrap();
+        assert_eq!(s.player().slot, 2);
+        s.remove_player(2);
+        s.add_player("Four".into()).unwrap();
+        assert_eq!(s.player().slot, 3);
+    }
+    #[test]
+    fn accessibility_settings_follow_the_console() {
+        let old: Console = serde_json::from_str(r#"{"volume":55}"#).unwrap();
+        assert_eq!((old.mono, old.vibration, old.volume), (false, true, 55));
+        let d = tempfile::tempdir().unwrap();
+        let mut s = Settings::load(d.path()).unwrap();
+        s.console.mono = true;
+        s.console.vibration = false;
+        s.add_player("Two".into()).unwrap();
+        s.save(d.path()).unwrap();
+        let s = Settings::load(d.path()).unwrap();
+        assert!(s.console.mono && !s.console.vibration);
+    }
+    #[test]
+    fn dev_saves_are_isolated_by_player_and_id() {
+        let d = tempfile::tempdir().unwrap();
+        let mut s = Settings::load(d.path()).unwrap();
+        let dev = s.play_store(d.path(), "a", "game", true);
+        assert_eq!(dev, s.play_store(d.path(), "b", "game", true));
+        assert_ne!(dev, s.play_store(d.path(), "a", "game", false));
+        assert_ne!(dev, s.play_store(d.path(), "a", "other", true));
+        s.add_player("Two".into()).unwrap();
+        assert_ne!(dev, s.play_store(d.path(), "a", "game", true));
     }
 }

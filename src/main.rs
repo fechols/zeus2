@@ -18,7 +18,8 @@ use zeus_runtime::ipc::Frame;
 
 const USAGE: &str = "usage: zeus2 [game.zcart] [--games DIR]... [--data DIR]
        zeus2 <game.zcart> [--watch] [--fullscreen] [--copy] [--seconds N] [--report FILE.json]
-       zeus2 <game.zcart> --headless [--frames N] [--timeout SECONDS]
+       zeus2 <game.zcart> [--watch | --headless] --data DIR --dev-saves
+       zeus2 <game.zcart> --headless [--frames N [--fixed-step MS] | --seconds N] [--timeout SECONDS]
                [--screenshot FILE.png] [--report FILE.json] [--record-pipelines FILE]
                [--input FRAME:BUTTON+BUTTON,...]   as 60:a,90:,120:right+a";
 
@@ -31,6 +32,8 @@ struct Options {
     fullscreen: bool,
     copy: bool,
     seconds: Option<f64>,
+    fixed_step: Option<f64>,
+    dev_saves: bool,
     screenshot: Option<PathBuf>,
     report: Option<PathBuf>,
     data: Option<PathBuf>,
@@ -53,6 +56,8 @@ fn options() -> Result<Options> {
             Some("--fullscreen") => o.fullscreen = true,
             Some("--copy") => o.copy = true,
             Some("--watch") => o.watch = true,
+            Some("--dev-saves") => o.dev_saves = true,
+            Some("--fixed-step") => o.fixed_step = Some(value()?.to_str().context(USAGE)?.parse()?),
             Some("--seconds") => o.seconds = Some(value()?.to_str().context(USAGE)?.parse()?),
             Some("--frames") => o.frames = value()?.to_str().context(USAGE)?.parse()?,
             Some("--timeout") => o.timeout = Some(value()?.to_str().context(USAGE)?.parse()?),
@@ -67,6 +72,12 @@ fn options() -> Result<Options> {
         }
     }
     ensure!(o.frames > 0, "--frames must be positive");
+    ensure!(o.seconds.is_none_or(|s| s > 0. && Duration::try_from_secs_f64(s).is_ok()), "--seconds must be positive and finite");
+    ensure!(!o.dev_saves || o.cart.is_some() && o.data.is_some(), "--dev-saves requires a cartridge and --data DIR");
+    if let Some(ms) = o.fixed_step {
+        ensure!(o.headless && o.seconds.is_none(), "--fixed-step needs --headless and a frame count instead of --seconds");
+        ensure!(ms > 0. && (ms * f64::from(o.frames)).is_finite(), "--fixed-step must be positive and finite");
+    }
     Ok(o)
 }
 /// Where the library and the saves are, unless `--data` says.
@@ -84,6 +95,29 @@ fn main() -> Result<()> {
         return sandbox::worker();
     }
     let opts = options()?;
+    let path = opts.report.clone();
+    let print = opts.headless || path.is_some();
+    let mut report = serde_json::json!({});
+    let result = execute(opts, &mut report);
+    if print {
+        let error = result.as_ref().err().map(|e| format!("{e:#}")).or_else(|| report["error"].as_str().map(String::from));
+        report["exit_status"] = i32::from(result.is_err()).into();
+        report["error"] = error.into();
+        if result.is_err() {
+            report["end_reason"] = "failure".into();
+        } else if report["end_reason"].is_null() {
+            report["end_reason"] = "quit".into();
+        }
+        let data = serde_json::to_string_pretty(&report)?;
+        println!("{data}");
+        if let Some(path) = path {
+            std::fs::write(path, data)?;
+        }
+    }
+    result
+}
+
+fn execute(opts: Options, report: &mut serde_json::Value) -> Result<()> {
     let root = match &opts.data {
         Some(p) => p.clone(),
         None => data_dir()?,
@@ -91,10 +125,10 @@ fn main() -> Result<()> {
     std::fs::create_dir_all(&root)?;
     let settings = library::Settings::load(&root)?;
     if opts.headless {
-        return headless(opts, root, settings);
+        return headless(opts, root, settings, report);
     }
-    let bench = shell::Bench { copy: opts.copy, fullscreen: opts.fullscreen, seconds: opts.seconds, report: opts.report, watch: opts.watch };
-    shell::run(opts.cart, opts.games, opts.shell_script, root, settings, bench)
+    let bench = shell::Bench { copy: opts.copy, fullscreen: opts.fullscreen, seconds: opts.seconds, collect: opts.report.is_some(), watch: opts.watch, dev_saves: opts.dev_saves };
+    shell::run(opts.cart, opts.games, opts.shell_script, root, settings, bench, report)
 }
 /// The `n`th percentile of sorted `v`, or 0 of none.
 fn percentile(v: &[u64], n: usize) -> u64 {
@@ -102,82 +136,131 @@ fn percentile(v: &[u64], n: usize) -> u64 {
 }
 
 /// Play a cartridge with no window, pad or sound device, and say what it did.
-fn headless(opts: Options, root: PathBuf, mut settings: library::Settings) -> Result<()> {
+fn headless(opts: Options, root: PathBuf, mut settings: library::Settings, report: &mut serde_json::Value) -> Result<()> {
     let path = opts.cart.context(USAGE)?;
+    let mut devices = match &opts.input {
+        Some(plan) => Some(input::Script::planned(plan)?),
+        None if opts.test_input => Some(input::Script::new()?),
+        None => None,
+    };
     let mut player = sandbox::Session::open(&path)?;
     let digest = player.digest.clone();
     let title = player.manifest.title.clone();
     ensure!(settings.player().can_play(&player.manifest), "profile restricted");
-    settings.active().launch(&player.manifest.id, &digest, false);
-    settings.save(&root)?;
+    if !opts.dev_saves && !settings.player().changed(&player.manifest.id, &digest) {
+        settings.active().launch(&player.manifest.id, &digest, false);
+        settings.save(&root)?;
+    }
     let mut launch = settings.launch_options();
     launch.record_pipelines = opts.record_pipelines.is_some();
     if opts.test_input {
         // The scripted keyboard is French: its Q key types "a".
         launch.layout = vec![(20, 'a')]
     }
-    player.start(settings.store(&root, &digest), launch)?;
+    let store = settings.play_store(&root, &digest, &player.manifest.id, opts.dev_saves);
+    player.start(store, launch)?;
     let mut pipelines = vec![];
-    let start = Instant::now();
+    let loading = Instant::now();
     let (mut frames, mut presented, mut samples, mut startup_ms) = (0, 0, 0, 0);
-    let (mut first_image, mut image, mut picture) = (None, None, None);
+    let (mut first_image, mut picture) = (None, None);
     let (mut timing, mut readback) = (Vec::new(), Vec::new());
     let (mut driver, mut undeclared, mut errors, mut peak) = (None, 0, 0, 0f32);
-    let mut devices = match &opts.input {
-        Some(plan) => Some(input::Script::planned(plan)?),
-        None if opts.test_input => Some(input::Script::new()?),
-        None => None,
-    };
     let mut wanted = 0;
     // `--seconds N` plays that long at 60 frames a second in place of
     // `--frames`: what a game that loads as it goes needs to be recorded.
     let paced = opts.seconds.map(Duration::from_secs_f64);
-    for _ in 0..if paced.is_some() { u32::MAX } else { opts.frames } {
-        let tick = Instant::now();
-        let (gamepads, events, sensors) = devices.as_mut().map(|d| d.frame(frames, wanted)).unwrap_or_default();
-        player.send(&Frame {
-            hidden: false,
-            elapsed: if frames == 0 { 0. } else { start.elapsed().as_secs_f64() * 1000. },
-            gamepads,
-            events,
-            sensors,
-            quit: false,
-        })?;
-        let wait = opts.timeout.unwrap_or(if presented == 0 { 90 } else { 30 });
-        let out = player.receive(Duration::from_secs(wait))?.context("frame timed out")?;
-        frames += 1;
-        undeclared = out.undeclared_pipelines;
-        errors = out.errors;
-        wanted = out.sensors;
-        if !out.pipelines.is_empty() {
-            pipelines = out.pipelines
-        }
-        driver = driver.or(out.driver);
-        if !out.rgba.is_empty() {
-            if presented == 0 {
-                startup_ms = start.elapsed().as_millis()
-            } else {
-                timing.push(tick.elapsed().as_micros() as u64);
-                readback.push(out.readback_us);
+    let mut charged = 0;
+    let mut reason = "frames";
+    let mut startup = None;
+    let mut start = None;
+    let play = (|| -> Result<()> {
+        startup = Some(player.ready(Duration::from_secs(opts.timeout.unwrap_or(90)))?.context("startup timed out")?);
+        let start = *start.insert(Instant::now());
+        for _ in 0..if paced.is_some() { u32::MAX } else { opts.frames } {
+            settings.account(&root, start.elapsed().as_secs(), &mut charged, false)?;
+            if settings.player().expired() {
+                reason = "time_limit";
+                break;
             }
-            presented += 1;
-            image = Some(hex::encode(Sha256::digest(&out.rgba)));
-            first_image = first_image.or_else(|| image.clone());
-            picture = Some((out.width, out.height, out.rgba));
+            if paced.is_some_and(|d| start.elapsed() >= d) && frames != 0 {
+                reason = "seconds";
+                break;
+            }
+            let tick = Instant::now();
+            let elapsed = match opts.fixed_step {
+                Some(ms) => ms * f64::from(frames),
+                None if frames == 0 => 0.,
+                None => start.elapsed().as_secs_f64() * 1000.,
+            };
+            let (gamepads, events, sensors) = devices.as_mut().map(|d| d.frame(frames, wanted, elapsed)).unwrap_or_default();
+            player.send(&Frame {
+                hidden: false,
+                elapsed,
+                gamepads,
+                events,
+                sensors,
+                quit: false,
+            })?;
+            let wait = opts.timeout.unwrap_or(if frames == 0 { 90 } else { 30 });
+            let out = player.receive(Duration::from_secs(wait))?.context("frame timed out")?;
+            frames += 1;
+            undeclared = out.undeclared_pipelines;
+            errors = out.errors;
+            wanted = out.sensors;
+            if !out.pipelines.is_empty() {
+                pipelines = out.pipelines
+            }
+            if out.driver.is_some() { driver = out.driver; }
+            if !out.rgba.is_empty() {
+                if presented == 0 {
+                    startup_ms = loading.elapsed().as_millis();
+                    first_image = Some(hex::encode(Sha256::digest(&out.rgba)));
+                } else {
+                    timing.push(tick.elapsed().as_micros() as u64);
+                    readback.push(out.readback_us);
+                }
+                presented += 1;
+                picture = Some((out.width, out.height, out.rgba));
+            }
+            samples += out.audio.len() / 8;
+            peak = out.audio.as_chunks::<4>().0.iter().map(|b| f32::from_le_bytes(*b).abs()).fold(peak, f32::max);
+            for e in &out.effects {
+                eprintln!("effect: pad {} for {} ms, strong {} weak {}", e.index, e.duration, e.strong, e.weak)
+            }
+            if out.done {
+                reason = "game_exit";
+                break;
+            }
+            if paced.is_some() {
+                std::thread::sleep(Duration::from_micros(16_667).saturating_sub(tick.elapsed()));
+            }
         }
-        samples += out.audio.len() / 8;
-        peak = out.audio.chunks_exact(4).map(|b| f32::from_le_bytes(b.try_into().unwrap()).abs()).fold(peak, f32::max);
-        for e in &out.effects {
-            println!("effect: pad {} for {} ms, strong {} weak {}", e.index, e.duration, e.strong, e.weak)
-        }
-        if out.done || paced.is_some_and(|d| start.elapsed() >= d) {
-            break;
-        }
-        if paced.is_some() {
-            std::thread::sleep(Duration::from_micros(16_667).saturating_sub(tick.elapsed()));
-        }
-    }
-    player.stop()?;
+        Ok(())
+    })();
+    let elapsed = start.map_or(Duration::ZERO, |s| s.elapsed());
+    let (guest_exit, stop) = player.stop();
+    let save = settings.account(&root, elapsed.as_secs(), &mut charged, true);
+    let image = if presented <= 1 {
+        first_image.clone()
+    } else {
+        picture.as_ref().map(|(_, _, bytes)| hex::encode(Sha256::digest(bytes)))
+    };
+    timing.sort_unstable();
+    readback.sort_unstable();
+    *report = serde_json::json!({
+        "end_reason": reason, "guest_exit_status": guest_exit, "startup": startup,
+        "title": title, "sha256": digest, "driver": driver,
+        "frames": frames, "presented": presented, "audio_frames": samples, "audio_peak": peak,
+        "startup_ms": startup_ms, "elapsed_ms": loading.elapsed().as_millis(), "play_ms": elapsed.as_millis(),
+        "ready_ms": start.map(|s| s.duration_since(loading).as_millis()), "fixed_step_ms": opts.fixed_step,
+        "frame_p50_us": percentile(&timing, 50), "frame_p95_us": percentile(&timing, 95),
+        "display_read_p50_us": percentile(&readback, 50),
+        "undeclared_pipelines": undeclared, "errors": errors,
+        "first_image_sha256": first_image, "image_sha256": image,
+    });
+    play?;
+    stop?;
+    save?;
     if let Some(path) = &opts.record_pipelines {
         std::fs::write(path, &pipelines)?
     }
@@ -185,23 +268,6 @@ fn headless(opts: Options, root: PathBuf, mut settings: library::Settings) -> Re
         let (w, h, data) = picture.context("no rendered frame")?;
         save_png(&path, w, h, &data)?;
     }
-    settings.active().seconds += start.elapsed().as_secs();
-    settings.save(&root)?;
-    timing.sort_unstable();
-    readback.sort_unstable();
-    let data = serde_json::to_string_pretty(&serde_json::json!({
-        "title": title, "sha256": digest, "driver": driver,
-        "frames": frames, "presented": presented, "audio_frames": samples, "audio_peak": peak,
-        "startup_ms": startup_ms, "elapsed_ms": start.elapsed().as_millis(),
-        "frame_p50_us": percentile(&timing, 50), "frame_p95_us": percentile(&timing, 95),
-        "display_read_p50_us": percentile(&readback, 50),
-        "undeclared_pipelines": undeclared, "errors": errors,
-        "first_image_sha256": first_image, "image_sha256": image,
-    }))?;
-    if let Some(p) = opts.report {
-        std::fs::write(p, &data)?
-    }
-    println!("{data}");
     Ok(())
 }
 

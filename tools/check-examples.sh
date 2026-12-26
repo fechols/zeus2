@@ -34,10 +34,13 @@ for dir in sdk/examples/*/; do
         fi
     fi
     "$bin/zeus-cart" pack "$game" -o "$cart"
-    input=
-    if [ "$name" = input ]; then input=--test-input; fi
-    "$bin/zeus2" "$cart" --headless --frames 20 $input --data "$tmp/data" --report "$tmp/report" >/dev/null
-    grep -q '"errors": 0,' "$tmp/report"
-    grep -q '"undeclared_pipelines": 0' "$tmp/report"
-    echo "$name passed"
 done
+mkdir "$tmp/console"
+cp tests/console/manifest.json tests/console/answer.spv "$tmp/console/"
+sh sdk/build.sh -o "$tmp/console/main.wasm" tests/console/main.c
+"$bin/zeus-cart" pack "$tmp/console" -o "$out/console.zcart"
+if [ -f "$bin/zeus2.exe" ]; then
+    "${PYTHON:-python}" tools/check-player.py "$bin/zeus2.exe" "$out"
+else
+    "${PYTHON:-python3}" tools/check-player.py "$bin/zeus2" "$out"
+fi

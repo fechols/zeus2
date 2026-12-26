@@ -23,7 +23,7 @@ fn font(data: &[u8], collection_index: u32) -> Option<Font> {
     Font::from_bytes(data, FontSettings { collection_index, load_substitutions: false, ..Default::default() }).ok()
 }
 
-fn fallback() -> &'static Font {
+pub(super) fn fallback() -> &'static Font {
     static NOTO: std::sync::LazyLock<Font> = std::sync::LazyLock::new(|| font(zeus_runtime::fonts::bytes(), 0).expect("Noto Sans"));
     &NOTO
 }
@@ -53,7 +53,7 @@ fn installed(locale: &str) -> Option<(std::path::PathBuf, u32)> {
     files.iter().map(|(name, index)| (root.join(name), *index)).find(|(path, _)| path.is_file())
 }
 
-fn load_font(locale: &str) -> Option<Font> {
+pub(super) fn load_font(locale: &str) -> Option<Font> {
     let (path, index) = installed(locale)?;
     font(&std::fs::read(path).ok()?, index)
 }
@@ -312,25 +312,48 @@ impl<'a> Ui<'a> {
     }
     /// As much of a line as fits in `w`, with an ellipsis if not all does.
     pub fn fit(&mut self, s: &str, size: f32, w: f32) -> String {
-        let mut out = s.to_string();
         if self.width(s, size) <= w {
-            return out;
+            return s.to_string();
         }
-        let dots = self.width("…", size);
-        while out.pop().is_some() && self.width(&out, size) + dots > w {}
+        let mut room = w - self.width("…", size);
+        let mut out = String::new();
+        for c in s.chars() {
+            room -= self.width(c.encode_utf8(&mut [0; 4]), size);
+            if room < 0. { break; }
+            out.push(c);
+        }
         out + "…"
     }
     /// A paragraph broken at spaces, path separators and CJK characters; the `y` after it.
     pub fn wrap(&mut self, s: &str, x: f32, mut y: f32, w: f32, size: f32, color: Rgb) -> f32 {
         for paragraph in s.lines() {
             let mut line = String::new();
+            let mut used = 0.;
             for word in paragraph.split_inclusive(|c: char| matches!(c, ' ' | '/' | '\\') || c >= '\u{2e80}') {
-                if !line.is_empty() && self.width(&line, size) + self.width(word, size) > w {
+                let width = self.width(word, size);
+                if !line.is_empty() && used + width > w {
                     self.text(&line, x, y, size, color);
                     y += size * 1.36;
+                    used = 0.;
                     line.clear()
                 }
-                line += word
+                if width > w {
+                    // Long file names and error codes have no natural breaks.
+                    for c in word.chars() {
+                        let glyph = self.width(c.encode_utf8(&mut [0; 4]), size);
+                        if !line.is_empty() && used + glyph > w {
+                            self.text(&line, x, y, size, color);
+                            y += size * 1.36;
+                            used = 0.;
+                            line.clear()
+                        }
+                        used += glyph;
+                        line.push(c)
+                    }
+                } else {
+                    used += width;
+                    line += word
+                }
             }
             self.text(&line, x, y, size, color);
             y += size * 1.36
@@ -350,6 +373,7 @@ pub const SEARCH: u32 = 4;
 pub const MORE: u32 = 8;
 pub const ENTER: u32 = 1 << 17;
 pub const ERASE: u32 = 1 << 18;
+pub const REFRESH: u32 = 1 << 19;
 impl Keys {
     pub fn key(&mut self, k: Keycode, repeat: bool) {
         self.0 |= match k {
@@ -365,6 +389,7 @@ impl Keys {
             Keycode::PageDown => 1 << 5,
             Keycode::F2 => MORE,
             Keycode::F3 => SEARCH,
+            Keycode::F5 => REFRESH,
             _ => 0,
         }
     }
@@ -401,12 +426,14 @@ pub struct Nav {
     w: f32,
     top: f32,
     bottom: f32,
+    reveal: bool,
 }
 impl Nav {
     pub fn begin(&mut self, ui: &mut Ui, keys: Keys, x: f32, y: f32, w: f32, bottom: f32) {
         // Rows may have gone since the last frame.
         self.index = cycle(self.index.min(self.count.saturating_sub(1)), keys.dy(), self.count);
         self.count = 0;
+        self.reveal = keys.dy() != 0 || self.bottom != bottom || self.w != w || self.top != y;
         self.keys = keys;
         if ui.wheel.0 >= x && ui.wheel.0 < x + w {
             self.scroll -= ui.wheel.2 * 48.
@@ -431,12 +458,12 @@ impl Nav {
         self.count += 1;
         self.y += h + 7.;
         let active = i == self.index;
-        if active && self.keys.dy() != 0 {
+        if active && self.reveal {
             self.scroll += (y + h - self.bottom).max(0.) - (self.top - y).max(0.)
         }
         let ink = if active { INK } else { WHITE };
         ui.plate(x, y, w, h, active);
-        let value = value.map(|v| format!("‹   {v}   ›")).unwrap_or_default();
+        let value = value.map(|v| format!("‹   {}   ›", ui.fit(v, 17., w * 0.55))).unwrap_or_default();
         let room = ui.width(&value, 17.);
         let label = ui.fit(label, 17., w - 40. - room);
         ui.text(&label, x + 14., y + 8.5, 17., ink);
@@ -489,6 +516,8 @@ impl Nav {
     pub fn av(&mut self, ui: &mut Ui, t: &T, c: &mut Console) {
         c.volume = self.number(ui, &t["volume"], c.volume.into(), 100, 5) as u8;
         self.toggle(ui, &t["mute"], &mut c.mute);
+        self.toggle(ui, &t["mono"], &mut c.mono);
+        self.toggle(ui, &t["vibration"], &mut c.vibration);
         self.choice(ui, &t["window"], &[&t["windowed"], &t["borderless"], &t["fullscreen"]], &mut c.mode);
         let rates = [0, 30, 60, 120];
         let mut rate = rates.iter().position(|n| *n == c.fps).unwrap_or(2);

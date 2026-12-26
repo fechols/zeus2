@@ -135,6 +135,7 @@ fn run(instance: &mut Instance<Cpu>, module: &Module, name: &str) -> Result<()> 
         if let Some(Value::I32(status)) = instance.call_values(name, &args)?.first()
             && *status != 0
         {
+            instance.data().report_exit(*status as u32);
             bail!("{name} returned {status}")
         }
     }
@@ -149,6 +150,17 @@ impl Drop for Ended<'_> {
     }
 }
 impl Shared {
+    // Report the actual guest code separately from the worker's exit code
+    // and from the game's own (untrusted, bounded) log messages.
+    fn report_exit(&self, code: u32) {
+        let packet = ipc::Request {
+            op: "exit_status".into(),
+            path: String::new(),
+            bytes: code.to_le_bytes().into(),
+        };
+        let _ = ipc::write(&mut self.broker.lock().unwrap().0, &packet);
+    }
+
     /// Another CPU: `wasi_thread_start` in an instance of its own on the
     /// same memory. Answers the thread's number, or a negative errno.
     pub(crate) fn spawn(self: &Arc<Self>, memory: &SharedMemory, arg: u64) -> i32 {
@@ -191,6 +203,33 @@ impl Shared {
     }
 }
 
+struct Ram(Arc<zap::Budget>);
+impl zeus_gpu::SharedBudget for Ram {
+    fn take(&self, pages: u64) -> bool { self.0.take(pages) }
+    fn give(&self, pages: u64) { self.0.give(pages) }
+}
+
+fn compiler(available: u64, input: u64) -> Result<(zap::Config, u64)> {
+    const MIB: u64 = 1 << 20;
+    // Leave room for the worker, driver and generated image. Bound both
+    // parallelism and the size of a batch on memory-constrained hosts.
+    let free = available.saturating_sub(input).saturating_sub(192 * MIB);
+    ensure!(free >= 16 * MIB, "not enough available memory to compile the cartridge ({} MiB available, {} MiB input)", available / MIB, input / MIB);
+    let mut cfg = zap::Config::default();
+    cfg.working_bytes = cfg.working_bytes.min((free / 2).max(16 * MIB) as usize);
+    cfg.threads = cfg.threads.min(cfg.working_bytes / (16 << 20)).max(1);
+    Ok((cfg, free))
+}
+
+#[test]
+fn compiler_scales_to_available_memory() {
+    assert!(compiler(210 << 20, 8 << 20).is_err());
+    let (small, room) = compiler(224 << 20, 8 << 20).unwrap();
+    assert_eq!(room, 24 << 20);
+    assert_eq!((small.threads, small.working_bytes), (1, 16 << 20));
+    assert_eq!(compiler(1 << 30, 0).unwrap().0.working_bytes, 192 << 20);
+}
+
 /// Compile the cartridge, build everything it declared, and play it until
 /// the broker or the game says stop. `frames` and `pictures` are the frame
 /// pipe (one `Frame` in, one `Output` back); `tx` and `rx` carry save files.
@@ -218,41 +257,54 @@ pub fn play(
     };
     // Everything that compiles does so here, before the first frame.
     let program = game.file(&game.manifest.entry)?;
-    let engine = zap::Engine::new(Default::default())?;
-    let module = engine.compile_with_progress(program, |s| {
+    let mut stage = Instant::now();
+    let mut lap = || {
+        let us = stage.elapsed().as_micros() as u64;
+        stage = Instant::now();
+        us
+    };
+    let (config, room) = compiler(launch.available_bytes.min(launch.memory_bytes), program.len() as u64)?;
+    let engine = zap::Engine::new(config)?;
+    let mut fits = true;
+    let compiled = engine.compile_with_progress(program, |s| {
         progress(0, s.functions as f64 / s.total_functions.max(1) as f64);
-        true
-    })?;
+        fits = s.code_bytes <= room;
+        fits
+    });
+    ensure!(fits, "not enough available memory for compiled code");
+    let module = compiled?;
+    drop(engine);
+    let compile_us = lap();
+    let budget = zap::Budget::new(launch.memory_bytes / 65536);
     let mut gpu = zeus_gpu::Engine::new().map_err(|e| anyhow::anyhow!("WebGPU: {e}"))?;
+    gpu.share_budget(Ram(budget.clone()));
     // A cart may hold exactly 80% of the adapter's video memory.
     if let Some(total) = gpu.vram_total() {
         gpu.set_vram_budget(total / 5 * 4);
-        if let Some(uuid) = launch.share {
-            gpu.share_screen(uuid);
-        }
     }
-    let shaders: Vec<Vec<u8>> = game
-        .manifest
-        .shaders
-        .iter()
-        .map(|name| Ok(game.file(name)?.to_vec()))
-        .collect::<Result<_>>()?;
-    for problem in gpu.prepare_shaders(&shaders, |i| progress(1, i as f64 / shaders.len() as f64)) {
-        eprintln!("shader: {problem}");
+    if let Some(uuid) = launch.share {
+        gpu.share_screen(uuid);
     }
+    let device_us = lap();
+    for (i, name) in game.manifest.shaders.iter().enumerate() {
+        gpu.prepare_shader(game.file(name)?).map_err(anyhow::Error::msg)
+            .with_context(|| format!("invalid SPIR-V shader {name}"))?;
+        progress(1, (i + 1) as f64 / shaders);
+    }
+    let shaders_us = lap();
     if let Some(name) = &game.manifest.pipelines {
         gpu.prepare_pipelines(game.file(name)?, |i, of| progress(2, i as f64 / of as f64));
     }
     progress(2, 1.);
     let driver = gpu.driver();
 
-    let memory = module
-        .memory_type()
-        .map(|t| SharedMemory::within(t, launch.memory_bytes))
-        .transpose()?;
+    let pipelines_us = lap();
     let mut linker = link(&module)?;
-    if let Some(m) = &memory {
-        linker.memory(m.clone());
+    if game.memory.imported {
+        let ty = module.memory_type().context("missing memory import")?;
+        linker.memory(SharedMemory::within_budget(ty, launch.memory_bytes, Some(budget))?);
+    } else {
+        linker.limit_defined_memory(launch.memory_bytes, budget);
     }
     let shared = Arc::new(Shared {
         game,
@@ -284,9 +336,17 @@ pub fn play(
         r => r,
     };
     ended(run(&mut cpu, &module, "_initialize").and_then(|()| run(&mut cpu, &module, "main")))?;
+    if let Some(fault) = shared.fault.lock().unwrap().take() {
+        bail!(fault)
+    }
+    if module.export_type("__web_frame").is_none() {
+        shared.done.store(true, Release);
+    }
+    let startup = ipc::Startup { compile_us, device_us, shaders_us, pipelines_us, init_us: lap() };
+    Output { ready: Some(startup), ..Default::default() }.send(&mut pictures)?;
     let mut driver = Some(driver);
     let record = shared.launch.record_pipelines;
-    let (mut recorded, mut errors, mut elapsed) = (0, 0u64, 0.);
+    let (mut recorded, mut errors, mut elapsed) = (None, 0u64, 0.);
     loop {
         let frame: Frame = ipc::read(&mut frames, 1 << 20)?;
         {
@@ -297,6 +357,10 @@ pub fn play(
                 record[..4].copy_from_slice(&ty.to_le_bytes());
                 record
             };
+            if frame.quit {
+                // A call to windowClose can interrupt dispatch of the previous frame.
+                input.events.clear();
+            }
             if (frame.hidden || frame.quit) != input.hidden {
                 input.events.extend(event(ipc::VISIBILITYCHANGE))
             }
@@ -310,9 +374,13 @@ pub fn play(
             }
         }
         if frame.quit {
-            // One more turn, to save in: the broker waits `QUIT_GRACE_MS` for it.
-            if !shared.done.load(Acquire) {
-                let _ = cpu.call::<_, ()>("__web_frame", elapsed);
+            // Deliver pagehide for both a player quit and the game's own close.
+            // A main-only program has no frame callback to save in.
+            if module.export_type("__web_frame").is_some() {
+                ended(cpu.call::<_, ()>("__web_frame", elapsed)).context("closing the game")?;
+            }
+            if let Some(fault) = shared.fault.lock().unwrap().take() {
+                bail!(fault)
             }
             break;
         }
@@ -340,19 +408,25 @@ pub fn play(
         if done && let Some(fault) = shared.fault.lock().unwrap().take() {
             bail!(fault)
         }
-        let mut pipelines = if record { gpu.pipeline_list() } else { vec![] };
-        if pipelines.len() == recorded {
-            pipelines.clear()
+        // After preload only successful late creations change the recipe list.
+        let generation = gpu.undeclared_pipelines();
+        let pipelines = if record && recorded != Some(generation) {
+            recorded = Some(generation);
+            gpu.pipeline_list()
         } else {
-            recorded = pipelines.len()
-        }
+            Vec::new()
+        };
         Output {
+            ready: None,
             pipelines,
             driver: driver.take(),
             undeclared_pipelines: gpu.undeclared_pipelines(),
             errors,
             pointer_lock: shared.pointer_lock.load(Relaxed),
-            keyboard: shared.keyboard.load(Relaxed),
+            keyboard: match shared.keyboard.load(Relaxed) {
+                n if n & 1 != 0 => n,
+                _ => 0,
+            },
             sensors: shared.sensors.load(Relaxed),
             width,
             height,
@@ -366,9 +440,8 @@ pub fn play(
             done,
         }
         .send(&mut pictures)?;
-        if done {
-            break;
-        }
+        // Even after reporting done, wait for the broker's quit frame.
+        // Its two-second grace period covers the pagehide handler.
     }
     // Other CPUs may be inside the program still: the process ends with us.
     Ok(())

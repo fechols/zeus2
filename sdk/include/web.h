@@ -77,6 +77,7 @@ void *decompressArrayBuffer(CompressionFormat format, const void *data, size_t s
 /* ---- File System (Origin Private File System): saves ------------------- */
 /* The file's size, or -1. At most `room` bytes are copied. */
 int64_t getFile(const char *path, void *to, size_t room);
+/* False if the write failed, including a write over the 64 MiB quota. */
 bool createWritable(const char *path, const void *data, size_t size);
 /* removeEntry(path, { recursive }): a folder that is not empty only with it. */
 bool removeEntry(const char *path, bool recursive);

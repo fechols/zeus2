@@ -53,7 +53,8 @@ mod recipe;
 mod screen;
 pub mod share;
 mod shader;
-mod spirv;
+mod vulkan;
+use zeus_spirv as spirv;
 #[cfg(test)]
 mod tests;
 
@@ -140,7 +141,8 @@ const STATUS_ERROR: u64 = 2;
 struct Guest<'a>(&'a dyn Memory);
 
 impl Guest<'_> {
-    fn bytes(&self, addr: u64, len: usize) -> R<Vec<u8>> {
+    fn bytes(&self, addr: impl Into<u64>, len: usize) -> R<Vec<u8>> {
+        let addr = addr.into();
         if len == 0 {
             return Ok(Vec::new());
         }
@@ -399,6 +401,15 @@ impl Event {
 }
 
 
+/// Backing memory also used by the CPU on unified-memory adapters.
+/// The device still has its own limit. Reserve in aggregate to avoid
+/// rounding every small allocation up to a whole WebAssembly page.
+pub trait SharedBudget: Send + Sync {
+    fn take(&self, pages: u64) -> bool;
+    fn give(&self, pages: u64);
+}
+const PAGE: u64 = 65536;
+
 pub struct Engine {
     adapter: wgpu::Adapter,
     /// The host's device and its queue.
@@ -423,6 +434,7 @@ pub struct Engine {
     /// The bytes of the GPU's memory the cartridge is counted as holding
     /// (`memory`), the most it may, and what of them its surface holds.
     held: u64,
+    shared_budget: Option<Box<dyn SharedBudget>>,
     budget: u64,
     surface_held: u64,
     /// The call being refused is refused for want of memory.
@@ -441,6 +453,12 @@ pub struct Engine {
     pipeline_cache: Option<wgpu::PipelineCache>,
     /// `report_passes`.
     passes: Option<passes::Report>,
+}
+
+impl Drop for Engine {
+    fn drop(&mut self) {
+        self.give(self.held);
+    }
 }
 
 /// The hash a shader module is known by (in a pipeline list): XXH64 of its
@@ -489,6 +507,7 @@ pub fn source_hash(data: &[u8]) -> u64 {
     h ^ h >> 32
 }
 
+#[cfg(test)]
 fn words_bytes(words: &[u32]) -> Vec<u8> {
     words.iter().flat_map(|w| w.to_le_bytes()).collect()
 }
@@ -500,35 +519,18 @@ impl Engine {
         let mut desc = wgpu::InstanceDescriptor::new_without_display_handle();
         desc.backends = wgpu::Backends::VULKAN;
         let instance = wgpu::Instance::new(desc);
-        let adapter = pollster::block_on(instance.enumerate_adapters(wgpu::Backends::VULKAN))
-            .into_iter()
-            .filter(|a| {
-                // SAFETY: read properties only, while holding the adapter guard.
-                let Some(vk) = (unsafe { a.as_hal::<wgpu::hal::api::Vulkan>() }) else { return false };
-                vk.shared_instance().instance_api_version() >= ash::vk::API_VERSION_1_3
-                    && vk.physical_device_capabilities().properties().api_version >= ash::vk::API_VERSION_1_3
-                    && a.features().contains(wgpu::Features::PASSTHROUGH_SHADERS)
-            })
-            .min_by_key(|a| match a.get_info().device_type {
-                wgpu::DeviceType::DiscreteGpu => 0,
-                wgpu::DeviceType::IntegratedGpu => 1,
-                wgpu::DeviceType::VirtualGpu => 2,
-                _ => 3,
-            })
-            .ok_or("no Vulkan 1.3 GPU for WebGPU and SPIR-V 1.6")?;
-        let name = adapter.get_info().name;
+        let adapter = vulkan::adapter(&instance)?;
         let features = adapter.features() & (wgpu::Features::PIPELINE_CACHE | wgpu::Features::IMMEDIATES | wgpu::Features::PASSTHROUGH_SHADERS | conv::FEATURES);
         let mut limits = console_limits().or_worse_values_from(&adapter.limits());
         if features.contains(wgpu::Features::IMMEDIATES) {
             limits.max_immediate_size = IMMEDIATE_BYTES;
         }
-        let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+        let (device, queue) = vulkan::open(&adapter, &wgpu::DeviceDescriptor {
             label: Some("the console's GPU"),
             required_limits: limits,
             required_features: features,
             ..Default::default()
-        }))
-        .map_err(|e| format!("no GPU for WebGPU: {name} will not do: {e}"))?;
+        })?;
         let reported: Arc<Mutex<Vec<Reported>>> = Arc::default();
         let sink = reported.clone();
         device.on_uncaptured_error(Arc::new(move |e: wgpu::Error| {
@@ -555,6 +557,7 @@ impl Engine {
             refusals: Vec::new(),
             uncaptured: Vec::new(),
             held: 0,
+            shared_budget: None,
             budget: u64::MAX,
             surface_held: 0,
             out_of_memory: false,
@@ -569,24 +572,26 @@ impl Engine {
         })
     }
 
-    /// Before the cartridge starts: its shader modules (SPIR-V, as its
-    /// files hold them) read, so that a pipeline list can name them. What
-    /// is wrong with each that is not inside the console's profile.
-    pub fn prepare_shaders(&mut self, modules: &[Vec<u8>], mut done: impl FnMut(usize)) -> Vec<String> {
-        let mut wrong = Vec::new();
-        for (i, bytes) in modules.iter().enumerate() {
-            done(i);
-            if bytes.len() % 4 != 0 {
-                wrong.push(format!("shader {i}: not a SPIR-V module"));
-                continue;
-            }
-            let words = bytes.chunks_exact(4).map(|w| u32::from_le_bytes(w.try_into().unwrap())).collect();
-            match shader::Shader::new(&self.device, words) {
-                Ok(shader) => drop(self.shaders.insert(source_hash(bytes), shader)),
-                Err(e) => wrong.push(format!("shader {i}: {e}")),
-            }
+    /// Register a manifest module, retaining its exact words. A pipeline
+    /// recipe identifies a shader by hash, so ambiguous hashes are refused.
+    pub fn prepare_shader(&mut self, bytes: &[u8]) -> R<()> {
+        if !bytes.len().is_multiple_of(4) {
+            return Err("incomplete SPIR-V words".into());
         }
-        wrong
+        let hash = source_hash(bytes);
+        if let Some(existing) = self.shaders.get(&hash) {
+            return existing.matches(bytes).then_some(()).ok_or("ambiguous shader identifier".into());
+        }
+        let words = bytes.as_chunks::<4>().0.iter().copied().map(u32::from_le_bytes).collect();
+        self.shaders.insert(hash, shader::Shader::new(&self.device, words)?);
+        Ok(())
+    }
+
+    pub fn prepare_shaders(&mut self, modules: &[Vec<u8>], mut done: impl FnMut(usize)) -> Vec<String> {
+        modules.iter().enumerate().filter_map(|(i, bytes)| {
+            done(i);
+            self.prepare_shader(bytes).err().map(|e| format!("shader {i}: {e}"))
+        }).collect()
     }
 
     /// Report, every `every` frames, what each render pass of the frame
@@ -745,7 +750,7 @@ impl Engine {
     /// What the object of a handle holds is given back (it is destroyed).
     fn let_go(&mut self, handle: u64) -> R<()> {
         let bytes = std::mem::take(&mut self.slot(handle)?.bytes);
-        self.held = self.held.saturating_sub(bytes);
+        self.give(bytes);
         Ok(())
     }
 
@@ -780,9 +785,25 @@ impl Engine {
         self.held
     }
 
+    /// Set once before the first allocation.
+    pub fn share_budget(&mut self, budget: impl SharedBudget + 'static) {
+        assert_eq!(self.held, 0);
+        if !matches!(self.adapter.get_info().device_type, wgpu::DeviceType::DiscreteGpu | wgpu::DeviceType::VirtualGpu) {
+            self.shared_budget = Some(Box::new(budget));
+        }
+    }
+
+    fn give(&mut self, bytes: u64) {
+        let before = self.held;
+        self.held -= bytes;
+        if let Some(budget) = &self.shared_budget {
+            budget.give(before.div_ceil(PAGE) - self.held.div_ceil(PAGE));
+        }
+    }
+
     /// Counts `bytes` more as the cartridge's, or refuses.
     fn hold(&mut self, bytes: u64) -> R<()> {
-        if self.held.saturating_add(bytes) > self.budget {
+        if bytes > self.budget.saturating_sub(self.held) {
             self.out_of_memory = true;
             return Err(format!(
                 "out of GPU memory: {} MB more would pass the {} MB a cartridge has here ({} MB held)",
@@ -790,6 +811,11 @@ impl Engine {
                 self.budget >> 20,
                 self.held >> 20
             ));
+        }
+        if let Some(budget) = &self.shared_budget
+            && !budget.take((self.held + bytes).div_ceil(PAGE) - self.held.div_ceil(PAGE)) {
+            self.out_of_memory = true;
+            return Err("out of shared CPU/GPU memory".into());
         }
         self.held += bytes;
         Ok(())
@@ -800,7 +826,7 @@ impl Engine {
     /// making was an error (there is then no memory behind it).
     fn made(&mut self, bytes: u64, before: usize) -> u64 {
         if self.reported.lock().unwrap().len() > before {
-            self.held = self.held.saturating_sub(bytes);
+            self.give(bytes);
             return 0;
         }
         bytes
@@ -835,7 +861,7 @@ impl Engine {
         // handle.
         slot.object = None;
         let bytes = std::mem::take(&mut slot.bytes);
-        self.held = self.held.saturating_sub(bytes);
+        self.give(bytes);
         self.free.push((handle & HANDLE_INDEX) as usize - 1);
         Ok(1)
     }
@@ -960,7 +986,7 @@ impl Engine {
         if let Some(p) = self.compute_pipelines.get(&hash) {
             return Ok(p.clone());
         }
-        let pipeline = self.make_compute_pipeline(&recipe, label.as_deref())?;
+        let pipeline = shader::validated(&self.device, || self.make_compute_pipeline(&recipe, label.as_deref()))?;
         self.compute_pipelines.insert(hash, pipeline.clone());
         self.seen.push(bytes);
         self.undeclared += 1;
@@ -1170,7 +1196,7 @@ impl Engine {
         if let Some(p) = self.pipelines.get(&hash) {
             return Ok(p.clone());
         }
-        let pipeline = self.make_render_pipeline(&recipe, label.as_deref())?;
+        let pipeline = shader::validated(&self.device, || self.make_render_pipeline(&recipe, label.as_deref()))?;
         self.pipelines.insert(hash, pipeline.clone());
         self.seen.push(bytes);
         self.undeclared += 1;
@@ -1192,26 +1218,15 @@ impl Engine {
             if self.pipelines.contains_key(&hash) || self.compute_pipelines.contains_key(&hash) {
                 continue;
             }
-            let scope = self.device.push_error_scope(wgpu::ErrorFilter::Validation);
-            let done = catch_unwind(AssertUnwindSafe(|| {
-                if recipe::is_compute(&bytes) {
-                    let pipeline = self.make_compute_pipeline(&recipe::Compute::from_bytes(&bytes)?, None)?;
-                    Ok::<_, String>(drop(self.compute_pipelines.insert(hash, pipeline)))
-                } else {
-                    let pipeline = self.make_render_pipeline(&Recipe::from_bytes(&bytes)?, None)?;
-                    Ok(drop(self.pipelines.insert(hash, pipeline)))
-                }
-            }));
-            match (done, pollster::block_on(scope.pop())) {
-                (Ok(Ok(())), None) => {
-                    self.seen.push(bytes);
-                    made += 1;
-                }
-                _ => {
-                    self.pipelines.remove(&hash);
-                    self.compute_pipelines.remove(&hash);
-                }
+            if recipe::is_compute(&bytes) {
+                let Ok(p) = shader::validated(&self.device, || self.make_compute_pipeline(&recipe::Compute::from_bytes(&bytes)?, None)) else { continue };
+                self.compute_pipelines.insert(hash, p);
+            } else {
+                let Ok(p) = shader::validated(&self.device, || self.make_render_pipeline(&Recipe::from_bytes(&bytes)?, None)) else { continue };
+                self.pipelines.insert(hash, p);
             }
+            self.seen.push(bytes);
+            made += 1;
         }
         made
     }

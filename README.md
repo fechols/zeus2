@@ -44,7 +44,8 @@ Zeus 2 is an **offline game console for Windows, Linux and Raspberry Pi 5**. Eac
 
 - **Up to 16 player profiles**, each with favourites, play history and separate saves
 - **64 MiB of save space per game, per profile**, with backup and restore on removable drives
-- PIN-protected family controls with age restrictions and daily playtime limits
+- PIN-protected family controls with age restrictions and daily limits that count active play
+- Console-wide mono sound and a vibration switch for every game
 - Adjustable menu size, high contrast and controller stick deadzones
 - Nine interface languages, with Japanese and Simplified Chinese available when suitable fonts are installed
 
@@ -61,11 +62,11 @@ Zeus 2 is an **offline game console for Windows, Linux and Raspberry Pi 5**. Eac
 
 | Platform | CPU target | Player size |
 | --- | --- | ---: |
-| Windows | x86-64-v3 | **14.26 MB** |
-| Linux | x86-64-v3 | **13.33 MB** |
-| Raspberry Pi 5 | Cortex-A76, 64-bit Linux | **12.22 MB** |
+| Windows | x86-64-v3 | **16.43 MB** |
+| Linux | x86-64-v3 | **14.42 MB** |
+| Raspberry Pi 5 | Cortex-A76, 64-bit Linux | **13.30 MB** |
 
-All three builds require a **Vulkan 1.3 driver** and include SDL3. The standalone Windows executable also includes the C runtime. The table shows uncompressed executable sizes in decimal MB. See the [full measurements](MEASUREMENTS.md) for exact byte counts and frame times.
+All three builds require a **Vulkan 1.3 driver** and include SDL3. The standalone Windows executable also includes the C runtime. Linux and Pi 5 use the system C and C++ runtimes (`libstdc++.so.6`). The table shows uncompressed executable sizes in decimal MB. See the [full measurements](MEASUREMENTS.md) for exact byte counts and frame times.
 
 <p align="center">
   <strong>No cloud. No subscriptions. No networking. Just games.</strong><br>
@@ -86,11 +87,19 @@ zeus2 game.zcart
 
 | Action | Controls |
 | --- | --- |
-| Open the in-game menu | Press Guide or Esc, press Start + Select together, or hold Start for one second |
+| Open the in-game menu | Press Guide or Esc, press Start + Select on the same controller, or hold Start for one second |
+| Switch shelf tabs | Page Up / Page Down or LB / RB |
+| Game details and saves | F2 or Y |
+| Search | F3 or X |
+| Retry a library scan | F5 or select the retry button |
 | Toggle fullscreen | F11 |
 | Save a screenshot | F12 |
 
 Controller features vary by model, connection and operating system. The player reads motion data from the first connected controller that supports each requested sensor.
+
+**Mono sound** puts both channels in each speaker. Turn **Vibration** off to silence both ordinary and trigger rumble. Both settings are available in Settings and the pause menu and apply to everyone on the console.
+
+**Updating a game?** If the file changes, Zeus 2 offers new saves, sharing or cancellation. Share only with builds you trust. A game with access to existing saves can replace them. Removing a profile leaves its save files on disk and keeps other players' local saves and removable backups in place.
 
 <details>
 <summary>Data folders and language support</summary>
@@ -107,13 +116,16 @@ The launcher hides languages that lack a supported font and falls back to Englis
 
 Start with the [C and C++ SDK guide](sdk/README.md#the-smallest-game) or explore the [seven example cartridges](sdk/examples). Try [Spin](sdk/examples/spin) for a first triangle, [Tone](sdk/examples/tone) for audio or [Stress](sdk/examples/stress) for a scene with 250 spinning cubes, shadows and multithreaded processing.
 
-A version 2 `.zcart` contains one WASM32 program, its assets and any shaders. The SPIR-V 1.6 requirement applies to cartridge files and shaders supplied at runtime. SDL and wgpu retain their private shaders.
+A version 2 `.zcart` contains one WASM32 program, its assets and any shaders. Every game shader must match a declared SPIR-V 1.6 file byte for byte. The packer and sandboxed worker use the Khronos validator. SDL and wgpu retain their private shaders. See the [migration instructions](sdk/README.md#updating-an-existing-game) for older projects.
+
+Run `zeus-cart new mygame` for an animated starter. Use [developer saves](sdk/README.md#while-you-work) to carry progress across builds and [fixed frame timestamps](sdk/README.md#testing-with-no-window) to compare test runs.
 
 ## Building
 
-Use Python 3.10+, Rust with `rust-src`, CMake and a native C/C++ toolchain. Run these commands from the repository root. On Windows, use a Visual Studio developer PowerShell with the Windows SDK, clang-cl, Ninja and either dumpbin or llvm-readobj. On Linux, use GCC, binutils, pkg-config and the development files for SDL's platform backends. Substitute `python3` for `python` on Linux.
+Use a Git checkout with the two Khronos submodules, Python 3.10+, Rust with `rust-src`, CMake and a native C/C++ toolchain. Run these commands from the repository root. On Windows, use a Visual Studio developer PowerShell with the Windows SDK, clang-cl, Ninja and either dumpbin or llvm-readobj. On Linux, use GCC, binutils, pkg-config and the development files for SDL's platform backends. Substitute `python3` for `python` on Linux.
 
 ```sh
+git submodule update --init vendor/spirv-tools vendor/spirv-headers
 rustup toolchain install nightly-2026-11-09 --profile minimal --component rust-src
 python tools/build.py --out target/release
 python tools/build.py --cart --out target/release
@@ -133,7 +145,10 @@ Run the workspace tests with Cargo. To build and play all seven examples, instal
 ```sh
 cargo test --locked --profile checks --workspace --features zeus-cart/tool
 sh tools/check-examples.sh
+sh tools/check-usability.sh
 ```
+
+The example checks exercise the actual worker, verify graphics and audio output, and use temporary profiles. The usability checks include updating a game, saving during shutdown and reopening the on-screen keyboard. For cross-builds, copy the generated cartridges to the target and run `python3 tools/check-player.py ./zeus2 path/to/carts`.
 
 </details>
 
@@ -149,6 +164,8 @@ python3 benchmark.py --s zeus2-s --z zeus2-z --cart stress.zcart --output size.j
 python3 benchmark.py --s zeus2-s --z zeus2-z --o2 zeus2-2 --cart stress.zcart --output compare.json
 python3 benchmark.py --s zeus2-s --z zeus2-z --o2 zeus2-2 --cart stress.zcart --seconds 6 --uncapped --output window.json
 ```
+
+To compare two releases built with the same flags, substitute `--baseline path/to/previous-player` for `--z zeus2-z`.
 
 Each candidate warms up once. Five measured rounds rotate the order. The script selects the lowest median elapsed time headlessly or the highest median FPS in a window, breaking ties by file size. Only `--stage` copies the winner. Measurements and all five samples are written as JSON. Tests use private temporary settings and saves.
 

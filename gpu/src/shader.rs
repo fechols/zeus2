@@ -1,11 +1,10 @@
 //! A cartridge's shader modules: SPIR-V 1.6, which goes to the host's
-//! driver as the cartridge has it (wgpu's passthrough), never through a
-//! shader compiler. What is checked here first (`spirv`): that the module
-//! is inside the console's profile, that each binding an entry point uses
+//! driver through wgpu's passthrough after binding remapping. The engine
+//! checks that the module fits the console's profile, that each binding an entry point uses
 //! is in the pipeline's layout as the kind the shader declares, that a
 //! vertex shader's inputs have attributes, and that a compute shader's
-//! workgroup is within the device's limits. Not checked, and a driver's to
-//! answer for: the module's validity, indices and texel coordinates out of
+//! workgroup is within the device's limits. Validation does not check
+//! dynamic indices and texel coordinates out of
 //! range, a fragment shader's outputs against the pass's targets.
 //!
 //! One thing is changed in the words: binding numbers. wgpu's Vulkan
@@ -104,7 +103,28 @@ pub struct StageModule {
     pub entry: String,
 }
 
+// wgpu can return an invalid handle alongside an error. Always unwind
+// all scopes before a shader variant or pipeline can reach a cache.
+pub(super) fn validated<T>(device: &wgpu::Device, create: impl FnOnce() -> R<T>) -> R<T> {
+    use wgpu::ErrorFilter::{Internal, OutOfMemory, Validation};
+    let scopes = [Internal, OutOfMemory, Validation].map(|f| device.push_error_scope(f));
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(create));
+    let mut failed = None;
+    for scope in scopes.into_iter().rev() {
+        failed = failed.or(pollster::block_on(scope.pop()));
+    }
+    if let Some(error) = failed {
+        return Err(error.to_string());
+    }
+    result.map_err(|_| "the driver rejected the shader or pipeline".to_string())?
+}
+
 impl Shader {
+    pub fn matches(&self, bytes: &[u8]) -> bool {
+        bytes.len() == self.words.len() * 4
+            && self.words.iter().zip(bytes.as_chunks::<4>().0).all(|(word, chunk)| word.to_le_bytes() == *chunk)
+    }
+
     /// A module of SPIR-V, read and found inside the console's profile.
     /// Nothing is made yet: a pipeline's layout says how it is numbered.
     pub fn new(device: &wgpu::Device, words: Vec<u32>) -> R<Shader> {
@@ -120,10 +140,10 @@ impl Shader {
 
     /// The module with its bindings numbered as wgpu's Vulkan numbers the
     /// layout's.
-    fn module(&self, device: &wgpu::Device, numbers: Vec<u32>) -> wgpu::ShaderModule {
+    fn module(&self, device: &wgpu::Device, numbers: Vec<u32>) -> R<wgpu::ShaderModule> {
         let mut made = self.made.lock().unwrap();
         if let Some(m) = made.get(&numbers) {
-            return m.clone();
+            return Ok(m.clone());
         }
         let mut words = self.words.clone();
         for (b, &n) in self.bound.iter().zip(&numbers) {
@@ -131,19 +151,21 @@ impl Shader {
         }
         let entry_points: Vec<_> =
             self.entries.iter().map(|e| wgpu::PassthroughShaderEntryPoint { name: Cow::Owned(e.name.clone()), workgroup_size: (0, 0, 0) }).collect();
-        // SAFETY: the words are the cartridge's module, inside the
-        // console's profile, with only the numbers of Binding decorations
-        // changed; a module that is not valid is the driver's to refuse.
-        let module = unsafe {
+        if words != self.words {
+            spirv::validate(&words)?;
+        }
+        // SAFETY: both the declared source and the exact remapped words
+        // have passed Vulkan validation, with the ES profile checked above.
+        let module = validated(device, || Ok(unsafe {
             device.create_shader_module_passthrough(wgpu::ShaderModuleDescriptorPassthrough {
                 label: None,
                 entry_points: Cow::Owned(entry_points),
                 spirv: Some(Cow::Owned(words)),
                 ..Default::default()
             })
-        };
+        }))?;
         made.insert(numbers, module.clone());
-        module
+        Ok(module)
     }
 
     /// The number each Binding decoration takes under a layout: its
@@ -196,6 +218,6 @@ impl Shader {
         if stage == Stage::Compute {
             workgroup_within(e, &device.limits())?;
         }
-        Ok(StageModule { module: self.module(device, self.numbers(layout, e)?), entry: e.name.clone() })
+        Ok(StageModule { module: self.module(device, self.numbers(layout, e)?)?, entry: e.name.clone() })
     }
 }

@@ -601,3 +601,23 @@ fn tables_grow_within_one_limit_and_the_memorys_budget() -> Result<()> {
     assert_eq!(budget.left(), 9);
     Ok(())
 }
+
+#[test]
+fn defined_memory_and_tables_share_the_host_allowance() -> Result<()> {
+    let wasm = wat::parse_str("(module (memory 1 8) (table 1 funcref))")?;
+    let module = engine().compile(&wasm)?;
+    let budget = Budget::new(4);
+    let mut linker = Linker::<()>::new();
+    linker.limit_defined_memory(3 * 65536, budget.clone());
+    let instance = linker.instantiate(&module, ())?;
+    assert_eq!(budget.left(), 2);
+    assert!(budget.take(1)); // A shared GPU page.
+    assert_eq!(instance.memory().grow(2), None);
+    assert_eq!(instance.memory().grow(1), Some(1));
+    budget.give(1);
+    assert_eq!(instance.memory().grow(1), Some(2));
+    assert_eq!(instance.memory().grow(1), None);
+    drop(instance);
+    assert_eq!(budget.left(), 4);
+    Ok(())
+}
