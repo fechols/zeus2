@@ -131,7 +131,7 @@ def main():
     folder = Path(env.get("CARGO_TARGET_DIR", "target")) / ("dist-" + opt)
     env["CARGO_TARGET_DIR"] = str(folder.resolve())
     name = "zeus-cart" if options.cart else "zeus2"
-    flags = ["--features", "tool"] if options.cart else []
+    flags = notices.features(name)
     subprocess.run(["cargo", "+" + NIGHTLY, "build", "--locked", "--release",
                     "--target", target, "-Zbuild-std=std,panic_unwind",
                     "-p", name, *flags], env=env, check=True)

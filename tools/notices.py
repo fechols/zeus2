@@ -37,19 +37,29 @@ def texts(folder):
     return found
 
 
+def features(package):
+    # Both metadata and the target tree must describe the shipped binary.
+    # Without tool, Cargo describes only the cartridge reader library.
+    return ["--features", "zeus-cart/tool"] if package == "zeus-cart" else []
+
+
 def collect(package, target, cargo=("cargo",)):
     def run(*args):
         return subprocess.check_output([*cargo, *args], cwd=ROOT, text=True, encoding="utf-8")
 
-    meta = json.loads(run("metadata", "--locked", "--format-version", "1"))
+    flags = features(package)
+    meta = json.loads(run("metadata", "--locked", "--format-version", "1", *flags))
     known = {(p["name"], p["version"]): p for p in meta["packages"]}
     tree = run("tree", "--locked", "-p", package, "--target", target,
-               "--prefix", "none", "-e", "normal,build", "--format", "{p}")
+               "--prefix", "none", "-e", "normal,build", "--format", "{p}", *flags)
     used = set()
     for line in tree.splitlines():
         parts = line.split()
-        if len(parts) >= 2 and (parts[0], parts[1].lstrip("v")) in known:
-            used.add((parts[0], parts[1].lstrip("v")))
+        if not parts:
+            continue
+        if len(parts) < 2 or (parts[0], parts[1].removeprefix("v")) not in known:
+            raise ValueError(f"Cargo metadata missing for {line}")
+        used.add((parts[0], parts[1].removeprefix("v")))
     # (The console's own crates are under its own licence, beside this file.)
     return [known[k] for k in sorted(used) if known[k]["source"]]
 
