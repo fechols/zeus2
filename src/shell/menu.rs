@@ -433,6 +433,7 @@ impl Menu {
                     Edit::Query => {
                         self.query = kb.text;
                         self.index = 0;
+                        self.scroll = 0.;
                         self.reset()
                     }
                     Edit::Pin => {
@@ -590,6 +591,7 @@ impl Menu {
         if tab != self.tab {
             self.tab = tab;
             self.index = 0;
+            self.scroll = 0.;
             self.reset();
         }
         let mut top = 76. + dy;
@@ -727,7 +729,7 @@ impl Menu {
             ui.plate(x, y, tw, th, false);
             match &g.cover {
                 Some(cover) if g.meta.age <= p.age => ui.image(&g.digest, cover, x, y, tw, th),
-                _ => drop(ui.wrap(title, x + 12., y + 10., tw - 24., 19., ui.dim())),
+                _ => ui.cartridge(&g.meta.id, x, y, tw, th),
             }
             if p.favorites.contains(&g.meta.id) {
                 ui.fill(x + tw - 24., y + 10., 14., 14., CYAN)

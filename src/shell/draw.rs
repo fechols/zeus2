@@ -183,6 +183,50 @@ impl<'a> Ui<'a> {
         let to = self.fit_box((image.0, image.1), x, y, w, h).0;
         let _ = self.canvas.copy(&self.images[key], None, to);
     }
+    /// A cartridge with a small mirrored sprite on its label. The ID stays
+    /// the same across updates and changes of language. Never use game art
+    /// for a cover that the current player is too young to see.
+    pub fn cartridge(&mut self, id: &str, x: f32, y: f32, w: f32, h: f32) {
+        const COLORS: [Rgb; 8] = [
+            CYAN, (255, 144, 161), (170, 166, 255), (125, 205, 255),
+            AMBER, (159, 222, 130), (239, 158, 230), (255, 217, 114),
+        ];
+        let bits = id.bytes().fold(0u32, |n, c| n.wrapping_mul(31).wrapping_add(c.into()))
+            .wrapping_mul(0x9e37_79b1);
+        let (r, g, b) = if self.contrast { WHITE } else { COLORS[(bits >> 29) as usize] };
+        if !self.contrast {
+            self.fill(x, y, w, h, (12 + r / 7, 19 + g / 7, 32 + b / 7));
+        }
+        // Align the pixel grid to the actual output, including at fractional scales.
+        let u = self.u;
+        let px = (h * u / 19.).round().max(1.);
+        let (left, top) = (((x + w / 2.) * u - px * 7.).round(), ((y + h / 2.) * u - px * 6.5).round());
+        let ink = if self.contrast { (0, 0, 0) } else { INK };
+        let mut rect = |x: u8, y: u8, w: u8, h: u8, color| {
+            self.fill((left + f32::from(x) * px) / u, (top + f32::from(y) * px) / u,
+                      f32::from(w) * px / u, f32::from(h) * px / u, color);
+        };
+        let color = (r, g, b);
+        rect(0, 1, 14, 11, color);
+        rect(1, 0, 12, 13, color);
+        rect(2, 1, 10, 8, ink);
+        rect(3, 11, 8, 2, ink);
+        for x in [4, 6, 8, 10] {
+            rect(x, 12, 1, 1, color);
+        }
+        for row in 0..6 {
+            let pattern = ((bits >> (row * 4)) as u8 & 15) | [0, 3, 14, 5, 7, 0][row as usize];
+            for col in 0..4 {
+                if pattern & (1 << col) != 0 {
+                    rect(6 - col, 2 + row, 1, 1, color);
+                    rect(7 + col, 2 + row, 1, 1, color);
+                }
+            }
+        }
+        for x in [5, 8] {
+            rect(x, 5, 1, 1, ink);
+        }
+    }
     /// The console's mark, `size` high with its top at `y`, in the middle.
     pub fn logo(&mut self, y: f32, size: f32, alpha: u8) {
         if !self.images.contains_key("logo") {
