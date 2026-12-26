@@ -641,6 +641,9 @@ impl Calls for Engine {
                 self.device(a(0)?)?;
                 let d: abi::SamplerDescriptor = g.opt(a(1)?)?.unwrap_or(abi::SamplerDescriptor { lod_max_clamp: 32.0, ..Default::default() });
                 let label = g.string(d.label)?;
+                if !(d.lod_min_clamp.is_finite() && d.lod_max_clamp.is_finite()) {
+                    return Err("a sampler whose levels of detail are not finite numbers".into());
+                }
                 let sampler = self.device.create_sampler(&wgpu::SamplerDescriptor {
                     label: label.as_deref(),
                     address_mode_u: conv::address_mode(d.address_mode_u)?,
@@ -869,6 +872,10 @@ impl Calls for Engine {
             }
             call::RENDER_PASS_ENCODER_SET_VIEWPORT => {
                 let v = [f32_of(1)?, f32_of(2)?, f32_of(3)?, f32_of(4)?, f32_of(5)?, f32_of(6)?];
+                // A driver is not asked what it makes of what is no number.
+                if v.iter().any(|f| !f.is_finite()) {
+                    return Err("a viewport that is not of finite numbers".into());
+                }
                 self.pass(a(0)?)?.set_viewport(v[0], v[1], v[2], v[3], v[4], v[5]);
                 Ok(0)
             }

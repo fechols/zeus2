@@ -127,7 +127,9 @@ void navigatorGetGamepads(Gamepad pads[GAMEPADS]) {
 }
 void gamepadPlayEffect(int32_t index, GamepadHapticEffectType type, const GamepadEffectParameters *p) {
     const bool triggers = type == GAMEPAD_EFFECT_TRIGGER_RUMBLE;
-    web_effect(index, (uint32_t)p->duration, triggers ? 0 : p->strongMagnitude, triggers ? 0 : p->weakMagnitude,
+    /* What is no count of milliseconds (negative, not a number) is none. */
+    const double ms = p->duration > 0 ? p->duration : 0;
+    web_effect(index, ms < 4294967295.0 ? (uint32_t)ms : UINT32_MAX, triggers ? 0 : p->strongMagnitude, triggers ? 0 : p->weakMagnitude,
                triggers ? p->leftTrigger : 0, triggers ? p->rightTrigger : 0);
 }
 void sensorStart(SensorType type) { web_sensor(type, 1); }
@@ -157,7 +159,7 @@ void removeEventListener(EventType type, EventListener listener) {
         if (listeners[type][i] == listener) listeners[type][i] = NULL;
 }
 
-static struct { uint32_t id; FrameRequestCallback callback; } frames[FRAMES];
+static struct { uint32_t id; FrameRequestCallback callback; } frames[FRAMES], now[FRAMES];
 static uint32_t frame_ids;
 uint32_t requestAnimationFrame(FrameRequestCallback callback) {
     for (int i = 0; i < FRAMES; i++)
@@ -168,8 +170,11 @@ uint32_t requestAnimationFrame(FrameRequestCallback callback) {
     return 0;
 }
 void cancelAnimationFrame(uint32_t id) {
-    for (int i = 0; i < FRAMES; i++)
+    /* One that waits, or one of this frame's that has not run yet. */
+    for (int i = 0; i < FRAMES; i++) {
         if (frames[i].id == id) frames[i].callback = NULL;
+        if (now[i].id == id) now[i].callback = NULL;
+    }
 }
 
 /* One turn of the event loop: the console calls this for each frame. */
@@ -185,11 +190,15 @@ __attribute__((export_name("__web_frame"))) void __web_frame(double milliseconds
     /* Pause and pagehide dispatch their events without advancing the game. */
     if (documentHidden()) return;
     /* A callback asks for the frame after this one, not this one again. */
-    FrameRequestCallback now[FRAMES];
     for (int i = 0; i < FRAMES; i++) {
-        now[i] = frames[i].callback;
+        now[i] = frames[i];
         frames[i].callback = NULL;
+        frames[i].id = 0;
     }
-    for (int i = 0; i < FRAMES; i++)
-        if (now[i]) now[i](milliseconds);
+    for (int i = 0; i < FRAMES; i++) {
+        const FrameRequestCallback callback = now[i].callback;
+        now[i].callback = NULL;
+        now[i].id = 0;
+        if (callback) callback(milliseconds);
+    }
 }

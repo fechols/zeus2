@@ -213,6 +213,10 @@ impl Menu {
     /// The shelf has changed under the menu: what was open on it is put
     /// away, but not text being typed, a question being asked or the
     /// settings, none of which is about a game on it.
+    /// A field of the console's is being typed into.
+    pub fn typing(&self) -> bool {
+        self.keyboard.is_some()
+    }
     pub fn settle(&mut self) {
         if self.keyboard.is_none() && self.ask.is_none() && self.tab != 3 {
             self.reset()

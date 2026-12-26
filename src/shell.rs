@@ -560,6 +560,13 @@ impl Opening {
         Self { session, approval: None, nav: Nav::default(), path: path.into(), expected: expected.map(Into::into), share, title: title.into() }
     }
 }
+/// A line of the console's in the system's language: for what is said
+/// before the player's own choice of language can be read.
+pub fn said(key: &str) -> String {
+    let strings: Strings = serde_json::from_str(include_str!("../assets/locales.json")).unwrap_or_default();
+    let locale = preferred(&LOCALES).unwrap_or("en");
+    strings.get(locale).and_then(|t| t.get(key)).cloned().unwrap_or_else(|| key.into())
+}
 /// A fault the player has already been shown, on the way out.
 #[derive(Debug)]
 pub struct Seen(String);
@@ -727,7 +734,9 @@ pub fn run(cart: Option<PathBuf>, mut roots: Vec<PathBuf>, script: Option<String
         },
         _ => build(false)?.into_canvas(),
     };
-    video.text_input().start(canvas.window());
+    // Text is asked of the system only while a field is typed into: asked
+    // for always, some systems keep their own keyboard or an input method up.
+    let mut texting = false;
     let creator = canvas.texture_creator();
     let mut ui = Ui::new(canvas, &creator, gpu.as_ref());
     let mut input = Input::new(&sdl)?;
@@ -1146,6 +1155,11 @@ pub fn run(cart: Option<PathBuf>, mut roots: Vec<PathBuf>, script: Option<String
                 None => {}
             }
         }
+        if texting != menu.typing() {
+            texting = !texting;
+            let text = video.text_input();
+            if texting { text.start(ui.canvas.window()) } else { text.stop(ui.canvas.window()) }
+        }
         // Keep what the menus changed; in a game only the console's settings are changed by hand.
         if c != settings.console || player.is_none() && saved != serde_json::to_string(&settings)? {
             // A full disk is said, and is no reason to end a game being played.
@@ -1230,6 +1244,8 @@ mod tests {
         assert_eq!(locale_for("es", None, &LOCALES), Some("es-ES"));
         assert_eq!(locale_for("zh", Some("CN"), &LOCALES), Some("zh-Hans"));
         assert_eq!(locale_for("zh", Some("TW"), &LOCALES), None);
+        // Whatever the system's language, there is a line to say, and it is not its key.
+        assert!(said("alreadyRunning").contains("Zeus 2") && said("nothing") == "nothing");
         assert_eq!(locale_for("it", Some("IT"), &LOCALES), None);
         assert_eq!(locale_for("ja", None, &LOCALES[..3]), None);
     }

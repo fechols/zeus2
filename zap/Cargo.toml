@@ -2,6 +2,7 @@
 name = "zap"
 version = "0.1.0"
 edition = "2024"
+license = "MIT"
 description = "An eager WebAssembly compiler for games on x86-64 and AArch64"
 
 [dependencies]
