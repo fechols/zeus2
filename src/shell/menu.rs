@@ -389,7 +389,7 @@ impl Menu {
                     let stamp = match DriveCopy::stamp(file) {
                         Ok(stamp) => stamp,
                         Err(e) => {
-                            self.message = e.to_string();
+                            self.message = format!("{} ({e})", t["savesFailed"]);
                             return;
                         }
                     };
