@@ -584,17 +584,42 @@ impl Stopped {
     /// Also kept as a file, for whoever made the game: the last five are.
     fn new(root: &Path, message: String, path: &Path, digest: Option<&str>, title: &str, driver: Option<&str>, started: bool) -> Self {
         let dir = root.join("reports");
-        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
         let text = format!("{title}\nsha256 {}\nZeus 2 {}\n{}\n\n{message}\n", digest.unwrap_or("?"), env!("CARGO_PKG_VERSION"), driver.unwrap_or("?"));
-        if !message.is_empty() && std::fs::create_dir_all(&dir).is_ok() && std::fs::write(dir.join(format!("{now}.txt")), text).is_ok() {
-            let mut old: Vec<_> = std::fs::read_dir(&dir).into_iter().flatten().flatten().map(|e| e.path()).collect();
-            old.sort();
-            for path in old.iter().rev().skip(5) {
-                let _ = std::fs::remove_file(path);
-            }
+        if !message.is_empty() && let Err(e) = save_report(&dir, &text) {
+            eprintln!("zeus2: could not save the game report: {e}");
         }
         Self { message, path: path.into(), digest: digest.map(Into::into), title: title.into(), started, nav: Nav::default() }
     }
+}
+
+fn save_report(dir: &Path, text: &str) -> std::io::Result<()> {
+    use std::{fs, io::{Read, Write}};
+    const HEADER: &[u8] = b"Zeus 2 game report\n";
+    fs::create_dir_all(dir)?;
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_nanos();
+    let mut file = fs::File::create_new(dir.join(format!("zeus2-{now:020}.txt")))?;
+    file.write_all(HEADER)?;
+    file.write_all(text.as_bytes())?;
+    drop(file);
+
+    // Players may have put their own notes or logs beside the reports.
+    let mut reports = Vec::new();
+    for entry in fs::read_dir(dir)?.flatten() {
+        let name = entry.file_name();
+        let Some(stamp) = name.to_str().and_then(|n| n.strip_prefix("zeus2-")).and_then(|n| n.strip_suffix(".txt")) else { continue };
+        if stamp.len() != 20 || !stamp.bytes().all(|c| c.is_ascii_digit()) || !entry.file_type().is_ok_and(|t| t.is_file()) {
+            continue;
+        }
+        let mut header = [0; HEADER.len()];
+        if fs::File::open(entry.path()).and_then(|mut f| f.read_exact(&mut header)).is_ok() && header == HEADER {
+            reports.push(entry.path());
+        }
+    }
+    reports.sort();
+    for path in reports.iter().rev().skip(5) {
+        let _ = fs::remove_file(path);
+    }
+    Ok(())
 }
 /// The console's mark and the game's name, while the game is made ready:
 /// how far along it is once its process has said, of 100.
@@ -1201,6 +1226,22 @@ pub fn run(cart: Option<PathBuf>, mut roots: Vec<PathBuf>, script: Option<String
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn only_our_own_reports_rotate() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let keep = ["notes.txt", "123456.txt", "zeus2-00000000000000000001.txt", "my-game.log"];
+        for name in keep {
+            std::fs::write(dir.path().join(name), "player notes")?;
+        }
+        for n in 0..8 {
+            save_report(dir.path(), &n.to_string())?;
+        }
+        assert_eq!(std::fs::read_dir(dir.path())?.count(), keep.len() + 5);
+        for name in keep {
+            assert_eq!(std::fs::read_to_string(dir.path().join(name))?, "player notes");
+        }
+        Ok(())
+    }
     #[test]
     fn mono_keeps_both_channels_and_does_not_double_the_volume() {
         let mut audio = [1., 0., 0., -1., 1., -1., 1., 1.].map(f32::to_le_bytes).concat();

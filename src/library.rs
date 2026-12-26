@@ -1,6 +1,7 @@
 use crate::{sandbox::Session, storage};
 const SETTINGS_LIMIT: usize = 16 << 20;
 const SHELF_LIMIT: usize = 64 << 20;
+const COVER_BUDGET: usize = 32 << 20;
 use anyhow::{Context, Result, ensure};
 use argon2::{Argon2, PasswordHash, PasswordHasher, PasswordVerifier, password_hash::SaltString};
 use serde::{Deserialize, Serialize};
@@ -412,7 +413,7 @@ pub fn scan(roots: &[PathBuf], prior: Vec<Item>) -> Scan {
         .map(|g| (g.path.clone(), g))
         .collect::<BTreeMap<_, _>>();
     let mut items = vec![];
-    let mut cover_budget = 32 << 20;
+    let mut cover_budget = COVER_BUDGET;
     for path in paths {
         // Cache display metadata only. Launch always snapshots and verifies the digest again.
         let stamp = fs::metadata(&path)
@@ -467,19 +468,28 @@ pub fn scan(roots: &[PathBuf], prior: Vec<Item>) -> Scan {
 type Kept = (PathBuf, u64, std::time::Duration, String, Manifest);
 pub fn remembered(root: &Path) -> Vec<Item> {
     let shelf = root.join("shelf");
+    let mut remaining = COVER_BUDGET;
     let list: Vec<Kept> = storage::read(&shelf.join("list.json.zst"), SHELF_LIMIT).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
     list.into_iter()
         .filter_map(|(path, size, modified, digest, meta)| {
             if digest.len() != 64 || !digest.bytes().all(|b| b.is_ascii_hexdigit()) || meta.version != 3 {
                 return None;
             }
-            let cover = fs::File::open(shelf.join(format!("{digest}.png"))).ok().and_then(|f| crate::read_png(std::io::BufReader::new(f)));
-            let cover = cover.filter(|c| c.0 <= 1024 && c.1 <= 1024).map(std::sync::Arc::new);
-            // A missing or damaged thumbnail invalidates this cache entry.
-            if meta.cover.is_some() && cover.is_none() {
-                let _ = fs::remove_file(shelf.join(format!("{digest}.png")));
-                return None;
-            }
+            let cover = if meta.cover.is_some() && remaining > 0 {
+                let file = shelf.join(format!("{digest}.png"));
+                let image = match fs::File::open(&file).ok().and_then(|f| crate::read_png(std::io::BufReader::new(f))) {
+                    Some(image) => image,
+                    None => {
+                        // Missing or damaged thumbnails are rebuilt at the next scan.
+                        let _ = fs::remove_file(file);
+                        return None;
+                    }
+                };
+                remaining.checked_sub(image.2.len()).map(|left| {
+                    remaining = left;
+                    std::sync::Arc::new(image)
+                })
+            } else { None };
             Some(Item { stamp: Some((size, std::time::UNIX_EPOCH.checked_add(modified)?)), path, meta, digest, cover })
         })
         .collect()
@@ -500,7 +510,8 @@ pub fn remember(root: &Path, items: &[Item]) -> Result<()> {
     }
     for old in fs::read_dir(&shelf)?.flatten().map(|e| e.path()) {
         let stem = old.file_stem().and_then(|s| s.to_str()).unwrap_or_default();
-        if old.extension().is_some_and(|e| e == "png") && !items.iter().any(|i| i.digest == stem) {
+        if stem.len() == 64 && stem.bytes().all(|b| b.is_ascii_hexdigit())
+            && old.extension().is_some_and(|e| e == "png") && !items.iter().any(|i| i.digest == stem) {
             let _ = fs::remove_file(old);
         }
     }
@@ -641,6 +652,9 @@ mod tests {
         }];
         remember(root, &items)?;
         assert_eq!(remembered(root).len(), 1);
+        fs::write(root.join("shelf/notes.png"), b"personal copy")?;
+        remember(root, &items)?;
+        assert_eq!(fs::read(root.join("shelf/notes.png"))?, b"personal copy");
         flip(&root.join(format!("shelf/{digest}.png")))?;
         assert!(remembered(root).is_empty());
         remember(root, &items)?;
