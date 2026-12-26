@@ -9,6 +9,7 @@ import subprocess
 import sys
 
 import notices
+import player_upx
 
 ROOT = Path(__file__).resolve().parents[1]
 TARGETS = {
@@ -69,7 +70,7 @@ def native(env, system, opt):
 
 
 def audit(path, system, env):
-    """Verify the shipped bytes, runtime imports and active Cargo dependencies."""
+    """Check the linked player before UPX changes its embedded bytes and imports."""
     data = path.read_bytes()
     if system == "windows" and len(data) > LIMIT:
         sys.exit(f"Windows player exceeds {LIMIT:,} bytes")
@@ -114,7 +115,8 @@ def main():
     args.add_argument("--opt", choices=("s", "z", "2"), default="s",
                       help="optimize for size (s, z) or build an -O2 comparison (2)")
     args.add_argument("--cart", action="store_true", help="build zeus-cart separately")
-    args.add_argument("--out", type=Path, help="also stage the executable in this directory")
+    args.add_argument("--out", type=Path, help="stage the executable and notices, packing the player with UPX")
+    args.add_argument("--no-upx", action="store_true", help="stage an unpacked player for comparison")
     options = args.parse_args()
     system, opt = options.platform, options.opt
     target = TARGETS[system]
@@ -140,7 +142,17 @@ def main():
         audit(path, system, env)
     if options.out:
         options.out.mkdir(exist_ok=True, parents=True)
-        shutil.copy2(path, options.out)
+        upx = None
+        if not options.cart and not options.no_upx:
+            upx = player_upx.tool()
+            staged = options.out / path.name
+            settings = player_upx.settings(system)
+            player_upx.pack(upx, path, staged, settings)
+            packed = staged.stat().st_size
+            print(f"{staged}: {packed:,} bytes ({packed / size:.1%})  "
+                  f"UPX {player_upx.VERSION} {' '.join(settings)}")
+        else:
+            shutil.copy2(path, options.out)
         shutil.copy2(ROOT / "LICENSE", options.out)
         for project in ("spirv-tools", "spirv-headers"):
             shutil.copy2(ROOT / "vendor" / project / "LICENSE", options.out / (project + "-LICENSE.txt"))
@@ -153,7 +165,7 @@ def main():
             shutil.copytree(ROOT / "sdk", options.out / "sdk", dirs_exist_ok=True)
         # What is compiled in, with the licences it is given out under.
         listed = options.out / ("THIRD-PARTY-zeus-cart.txt" if options.cart else "THIRD-PARTY.txt")
-        count, bare = notices.write(name, target, listed, ("cargo", "+" + NIGHTLY))
+        count, bare = notices.write(name, target, listed, ("cargo", "+" + NIGHTLY), upx=upx)
         print(f"{listed}: the licences of {count} packages")
         for package in bare:
             print("  no licence text in its source:", package)

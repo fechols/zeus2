@@ -1,5 +1,46 @@
 # Zeus 2 release measurements
 
+## UPX release players, December 26, 2026
+
+All three players use **UPX 5.3.1 `--nrv2d -8 --no-filter`**. On the 2 GB Pi 5, level 8 saves **1,449,348 bytes** over the fastest setting for **4.95 ms** more per launch. The builds used the `-Os` player sources at `3e635b0`. Windows also uses `--exact` to retain the original PE layout.
+
+| Player | Linked bytes | Packed bytes | Reduction | Original / packed |
+| --- | ---: | ---: | ---: | ---: |
+| Windows x64 | 13,988,352 | **5,320,704** | 61.96% | 2.63× |
+| Linux x64 | 12,123,120 | **4,986,476** | 58.87% | 2.43× |
+| Pi 5 ARM64 | 11,261,928 | **4,753,132** | 57.79% | 2.37× |
+
+### Cost per process on the Pi 5
+
+[The launch benchmark](tools/benchmark-upx.py) times process creation through the first byte of `zeus2 --version` output. Subtracting the unpacked time in the same round estimates the extra cost of loading and decompressing the player. This includes loader and memory effects. It excludes teardown, game loading and GPU setup.
+
+The sweep covered NRV2B, NRV2D and NRV2E at levels 1 through 9 and `--best`, each with no filter and with ARM64 filters 0x52 and 0x53. The other three packed runs used UPX defaults, `--fast` and `--lzma`. All 93 configurations came from the same linked executable. Each phase used three warmup rounds followed by a new random order each round. The first phase measured 20 rounds and the three fastest settings went through 100 more.
+
+| Setting | Bytes | Median extra time, 20 rounds | Median / p95 extra time, 100 rounds |
+| --- | ---: | ---: | ---: |
+| NRV2D level 1, no filter | 6,202,480 | 54.47 ms | 54.52 / 54.81 ms |
+| NRV2D level 1, 0x52 | 5,976,416 | 58.93 ms | 58.98 / 59.58 ms |
+| **NRV2D level 8, no filter** | **4,753,132** | **59.39 ms** | **59.47 / 63.99 ms** |
+| NRV2D `--best`, no filter | 4,726,436 | 59.89 ms | — |
+| NRV2D `--best`, 0x52 | 4,538,708 | 63.33 ms | — |
+| `--fast` | 5,942,892 | 65.04 ms | — |
+| NRV2E `--best`, 0x52 | 4,522,624 | 65.63 ms | — |
+| UPX default | 4,615,480 | 66.36 ms | — |
+| `--lzma` | 3,663,156 | 291.06 ms | — |
+
+Median time to first output in the final phase was 1.74 ms unpacked and 61.20 ms at level 8. Linux ran with 16 KiB pages on a Raspberry Pi 5 Model B Rev 1.1, Debian 13, kernel 6.18.65+rpt-rpi-2712. The benchmark and its children used core 3 with a warm file cache. Every frequency sample read 2.4 GHz, temperatures ranged from 62.25 to 66.65 °C and the Pi reported no throttling.
+
+### Console and game worker together
+
+The console starts a new copy of the player for each game. A direct launch from the command line pays for both processes. The internal `startup_ms` timer starts after the worker has already opened the cartridge.
+
+| Pi 5 Stress run | Unpacked wall | Packed wall | Difference | Reported startup, unpacked / packed |
+| --- | ---: | ---: | ---: | ---: |
+| 2 frames | 180.26 ms | 300.40 ms | **+120.14 ms** | 135 / 135 ms |
+| 120 frames | 1,827.37 ms | 1,960.45 ms | +133.08 ms | 136 / 135 ms |
+
+[The Stress comparison](tools/benchmark.py) alternated order for five measured rounds after one warmup per player, using `--headless --fixed-step 16.666667 --dev-saves` and private data directories. Times are medians, including rendering and shutdown. The cartridge SHA-256 was `21b8a9f42fba79e06395818a77e4e307015545aec82703bb783e843cc6cfc01b`. Packed and unpacked builds produced matching first and last frames on each host. All nine SDK examples and packed process isolation checks passed on Windows, Linux under WSL and the Pi. Native ARM64 and Linux x64 UPX produced identical Pi players.
+
 ## Checked Zstd storage, December 26, 2026
 
 These `-Os` players use version 3 cartridges. The Windows packer is 3,254,272 bytes. The seven rebuilt examples total 1,273,138 bytes. The worker checks passed on Windows, Linux under WSL and the physical 2 GB Pi 5, including deliberate damage to an unused cart file, Compression Streams and a named save.

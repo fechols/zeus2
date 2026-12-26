@@ -54,7 +54,7 @@ def collect(package, target, cargo=("cargo",)):
     return [known[k] for k in sorted(used) if known[k]["source"]]
 
 
-def write(package, target, out, cargo=("cargo",)):
+def write(package, target, out, cargo=("cargo",), *, upx=None):
     packages = collect(package, target, cargo)
     # Most packages carry the same few texts: each is written once, under
     # the names of all that carry it.
@@ -75,7 +75,12 @@ def write(package, target, out, cargo=("cargo",)):
         "used unchanged, and its source is at the address given.",
         "",
     ]
-    names = {p["name"] for p in packages}
+    if upx is not None:
+        from player_upx import VERSION, LICENCES
+        name = f"UPX {VERSION} decompression stub"
+        lines.append(f"  {name}  (GPL-2.0-or-later with the UPX special exception)  https://upx.github.io/")
+        for item in LICENCES:
+            hold(name, (upx.parent / item).read_text(encoding="utf-8"))
     for name, licence, path in NATIVE:
         # Only what this executable has: the packer has no SDL and no font.
         if name.startswith(PLAYER) and package != "zeus2":

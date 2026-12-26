@@ -20,11 +20,14 @@ def main():
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--frames", type=int, default=120)
     mode.add_argument("--seconds", type=int, help="measure windowed play instead of headless throughput")
+    parser.add_argument("--fixed-step", type=float, help="use fixed frame times (ms) and compare final images")
     parser.add_argument("--uncapped", action="store_true", help="disable the frame cap in temporary windowed settings")
     parser.add_argument("--stage", type=Path, help="copy the winning executable here")
     args = parser.parse_args()
     if args.uncapped and not args.seconds:
         parser.error("--uncapped requires --seconds")
+    if args.fixed_step is not None and (args.seconds is not None or not 0 < args.fixed_step < float("inf")):
+        parser.error("--fixed-step requires a positive finite interval and headless play")
     candidates = {"s": args.s.resolve()}
     if args.baseline:
         candidates["baseline"] = args.baseline.resolve()
@@ -50,6 +53,10 @@ def main():
         options = ["--headless", "--frames", str(args.frames)]
         metrics = ("startup_ms", "elapsed_ms", "frame_p50_us", "frame_p95_us")
         identity = ("driver", "sha256", "first_image_sha256")
+        if args.fixed_step is not None:
+            results["fixed_step_ms"] = args.fixed_step
+            options += ["--fixed-step", str(args.fixed_step), "--dev-saves"]
+            identity += ("image_sha256",)
     order = list(candidates)
     results["order"] = []
     for binary in candidates.values():
@@ -72,15 +79,17 @@ def main():
             for opt in order:
                 report.unlink(missing_ok=True)
                 start = time.perf_counter()
+                # Read to EOF so wait(timeout) polling cannot quantize short launches.
                 subprocess.run([candidates[opt], args.cart.resolve(), *options,
                                 "--data", Path(tmp) / opt, "--report", report],
-                               check=True, timeout=300, stdout=subprocess.DEVNULL)
+                               check=True, timeout=300, stdout=subprocess.PIPE)
                 wall = (time.perf_counter() - start) * 1000
                 run = json.loads(report.read_text(encoding="utf-8"))
                 failed = run["errors"] or run["undeclared_pipelines"] or not run["presented"]
                 if not args.seconds:
                     failed |= (run["presented"] != args.frames or not run["first_image_sha256"] or
-                               not run["audio_frames"] or not run["audio_peak"])
+                               not run["audio_frames"] or not run["audio_peak"] or
+                               (args.fixed_step is not None and not run["image_sha256"]))
                 if failed:
                     raise SystemExit(f"Stress run failed for {label(opt)} {run}")
                 for key in identity:

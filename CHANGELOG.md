@@ -42,6 +42,7 @@ What changed since the last development build:
 
 ### For developers
 
+- `tools/build.py --out` packs release players with UPX 5.3.1 on Windows, Linux and Pi 5. Use `--no-upx` for an unpacked copy. The SDK tool stays unpacked.
 - `zeus-cart --help` and `--version`; errors name the file; a packed cartridge is readable by everyone on Linux; `.DS_Store`, `Thumbs.db` and `desktop.ini` are not packed.
 - `sdk/build.sh` works from a path with spaces, finds the WASI SDK on macOS and arm64 hosts, and says when it is missing.
 - `zeus2 --version` and `--help`.

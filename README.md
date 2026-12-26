@@ -60,13 +60,15 @@ Zeus 2 is a **retro game console for Windows, Linux and Raspberry Pi 5**. Each g
 
 ## 📦 Incredibly compact
 
-| Platform | CPU target | Player size |
+| Platform | CPU target | Packed player |
 | --- | --- | ---: |
-| Windows | x86-64-v3 | **13.99 MB** |
-| Linux | x86-64-v3 | **12.13 MB** |
-| Raspberry Pi 5 | Cortex-A76, 64-bit Linux | **11.28 MB** |
+| Windows | x86-64-v3 | **5.32 MB** |
+| Linux | x86-64-v3 | **4.99 MB** |
+| Raspberry Pi 5 | Cortex-A76, 64-bit Linux | **4.75 MB** |
 
-All three builds require a **Vulkan 1.3 driver** and include SDL3. The Windows and Linux players need a processor with AVX2, FMA and BMI2 (x86-64-v3: Intel Haswell or AMD Excavator and later); on an older one Zeus 2 says so and exits. The standalone Windows executable also includes the C runtime. Linux and Pi 5 use the system C and C++ runtimes (`libstdc++.so.6`). The table shows uncompressed executable sizes in decimal MB. See the [full measurements](MEASUREMENTS.md) for exact byte counts and frame times.
+All three builds require a **Vulkan 1.3 driver** and include SDL3. The Windows and Linux players need a processor with AVX2, FMA and BMI2 (x86-64-v3: Intel Haswell or AMD Excavator and later); on an older one Zeus 2 says so and exits. The standalone Windows executable also includes the C runtime. Linux and Pi 5 use the system C and C++ runtimes (`libstdc++.so.6`).
+
+Sizes are in decimal MB for the [measured builds](MEASUREMENTS.md) from `3e635b0`. The player unpacks itself in memory at launch. On the Pi 5 this adds about **59 ms per process**, once for the console and again for each game worker.
 
 <p align="center">
   <strong>No cloud. No subscriptions. No networking. Just games.</strong><br>
@@ -166,6 +168,10 @@ python tools/build.py --cart --out target/release
 
 The first build produces the `zeus2` player. The second produces `zeus-cart`, the separate developer tool for packing and validating games. Both use **`-Os`** by default.
 
+Player builds with `--out` use [UPX 5.3.1](https://github.com/upx/upx/releases/tag/v5.3.1) with `--nrv2d -8 --no-filter` on every target. Windows adds `--exact` to preserve the PE layout. The build checks the linked player, packs a separate copy, runs `upx -t` and verifies that unpacking restores every byte before replacing the staged player. Cargo outputs and `zeus-cart` stay unpacked. Use `--no-upx` with `--out` to stage an unpacked player.
+
+On first use the build downloads the official archive for the **build host**, verifies its SHA-256 and caches the tool in `$CARGO_TARGET_DIR/tools` (default `target/tools`). For a first build offline, extract the official release and set `ZEUS_UPX` to its executable with `LICENSE` and `COPYING` beside it. The build verifies those files on every use. Players need no installed copy of UPX.
+
 <details>
 <summary>Raspberry Pi 5, release settings and tests</summary>
 
@@ -177,13 +183,36 @@ Run the workspace tests with Cargo. To build and play all nine examples, install
 
 ```sh
 cargo test --locked --profile checks --workspace --features zeus-cart/tool
+python tools/check-upx.py
 sh tools/check-examples.sh
 sh tools/check-usability.sh
 ```
 
-[CI](.github/workflows/ci.yml) runs the workspace tests on Windows and Linux for every push.
+[CI](.github/workflows/ci.yml) runs the workspace tests on Windows and Linux for every push. It also packs the checks-profile player and isolation test, checks the player version and runs the sandboxed worker.
 
 The example checks exercise the actual worker, verify graphics and audio output, and use temporary profiles. The usability checks include updating a game, saving during shutdown and reopening the on-screen keyboard. The Python checks use system libzstd as an independent reader and writer. They use `libzstd.so.1` on Linux or Git for Windows' `mingw64/bin/libzstd.dll`. Set `ZEUS_LIBZSTD` to override the library path. For cross-builds, copy the generated cartridges and both `tools/check-player.py` and `tools/checked_zstd.py` to the target and run `python3 tools/check-player.py ./zeus2 path/to/carts`.
+
+</details>
+
+<details>
+<summary>Measuring UPX launch overhead on a Pi 5</summary>
+
+On the Linux cross-build host, prepare copies of one audited player. Use a separate folder for the candidates.
+
+```sh
+sh tools/build-pi-cross.sh --no-upx --out target/pi-raw
+python3 tools/benchmark-upx.py prepare target/pi-raw/zeus2 target/candidates
+sh tools/build-pi-cross.sh --out target/packed
+```
+
+Copy `candidates/`, `packed/`, both Python benchmark scripts from `tools/` and the example `stress.zcart` to one directory on the Pi, preserving execute permissions. Run there with an idle CPU and `vcgencmd` available.
+
+```sh
+python3 benchmark-upx.py measure candidates pi-upx.json
+python3 benchmark.py --s packed/zeus2 --baseline candidates/raw --cart stress.zcart --frames 2 --fixed-step 16.666667 --output pi-launch.json
+```
+
+The first command times the interval to the first byte of `--version` output, subtracting the unpacked time in each round. It reports the fastest setting without changing the release configuration. The second checks both frame hashes and records the wall time for the console and worker together. Use `--frames 120` for the longer comparison.
 
 </details>
 
@@ -208,4 +237,4 @@ Each candidate warms up once. Five measured rounds rotate the order. The script 
 
 ## Licence
 
-Zeus 2 uses the [MIT licence](LICENSE). The executable also contains other people's work: SDL 3, SPIRV-Tools, Opus, Noto Sans and some 200 Rust packages, most under MIT or Apache-2.0 and the Symphonia FLAC and Vorbis decoders under MPL-2.0. `python tools/build.py --out DIR` writes their licences and notices to `THIRD-PARTY.txt` beside the executable (`python tools/notices.py` writes the file alone). Give that file, [LICENSE](LICENSE) and [the SIL Open Font License](assets/NotoSans-OFL.txt) with every copy of Zeus 2.
+Zeus 2 uses the [MIT licence](LICENSE). The executable also contains other people's work: SDL 3, SPIRV-Tools, Opus, Noto Sans and some 200 Rust packages, most under MIT or Apache-2.0 and the Symphonia FLAC and Vorbis decoders under MPL-2.0. `python tools/build.py --out DIR` writes their licences and notices to `THIRD-PARTY.txt` beside the executable. For packed players this includes the [UPX stub licence and special exception](https://github.com/upx/upx/blob/v5.3.1/LICENSE). Give the matching notices, [LICENSE](LICENSE) and [the SIL Open Font License](assets/NotoSans-OFL.txt) with every copy of Zeus 2.

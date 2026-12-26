@@ -33,6 +33,8 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - run: cargo test --locked --profile checks --workspace --features zeus-cart/tool
+      - name: Packed player and worker isolation
+        run: python tools/check-upx.py
       - name: Licences of what is compiled in
         shell: bash
         run: |
