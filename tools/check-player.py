@@ -6,7 +6,7 @@ import os
 from pathlib import Path
 import subprocess
 import tempfile
-from checked_zstd import read_cart, write_cart, read_json, write_json
+from checked_zstd import frames, read_cart, write_cart, read_json, write_json
 
 
 def check(ok, message):
@@ -19,6 +19,38 @@ def variant(source, destination, changes):
     files = read_cart(source)
     files.update(changes)
     write_cart(destination, files)
+
+
+def check_save_menu(player, cart, data, digest):
+    """Drive the actual confirmation dialog and its background worker."""
+    shelf = data / "games"
+    shelf.mkdir()
+    (shelf / "save.zcart").write_bytes(cart.read_bytes())
+    local = data / "saves" / "0" / (digest + ".zst")
+    undo = local.with_suffix(".undo.zst")
+
+    def payload():
+        blob, = local.with_suffix(".files").glob("*.zst")
+        return b"".join(frames(blob.read_bytes()))
+
+    def choose(answer):
+        env = dict(os.environ, SDL_VIDEO_DRIVER="dummy", SDL_RENDER_DRIVER="software", SDL_AUDIO_DRIVER="dummy")
+        # Up wraps to the last action, Delete or Bring back previous saves.
+        # The script closes promptly to exercise shutdown with a pending job.
+        result = subprocess.run(
+            [player, "--copy", "--data", data, "--games", shelf,
+             "--shell-script", "wait:1500 more up ok " + answer],
+            capture_output=True, timeout=30, env=env,
+        )
+        check(result.returncode == 0, result.stderr.decode(errors="replace"))
+
+    original = payload()
+    choose("back")
+    check(local.exists() and not undo.exists() and payload() == original, "Cancel changed the save")
+    choose("down ok")
+    check(undo.exists() and not local.exists(), "Delete did not keep an undo copy")
+    choose("down ok")
+    check(local.exists() and not undo.exists() and payload() == original, "Undo changed the save")
 
 
 def exercise(player, carts, root):
@@ -80,6 +112,7 @@ def exercise(player, carts, root):
             check("compression: all well" in log, log)
         if game == "save":
             check("played 1 times" in log and "saved on pagehide: yes" in log, log)
+            check_save_menu(player, carts / "save.zcart", root / "local", r["sha256"])
             # The second run reads what the first one wrote as it closed.
             _, log = run(game, *flags)
             check("played 2 times" in log, log)
