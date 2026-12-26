@@ -156,7 +156,11 @@ fn main() -> Result<()> {
     let mut report = serde_json::json!({});
     let result = execute(opts, &mut report);
     if desktop && let Err(e) = &result && e.downcast_ref::<shell::Seen>().is_none() {
-        alert(&format!("{e:#}"))
+        // In the system's language what can be, and then what the console knows.
+        alert(&match e.downcast_ref::<Running>() {
+            Some(_) => shell::said("alreadyRunning"),
+            None => format!("{}\n\n{e:#}", shell::said("consoleError")),
+        })
     }
     if print {
         let error = result.as_ref().err().map(|e| format!("{e:#}")).or_else(|| report["error"].as_str().map(String::from));
@@ -194,16 +198,36 @@ fn execute(opts: Options, report: &mut serde_json::Value) -> Result<()> {
     let bench = shell::Bench { copy: opts.copy, fullscreen: opts.fullscreen, seconds: opts.seconds, collect: opts.report.is_some(), watch: opts.watch, dev_saves: opts.dev_saves };
     shell::run(opts.cart, opts.games, opts.shell_script, root, settings, bench, report)
 }
+/// Another Zeus 2 has this library open.
+#[derive(Debug)]
+struct Running;
+impl std::fmt::Display for Running {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.write_str("Zeus 2 is already running. Close it first, or switch to its window.")
+    }
+}
+impl std::error::Error for Running {}
 /// The library's lock, or the reason this console may not have it.
 fn only(root: &std::path::Path) -> Result<std::fs::File> {
     let path = root.join("console.lock");
     let file = std::fs::OpenOptions::new().create(true).truncate(false).write(true).open(&path).with_context(|| format!("cannot write in {}", root.display()))?;
     match file.try_lock() {
         Ok(()) => Ok(file),
-        Err(std::fs::TryLockError::WouldBlock) => bail!("Zeus 2 is already running. Close it first, or switch to its window."),
+        Err(std::fs::TryLockError::WouldBlock) => Err(Running.into()),
         Err(std::fs::TryLockError::Error(e)) => Err(e).with_context(|| format!("cannot lock the library in {}", root.display())),
     }
 }
+
+#[test]
+fn a_busy_library_uses_the_localized_running_alert() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let held = only(root.path())?;
+    assert!(only(root.path()).unwrap_err().is::<Running>());
+    drop(held);
+    only(root.path())?;
+    Ok(())
+}
+
 /// The `n`th percentile of sorted `v`, or 0 of none.
 fn percentile(v: &[u64], n: usize) -> u64 {
     v.get((v.len() * n).div_ceil(100).saturating_sub(1)).copied().unwrap_or(0)

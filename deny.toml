@@ -26,9 +26,3 @@ multiple-versions = "allow"
 [sources]
 unknown-registry = "deny"
 unknown-git = "deny"
-
-# Zap names no licence of its own in its manifest: the repository's covers it.
-[[licenses.clarify]]
-crate = "zap"
-expression = "MIT"
-license-files = []

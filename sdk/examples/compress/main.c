@@ -54,5 +54,5 @@ int main(void) {
     printf(failures ? "compression: %d FAILED\n" : "compression: all well\n", failures);
     fflush(stdout);
     windowClose();
-    return 0;
+    return failures != 0;
 }

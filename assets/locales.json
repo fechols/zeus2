@@ -84,7 +84,9 @@
     "savesFailed": "The save action could not be completed",
     "settingsFailed": "Settings could not be saved. The drive may be full.",
     "shotFailed": "The screenshot could not be saved",
-    "modeFailed": "This display mode is not available here"
+    "modeFailed": "This display mode is not available here",
+    "alreadyRunning": "Zeus 2 is already running. Close it first, or switch to its window.",
+    "consoleError": "Zeus 2 ran into a problem"
   },
   "zh-Hans": {
     "settings": "设置",
@@ -171,7 +173,9 @@
     "savesFailed": "存档操作未能完成",
     "settingsFailed": "无法保存设置，磁盘可能已满。",
     "shotFailed": "无法保存截图",
-    "modeFailed": "此显示模式在这里不可用"
+    "modeFailed": "此显示模式在这里不可用",
+    "alreadyRunning": "Zeus 2 已在运行。请先关闭它，或切换到它的窗口。",
+    "consoleError": "Zeus 2 遇到了问题"
   },
   "ru": {
     "settings": "Настройки",
@@ -258,7 +262,9 @@
     "savesFailed": "Не удалось выполнить действие с сохранениями",
     "settingsFailed": "Не удалось сохранить настройки. Возможно, диск заполнен.",
     "shotFailed": "Не удалось сохранить снимок экрана",
-    "modeFailed": "Этот режим экрана здесь недоступен"
+    "modeFailed": "Этот режим экрана здесь недоступен",
+    "alreadyRunning": "Zeus 2 уже запущен. Сначала закройте его или переключитесь на его окно.",
+    "consoleError": "В Zeus 2 возникла проблема"
   },
   "es-ES": {
     "settings": "Ajustes",
@@ -345,7 +351,9 @@
     "savesFailed": "No se pudo completar la acción con las partidas guardadas",
     "settingsFailed": "No se pudieron guardar los ajustes. Puede que el disco esté lleno.",
     "shotFailed": "No se pudo guardar la captura",
-    "modeFailed": "Este modo de pantalla no está disponible aquí"
+    "modeFailed": "Este modo de pantalla no está disponible aquí",
+    "alreadyRunning": "Zeus 2 ya se está ejecutando. Ciérralo primero o cambia a su ventana.",
+    "consoleError": "Zeus 2 ha tenido un problema"
   },
   "pt-BR": {
     "settings": "Configurações",
@@ -432,7 +440,9 @@
     "savesFailed": "Não foi possível concluir a ação com os jogos salvos",
     "settingsFailed": "Não foi possível salvar as configurações. O disco pode estar cheio.",
     "shotFailed": "Não foi possível salvar a captura de tela",
-    "modeFailed": "Este modo de tela não está disponível aqui"
+    "modeFailed": "Este modo de tela não está disponível aqui",
+    "alreadyRunning": "O Zeus 2 já está em execução. Feche-o primeiro ou mude para a janela dele.",
+    "consoleError": "O Zeus 2 encontrou um problema"
   },
   "de": {
     "settings": "Einstellungen",
@@ -519,7 +529,9 @@
     "savesFailed": "Die Aktion mit den Spielständen ist fehlgeschlagen",
     "settingsFailed": "Die Einstellungen konnten nicht gespeichert werden. Vielleicht ist der Datenträger voll.",
     "shotFailed": "Der Screenshot konnte nicht gespeichert werden",
-    "modeFailed": "Dieser Anzeigemodus ist hier nicht verfügbar"
+    "modeFailed": "Dieser Anzeigemodus ist hier nicht verfügbar",
+    "alreadyRunning": "Zeus 2 läuft bereits. Schließe es zuerst oder wechsle zu seinem Fenster.",
+    "consoleError": "Bei Zeus 2 ist ein Problem aufgetreten"
   },
   "fr": {
     "settings": "Paramètres",
@@ -606,7 +618,9 @@
     "savesFailed": "L’action sur les sauvegardes a échoué",
     "settingsFailed": "Impossible d’enregistrer les paramètres. Le disque est peut-être plein.",
     "shotFailed": "Impossible d’enregistrer la capture d’écran",
-    "modeFailed": "Ce mode d’affichage n’est pas disponible ici"
+    "modeFailed": "Ce mode d’affichage n’est pas disponible ici",
+    "alreadyRunning": "Zeus 2 est déjà en cours d’exécution. Fermez-le d’abord ou passez à sa fenêtre.",
+    "consoleError": "Zeus 2 a rencontré un problème"
   },
   "ja": {
     "settings": "設定",
@@ -693,7 +707,9 @@
     "savesFailed": "セーブデータの操作を完了できませんでした",
     "settingsFailed": "設定を保存できませんでした。ディスクがいっぱいかもしれません。",
     "shotFailed": "スクリーンショットを保存できませんでした",
-    "modeFailed": "この表示モードはここでは使えません"
+    "modeFailed": "この表示モードはここでは使えません",
+    "alreadyRunning": "Zeus 2 はすでに起動しています。先に終了するか、そのウィンドウに切り替えてください。",
+    "consoleError": "Zeus 2 で問題が発生しました"
   },
   "pl": {
     "settings": "Ustawienia",
@@ -780,6 +796,8 @@
     "savesFailed": "Nie udało się wykonać operacji na zapisach",
     "settingsFailed": "Nie udało się zapisać ustawień. Dysk może być pełny.",
     "shotFailed": "Nie udało się zapisać zrzutu ekranu",
-    "modeFailed": "Ten tryb wyświetlania jest tutaj niedostępny"
+    "modeFailed": "Ten tryb wyświetlania jest tutaj niedostępny",
+    "alreadyRunning": "Zeus 2 jest już uruchomiony. Najpierw go zamknij lub przełącz się na jego okno.",
+    "consoleError": "Zeus 2 napotkał problem"
   }
 }
