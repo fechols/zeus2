@@ -38,7 +38,13 @@ jobs:
       - name: Licences of what is compiled in
         shell: bash
         run: |
-          python tools/notices.py --target "$(rustc -vV | sed -n 's/^host: //p')" -o THIRD-PARTY.txt
+          target="$(rustc -vV | sed -n 's/^host: //p')"
+          python tools/notices.py --target "$target" -o THIRD-PARTY.txt
+          python tools/notices.py --target "$target" --package zeus-cart -o THIRD-PARTY-zeus-cart.txt
+          # These dependencies belong to the packer, not the cartridge reader.
+          for package in walkdir memmap2 tempfile; do
+            grep -q "^  $package " THIRD-PARTY-zeus-cart.txt
+          done
   # No package with a known vulnerability, and no licence the notices do not cover.
   deny:
     runs-on: ubuntu-24.04
