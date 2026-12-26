@@ -16,7 +16,7 @@
   <a href="MEASUREMENTS.md">Benchmarks</a>
 </p>
 
-Zeus 2 is an **offline game console for Windows, Linux and Raspberry Pi 5**. Each game fits in a single `.zcart` file. Copy it to your games folder, grab a controller and pick a game from the shelf.
+Zeus 2 is a **retro game console for Windows, Linux and Raspberry Pi 5**. Each game fits in a single `.zcart` file. Copy it to your games folder, grab a controller and pick a game from the shelf.
 
 ## 🎮 Built for gaming
 
