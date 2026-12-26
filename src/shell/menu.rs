@@ -113,10 +113,23 @@ struct Ask {
     nav: Nav,
 }
 impl Keyboard {
-    fn draw(&mut self, ui: &mut Ui, k: Keys) -> bool {
+    fn draw(&mut self, ui: &mut Ui, k: Keys, locale: &str) -> bool {
         let pin = self.field == Edit::Pin;
+        // The letters a name or a title in this language has besides A to Z.
+        // (Chinese and Japanese are typed with a real keyboard.)
+        let more = match locale {
+            _ if pin => "",
+            "ru" => "АБВГДЕЁЖЗИЙКЛМНОПРСТУФХЦЧШЩЪЫЬЭЮЯ",
+            "de" => "ÄÖÜß",
+            "fr" => "ÀÂÇÉÈÊËÎÏÔÙÛ",
+            "es-ES" => "ÁÉÍÑÓÚÜ",
+            "pt-BR" => "ÁÂÃÇÉÊÍÓÔÕÚ",
+            "pl" => "ĄĆĘŁŃÓŚŹŻ",
+            _ => "",
+        };
         let (cols, max) = if pin { (3, 12usize) } else { (10, 32) };
         let mut keys: Vec<String> = (if pin { "1234567890" } else { "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_. " }).chars().map(String::from).collect();
+        keys.extend(more.chars().map(String::from));
         keys.extend(["‹×".into(), "OK".into()]);
         // A real keyboard types straight into the field.
         let room = max.saturating_sub(self.text.chars().count());
@@ -171,7 +184,7 @@ pub struct Menu {
     new_pin: Option<String>,
     /// Saves being copied, on a thread of their own: a slow drive does not
     /// stop the picture. What it has to say when it is done.
-    work: Option<std::thread::JoinHandle<String>>,
+    work: Option<std::thread::JoinHandle<Result<String, String>>>,
 }
 pub enum Action {
     /// Which, and whether it shares the saves of the version before it.
@@ -348,7 +361,12 @@ impl Menu {
         let mut action = None;
         // While saves are copied nothing else is asked of the console.
         if let Some(work) = self.work.take_if(|w| w.is_finished()) {
-            self.message = work.join().unwrap_or_else(|_| "the copy stopped".into());
+            // Said in the player's language, with what the console knows of it.
+            self.message = match work.join() {
+                Ok(Ok(done)) => done,
+                Ok(Err(e)) => format!("{} ({e})", t["savesFailed"]),
+                Err(_) => t["savesFailed"].clone(),
+            };
             self.usage = None;
         }
         if self.work.is_some() {
@@ -360,7 +378,7 @@ impl Menu {
                 self.keyboard = None;
                 return None;
             }
-            if kb.draw(ui, k) {
+            if kb.draw(ui, k, &s.locale) {
                 let kb = self.keyboard.take().unwrap();
                 match kb.field {
                     Edit::Name if !kb.text.trim().is_empty() => s.active().name = kb.text,
@@ -453,7 +471,7 @@ impl Menu {
                             "recoverSaves" => crate::saves::transfer(&a, &b, true).map(|(n, skipped)| format!("{done} {n}/{}", n + skipped)),
                             _ => library::copy_save(&a, &b).map(|_| done.clone()),
                         };
-                        result.unwrap_or_else(|e| format!("{e:#}"))
+                        result.map_err(|e| format!("{e:#}"))
                     }));
                 }
                 Pending::Saves(..) => {}

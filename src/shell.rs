@@ -605,8 +605,9 @@ fn splash(ui: &mut Ui, title: &str, progress: u8) {
         return ui.busy(ui.w / 2. - 32., ui.h * 0.72 + 64., 14.);
     }
     let (w, x, y) = (280., ui.w / 2. - 140., ui.h * 0.72 + 68.);
-    let panel = ui.panel();
-    ui.fill(x, y, w, 6., panel);
+    // The whole of the way is seen with high contrast too, where a panel is black.
+    let track = if ui.contrast { ui.dim() } else { ui.panel() };
+    ui.fill(x, y, w, 6., track);
     ui.fill(x, y, w * f32::from(progress) / 100., 6., CYAN);
 }
 
@@ -806,7 +807,7 @@ pub fn run(cart: Option<PathBuf>, mut roots: Vec<PathBuf>, script: Option<String
                 })();
                 if let Err(e) = changed {
                     eprintln!("zeus2: the display mode stays as it was: {e}");
-                    menu.message = e;
+                    menu.message = format!("{} ({e})", strings[&settings.locale]["modeFailed"]);
                     if c.mode != 0 {
                         desktop = None;
                         settings.console.mode = 0;
@@ -1150,7 +1151,7 @@ pub fn run(cart: Option<PathBuf>, mut roots: Vec<PathBuf>, script: Option<String
             // A full disk is said, and is no reason to end a game being played.
             if let Err(e) = settings.save(&root) {
                 eprintln!("zeus2: the settings are not kept: {e:#}");
-                menu.message = format!("{e:#}");
+                menu.message = format!("{} ({e:#})", strings[&settings.locale]["settingsFailed"]);
             }
             saved = serde_json::to_string(&settings)?;
         }
@@ -1169,7 +1170,7 @@ pub fn run(cart: Option<PathBuf>, mut roots: Vec<PathBuf>, script: Option<String
             let path = dir.join(format!("zeus-{}.png", std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis())));
             menu.message = match std::fs::create_dir_all(&dir).map_err(anyhow::Error::from).and_then(|()| capture(&ui, &path)) {
                 Ok(()) => format!("{} — {}", strings[&settings.locale]["shotSaved"], path.display()),
-                Err(e) => format!("{e:#}"),
+                Err(e) => format!("{} ({e:#})", strings[&settings.locale]["shotFailed"]),
             };
         }
         if let Some(path) = snap {

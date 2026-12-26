@@ -63,8 +63,8 @@ Zeus 2 is a **retro game console for Windows, Linux and Raspberry Pi 5**. Each g
 | Platform | CPU target | Player size |
 | --- | --- | ---: |
 | Windows | x86-64-v3 | **13.99 MB** |
-| Linux | x86-64-v3 | **12.12 MB** |
-| Raspberry Pi 5 | Cortex-A76, 64-bit Linux | **11.26 MB** |
+| Linux | x86-64-v3 | **12.13 MB** |
+| Raspberry Pi 5 | Cortex-A76, 64-bit Linux | **11.28 MB** |
 
 All three builds require a **Vulkan 1.3 driver** and include SDL3. The Windows and Linux players need a processor with AVX2, FMA and BMI2 (x86-64-v3: Intel Haswell or AMD Excavator and later); on an older one Zeus 2 says so and exits. The standalone Windows executable also includes the C runtime. Linux and Pi 5 use the system C and C++ runtimes (`libstdc++.so.6`). The table shows uncompressed executable sizes in decimal MB. See the [full measurements](MEASUREMENTS.md) for exact byte counts and frame times.
 

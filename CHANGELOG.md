@@ -21,6 +21,9 @@ What changed since the last development build:
 - Settings and the pause menu name the buttons that leave them. F12 saves the shelf's own screen when no game is on.
 - Backing up, restoring and deleting saves no longer stop the picture on a slow drive.
 - A display that refuses a mode says so, and the console stays in a window.
+- The on-screen keyboard has the letters of the console's language besides A to Z: Cyrillic, and the accented letters of German, French, Spanish, Portuguese and Polish.
+- What goes wrong with saves, settings, a screenshot or a display mode is said in the player's language.
+- With high contrast the loading bar's track and the waiting squares are seen.
 - Zeus 2 says in a window why it could not start, and on a processor without AVX2 says that instead of crashing.
 - Translations: corrected German, Russian, Polish and French strings; "Favourites" and "Recent" tabs.
 
@@ -47,4 +50,6 @@ What changed since the last development build:
 - `wgpuTextureGetFormat`, `wgpuTextureGetDimension`, `wgpuTextureGetUsage` and `wgpuBufferGetUsage` answer.
 - An AudioParam released by the game and asked for again is a new handle, not the stale one.
 - A ninth example, `save`, shows progress kept between runs.
+- `web.h` says how many frame callbacks and listeners there can be.
+- CI checks the packages for known vulnerabilities and for licences the notices do not cover (`deny.toml`).
 - A rejected cartridge is inspected once, not at every scan; the shelf index is written only when it changes.

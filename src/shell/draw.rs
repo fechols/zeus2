@@ -148,7 +148,7 @@ impl<'a> Ui<'a> {
     pub fn busy(&mut self, x: f32, y: f32, size: f32) {
         let lit = self.start.elapsed().as_millis() / 220 % 3;
         for i in 0..3 {
-            self.fill(x + i as f32 * size * 1.8, y, size, size, if i == lit { CYAN } else { self.panel() })
+            self.plate(x + i as f32 * size * 1.8, y, size, size, i == lit)
         }
     }
     pub fn clip(&mut self, area: Option<(f32, f32, f32, f32)>) {

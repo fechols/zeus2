@@ -16,7 +16,7 @@ jobs:
         os: [windows-latest, ubuntu-24.04]
     runs-on: ${{ matrix.os }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
         with:
           submodules: true
       - name: Linux build dependencies
@@ -37,3 +37,11 @@ jobs:
         shell: bash
         run: |
           python tools/notices.py --target "$(rustc -vV | sed -n 's/^host: //p')" -o THIRD-PARTY.txt
+  # No package with a known vulnerability, and no licence the notices do not cover.
+  deny:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v5
+      - uses: EmbarkStudios/cargo-deny-action@v2
+        with:
+          arguments: --locked

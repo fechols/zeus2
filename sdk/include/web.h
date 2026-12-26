@@ -17,7 +17,10 @@ extern "C" {
 #endif
 
 /* ---- HTML: the frame loop, the window, the console -------------------- */
-/* `main` sets the game up, asks for its first frame and returns. */
+/* `main` sets the game up, asks for its first frame and returns.
+ * Up to 16 frame callbacks can wait at once: one more is not taken, and its
+ * id is 0. Callbacks and listeners run on the game's first thread. The lists
+ * of them have no lock: ask for frames and add listeners from that thread. */
 typedef void (*FrameRequestCallback)(double milliseconds);
 uint32_t requestAnimationFrame(FrameRequestCallback callback);
 void cancelAnimationFrame(uint32_t id);
@@ -205,6 +208,8 @@ typedef struct Event {
 _Static_assert(sizeof(Event) == 64, "the console sends events of 64 bytes");
 _Static_assert(sizeof(Gamepad) == 384, "the console sends gamepads of 384 bytes");
 _Static_assert(sizeof(SensorReading) == 32 && sizeof(FontData) == 224, "the console's records");
+/* A kind of event has up to 4 listeners; a fifth is not added. Adding one
+ * that is there already does nothing. */
 typedef void (*EventListener)(const Event *event);
 void addEventListener(EventType type, EventListener listener);
 void removeEventListener(EventType type, EventListener listener);
