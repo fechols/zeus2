@@ -8,6 +8,10 @@ use wasmparser::{Parser, Validator};
 mod archive;
 #[cfg(feature = "tool")]
 mod ktx;
+#[cfg(feature = "tool")]
+mod pack;
+#[cfg(feature = "tool")]
+pub use pack::PackOptions;
 pub use archive::CART_LIMIT;
 pub mod zstd;
 
@@ -271,6 +275,12 @@ pub fn pack(root: &Path, output: &Path) -> Result<()> {
 
 #[cfg(feature = "tool")]
 pub fn pack_with_manifest(root: &Path, output: &Path) -> Result<Manifest> {
+    pack_with_options(root, output, PackOptions::default())
+}
+
+#[cfg(feature = "tool")]
+pub fn pack_with_options(root: &Path, output: &Path, options: PackOptions) -> Result<Manifest> {
+    options.check()?;
     let root = root.canonicalize().with_context(|| format!("cannot open {}", root.display()))?;
     ensure!(root.is_dir(), "pack a directory containing manifest.json");
     let parent = output
@@ -286,7 +296,7 @@ pub fn pack_with_manifest(root: &Path, output: &Path) -> Result<Manifest> {
         "put the output outside the cartridge directory"
     );
     let mut temp = tempfile::NamedTempFile::new_in(parent)?;
-    archive::pack(&root, temp.as_file_mut())?;
+    archive::pack(&root, temp.as_file_mut(), options)?;
     let manifest = validate(temp.path())?;
     // A temporary file is its owner's alone: a cartridge is for whoever
     // has the games folder.

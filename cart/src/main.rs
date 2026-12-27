@@ -1,10 +1,11 @@
-use anyhow::{Result, bail};
+use anyhow::{Context, Result, bail};
 use std::path::Path;
 
 const USAGE: &str = "usage: zeus-cart new [--lang c|cpp|rust] <dir>  start a game
        zeus-cart build <dir>                   build a Rust cartridge program
        zeus-cart dev <dir> [-- options]        run and reload a Rust project
-       zeus-cart pack <dir> -o <game.zcart>   check the folder and write it as one cartridge
+       zeus-cart pack <dir> -o <game.zcart> [--level N] [--jobs N]
+           Zstd level 1-22 (default 22), up to N workers (default all physical cores)
        zeus-cart validate <game.zcart>        check a cartridge as the console will
        zeus-cart --version";
 const MAIN: &str = include_str!("starter.c");
@@ -92,12 +93,30 @@ zeus = {{ path = {sdk:?} }}
     );
     Ok(())
 }
+
+fn pack_args<'a>(args: &[&'a str]) -> Result<(&'a str, &'a str, zeus_cart::PackOptions)> {
+    let (mut dir, mut out) = (None, None);
+    let mut options = zeus_cart::PackOptions::default();
+    let mut args = args.iter().copied();
+    while let Some(arg) = args.next() {
+        match arg {
+            "-o" if out.is_none() => out = Some(args.next().context(USAGE)?),
+            "--level" => options.level = args.next().context(USAGE)?.parse().context("invalid --level")?,
+            "--jobs" => options.jobs = args.next().context(USAGE)?.parse().context("invalid --jobs")?,
+            path if dir.is_none() && !path.starts_with('-') => dir = Some(path),
+            _ => bail!(USAGE),
+        }
+    }
+    Ok((dir.context(USAGE)?, out.context(USAGE)?, options))
+}
+
 fn main() -> Result<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
     let (file, m) = match args[..] {
-        ["pack", dir, "-o", out] | ["pack", "-o", out, dir] => {
-            (out, zeus_cart::pack_with_manifest(Path::new(dir), Path::new(out))?)
+        ["pack", ref args @ ..] => {
+            let (dir, out, options) = pack_args(args)?;
+            (out, zeus_cart::pack_with_options(Path::new(dir), Path::new(out), options)?)
         }
         ["new", dir] => return new(Path::new(dir), "c"),
         ["new", "--lang", lang, dir] | ["new", dir, "--lang", lang] => return new(Path::new(dir), lang),
@@ -116,6 +135,19 @@ fn main() -> Result<()> {
         _ => bail!(USAGE),
     };
     println!("{}  {}  {file}", m.id, m.title);
+    Ok(())
+}
+
+#[test]
+fn pack_defaults_and_overrides() -> Result<()> {
+    let (dir, out, defaults) = pack_args(&["game", "-o", "game.zcart"])?;
+    assert_eq!((dir, out), ("game", "game.zcart"));
+    assert_eq!(defaults.level, 22);
+    assert!(defaults.jobs >= 1);
+    let (_, _, options) = pack_args(&["--level", "7", "-o", "game.zcart", "game", "--jobs", "1"])?;
+    assert_eq!((options.level, options.jobs), (7, 1));
+    assert!(pack_args(&["game", "-o", "game.zcart", "--jobs"]).is_err());
+    assert!(pack_args(&["game", "-o", "game.zcart", "--unknown"]).is_err());
     Ok(())
 }
 

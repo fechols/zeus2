@@ -332,6 +332,10 @@ The cartridge can hold four decoders and 256 frame handles. Each decoder accepts
 
 Version 3 replaces the old ZIP container with independent Zstd frames. The worker verifies the directory, manifest, WASM, shaders, pipelines, textures and all other files before starting the game. A later `fetchRange` of a large file decompresses only the requested blocks that are absent from the cache. SHA-256 of the packed cartridge still identifies a build for save isolation.
 
+`zeus-cart pack` and `zeus-cart dev` use libzstd level 22 by default. The packer runs one compressor per available physical core, sharing the work across files and the frames of large files. It buffers a limited number of frames, writes them in order to one temporary cartridge and validates it before replacing the output.
+
+For quicker builds, try `zeus-cart pack game -o game.zcart --level 7`. Levels 1 through 22 are accepted. Add `--jobs 4` to limit compression to four workers and reduce peak memory use. Changing the worker count preserves the packed bytes. Switching encoders or levels can change the cartridge SHA-256 and therefore its save identity. Use [developer saves](#while-you-work) to share progress across builds.
+
 The first decoded bytes are `ZCART3\r\n`, the directory JSON length as a little-endian `u32`, then a UTF-8 JSON array of `[path, decoded_byte_count]` pairs with `manifest.json` first. File contents follow in directory order. The directory and each file start a new frame. Each frame decodes to exactly 1 MiB except the last frame of each object. Empty files have one checked empty frame. The limits are 65,536 files, 80 MiB of directory JSON, 64 KiB of manifest and 8 GiB each for the packed cartridge and total decoded file data.
 
 Compile for `wasm32-wasip1-threads`. The SDK enables shared memory, SIMD, bulk memory and pthreads. Pointers, handles, table indexes and `size_t` are 32 bits. The integer type `i64` remains available for arithmetic and large file offsets. The SDK sets a 4 GiB maximum for a linear memory. An ordinary cartridge can set a smaller `ZEUS_MAX_MEMORY` in bytes. Existing binaries keep their linked maxima.

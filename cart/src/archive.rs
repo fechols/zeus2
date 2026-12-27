@@ -223,11 +223,11 @@ impl<B: AsRef<[u8]>> Archive<B> {
 }
 
 #[cfg(feature = "tool")]
-pub fn pack(root: &std::path::Path, out: &mut std::fs::File) -> Result<()> {
-    use std::{
-        fs::File,
-        io::{Read, Write},
-    };
+pub fn pack(
+    root: &std::path::Path,
+    out: &mut std::fs::File,
+    options: crate::PackOptions,
+) -> Result<()> {
     let mut files = Directory::new();
     let mut budget = CART_LIMIT;
     for entry in walkdir::WalkDir::new(root).sort_by_file_name() {
@@ -272,38 +272,7 @@ pub fn pack(root: &std::path::Path, out: &mut std::fs::File) -> Result<()> {
     let n = dir.len() - 12;
     ensure!(n <= DIRECTORY, "cartridge directory too large");
     dir[8..12].copy_from_slice(&(n as u32).to_le_bytes());
-    zstd::write(&mut *out, &dir)?;
-    let mut buf = vec![0u8; CHUNK];
-    for (name, size) in files {
-        let path = root.join(&name);
-        if name.ends_with(".ktx2") {
-            let bytes =
-                crate::ktx::normalize(&path).with_context(|| format!("invalid texture {name}"))?;
-            ensure!(
-                bytes.len() as u64 == size,
-                "texture changed while packing {name}"
-            );
-            zstd::write(&mut *out, &bytes)?;
-            continue;
-        }
-        let mut src = File::open(path)?;
-        let mut left = size as usize;
-        loop {
-            let n = left.min(CHUNK);
-            src.read_exact(&mut buf[..n])?;
-            out.write_all(&zstd::encode(&buf[..n]))?;
-            left -= n;
-            if left == 0 {
-                break;
-            }
-        }
-        ensure!(
-            src.read(&mut buf[..1])? == 0,
-            "file changed while packing {name}"
-        );
-    }
-    out.flush()?;
-    Ok(())
+    options.write(root, out, dir, &files)
 }
 
 #[cfg(test)]
@@ -316,6 +285,48 @@ mod tests {
         directory.extend((json.len() as u32).to_le_bytes());
         directory.extend(json);
         zstd::encode(&directory)
+    }
+
+    #[cfg(feature = "tool")]
+    #[test]
+    fn parallel_pack_preserves_checked_frames_in_directory_order() -> Result<()> {
+        use crate::PackOptions;
+        use std::fs;
+
+        let root = tempfile::tempdir()?;
+        let path = root.path();
+        fs::write(path.join(MANIFEST), b"{}")?;
+        fs::write(path.join("empty"), [])?;
+        let mut large = vec![1; CHUNK * 3 + 5];
+        for (i, part) in large.chunks_mut(CHUNK).enumerate() {
+            part.fill(i as u8);
+        }
+        fs::write(path.join("large"), &large)?;
+        for i in 0..32u8 {
+            fs::write(path.join(format!("small-{i:02}")), [i])?;
+        }
+        let encode = |jobs, level| -> Result<Vec<u8>> {
+            let mut temp = tempfile::NamedTempFile::new()?;
+            pack(path, temp.as_file_mut(), PackOptions { jobs, level })?;
+            Ok(fs::read(temp.path())?)
+        };
+        let serial = encode(1, 22)?;
+        let parallel = encode(4, 22)?;
+        assert!(serial == parallel);
+        for data in [parallel, encode(4, 7)?] {
+            let cart = Archive::open(&data)?;
+            assert_eq!(cart.files["empty"].frames.len(), 1);
+            assert!(cart.file("empty")?.is_empty());
+            assert_eq!(cart.files["large"].frames.len(), 4);
+            assert!(cart.file("large")?.as_slice() == large);
+            for i in 0..32u8 {
+                assert_eq!(cart.file(&format!("small-{i:02}"))?.as_slice(), [i]);
+            }
+            let mut bad = data;
+            *bad.last_mut().unwrap() ^= 1;
+            assert!(Archive::open(&bad).is_err());
+        }
+        Ok(())
     }
 
     #[test]
