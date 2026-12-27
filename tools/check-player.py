@@ -150,6 +150,8 @@ def exercise(player, carts, root):
     check(1 <= ranks <= 4 and f"rank {ranks-1} paced independently" in log, log)
     for i in range(ranks):
         check(f"pagehide rank {i} keys 3 touch 1 pen 1" in log, log)
+        result = "errors 1 results 3" if i == ranks - 1 else "errors 0 results 0"
+        check(f"devices rank {i} sensors 1/1 lock 2 {result}" in log, log)
     r, log = run("turbo", "--ranks", "4", "--test-input", "--seconds", "0.6", "--timeout", "10")
     check(f"audio ended on rank {min(1, ranks - 1)}" in log and r["audio_frames"] > 0, log)
     print(f"Turbo passed on {ranks} rank(s)", flush=True)

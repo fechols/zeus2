@@ -47,24 +47,36 @@ static void preload(const char *name) {
         exit(1);
     webPromiseRelease(p);
 }
-static void *take_asset(const char *url, size_t *size) {
-    *size = 0;
+static WebBuffer take_buffer(const char *url) {
     for (unsigned i = 0; i < total; i++)
         if (!strcmp(url, assets[i].name)) {
             WebBuffer b = assets[i].bytes;
-            if (!b)
-                return NULL;
-            *size = webBufferSize(b);
-            void *data = malloc(*size);
-            webBufferRead(b, 0, data, *size);
-            webBufferRelease(b);
             assets[i].bytes = 0;
-            return data;
+            return b;
         }
-    return NULL;
+    return 0;
+}
+static void *take_asset(const char *url, size_t *size) {
+    WebBuffer b = take_buffer(url);
+    *size = b ? webBufferSize(b) : 0;
+    if (!b) return NULL;
+    void *data = malloc(*size);
+    webBufferRead(b, 0, data, *size);
+    webBufferRelease(b);
+    return data;
 }
 static unsigned compiling;
 static int finish_setup(void);
+static inline void prepared(WebPromise p, void *user) {
+    (void)user;
+    if (webPromiseGetError(p)) webReady(1);
+    else if (!--compiling) webReady(finish_setup());
+}
+static inline void prepare(WebPromise p) {
+    compiling++;
+    if (!webPromiseThen(p, prepared, NULL)) exit(1);
+    webPromiseRelease(p);
+}
 static void built(WGPUCreatePipelineAsyncStatus status, WGPURenderPipeline p, WGPUStringView msg, void *out,
                   void *unused) {
     (void)unused;

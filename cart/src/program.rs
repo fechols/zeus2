@@ -28,6 +28,7 @@ imports!(p;
     ("web", "hidden") => [], [I32];
     ("web", "language") => [p,p], [p];
     ("web", "inner") => [I32], [I32];
+    ("web.v2", "prepare") => [I32,p,I32], [I64];
     ("web.v2", "operation") => [I32,I32,p,p,I64,I64], [I64];
     ("web", "gamepads") => [p,p], [p];
     ("web", "input_tick") => [p,I32], [I32];

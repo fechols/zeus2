@@ -17,6 +17,25 @@
 #include "webgpu_calls.h"
 #include "promise.h"
 #include "webgpu_layout.h"
+#include <webgpu_ext.h>
+
+WebPromise webQueueWriteBufferAsync(WGPUQueue q, WGPUBuffer b, uint64_t offset,
+                                    WebBuffer source, size_t start, size_t size) {
+    uint64_t a[] = {(uintptr_t)q, (uintptr_t)b, offset, source, start, size};
+    return __web_prepare(PREP_WRITE_BUFFER, a, 6, NULL);
+}
+WebPromise webQueueWriteTextureAsync(WGPUQueue q, const WGPUTexelCopyTextureInfo *to,
+                                     WebBuffer source, const WGPUTexelCopyBufferLayout *layout,
+                                     const WGPUExtent3D *extent) {
+    if (!to || !layout || !extent) return __web_rejected(WEB_INVALID);
+    uint64_t a[] = {(uintptr_t)q, (uintptr_t)to, (uintptr_t)layout, source, (uintptr_t)extent};
+    return __web_prepare(PREP_WRITE_TEXTURE, a, 5, NULL);
+}
+WebPromise webSurfaceConfigureAsync(WGPUSurface surface, const WGPUSurfaceConfiguration *config) {
+    if (!config) return __web_rejected(WEB_INVALID);
+    uint64_t a[] = {(uintptr_t)surface, (uintptr_t)config};
+    return __web_prepare(PREP_CONFIGURE_SURFACE, a, 2, NULL);
+}
 
 /* The console's own calls, after the header's (zeus_gpu::zeus). */
 enum {

@@ -322,6 +322,7 @@ fn headless(opts: Options, root: PathBuf, mut settings: library::Settings, repor
     let (mut timing, mut readback) = (Vec::new(), Vec::new());
     let (mut driver, mut undeclared, mut errors, mut peak) = (None, 0, 0, 0f32);
     let mut wanted = 0;
+    let mut locked = false;
     let mut sample = InputTick::default();
     // Both headless clocks run uncapped. Wall time bounds a timed run.
     let duration_limit = opts.seconds.map(Duration::from_secs_f64);
@@ -366,6 +367,7 @@ fn headless(opts: Options, root: PathBuf, mut settings: library::Settings, repor
             };
             if !pump {
                 let update = devices.as_mut().map(|d| d.frame(frames, wanted, elapsed));
+                sample.sampled_sensors = wanted;
                 scripted_ticks(&player, &mut sample, target, update)?;
             }
             player.send(&Frame {
@@ -374,6 +376,7 @@ fn headless(opts: Options, root: PathBuf, mut settings: library::Settings, repor
                 quit: false,
                 pump,
                 released: 0,
+                locked,
                 device_results: commands.collect(elapsed, false),
             })?;
             let wait = Duration::from_secs(opts.timeout.unwrap_or(if frames == 0 { 90 } else { 30 }));
@@ -421,7 +424,8 @@ fn headless(opts: Options, root: PathBuf, mut settings: library::Settings, repor
             }
             samples += out.audio.len() / 8;
             peak = out.audio.as_chunks::<4>().0.iter().map(|b| f32::from_le_bytes(*b).abs()).fold(peak, f32::max);
-            commands.lock(out.lock_id, true);
+            locked = out.pointer_lock;
+            commands.lock(out.lock_id, locked);
             for e in &out.effects {
                 commands.rumble(e, true, elapsed);
                 eprintln!("effect: pad {} for {} ms, strong {} weak {}", e.index, e.duration, e.strong, e.weak)

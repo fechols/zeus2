@@ -241,6 +241,7 @@ struct Player {
     next_tick: u64,
     pressed: input::Pressed,
     pointer_lock: bool,
+    locked: bool,
     lock_id: u32,
     commands: input::Commands,
     /// The game's asking for the keyboard, the one the player put away,
@@ -403,6 +404,7 @@ impl Player {
             preview: false,
             gamepads: if hidden || self.typing() { vec![0; pads.len()] } else { self.gestures.frame(pads) },
             events: self.pressed.deliver(if hidden { vec![] } else { input.events() }),
+            sampled_sensors: if hidden { 0 } else { self.sensors },
             sensors: input.sensors(if hidden { 0 } else { self.sensors }, timestamp),
         })
     }
@@ -418,6 +420,7 @@ impl Player {
                 sequence: self.sequence,
                 pump: self.draining || self.blocked,
                 released: std::mem::take(&mut self.released),
+                locked: self.locked && !hidden,
                 device_results: self.commands.collect(self.elapsed().as_secs_f64() * 1000., hidden),
                 quit: false,
             })?;
@@ -464,7 +467,7 @@ impl Player {
             for e in &frame.effects {
                 self.commands.rumble(
                     e,
-                    !self.preview && !hidden && c.vibration && input.effect(e),
+                    !self.preview && !hidden && (c.vibration || e.reset) && input.effect(e),
                     self.elapsed().as_secs_f64() * 1000.,
                 );
             }
@@ -496,8 +499,8 @@ impl Player {
                 self.stats.received(self.play_elapsed(), [frame.render_us, frame.readback_us, now.elapsed().as_micros() as u64]);
                 self.pixels = (frame.width, frame.height, frame.rgba);
             }
-            if self.preview && frame.lock_id != 0 {
-                self.commands.lock(frame.lock_id, false);
+            if (self.preview || hidden) && self.lock_id != 0 {
+                self.commands.lock(std::mem::take(&mut self.lock_id), false);
             }
             if !hidden && !self.preview {
                 self.pointer_lock = frame.pointer_lock;
@@ -887,6 +890,7 @@ fn start(
         next_tick: 0,
         pressed: input::Pressed::default(),
         pointer_lock: false,
+        locked: false,
         lock_id: 0,
         commands: Default::default(),
         keyboard: Default::default(),
@@ -1050,7 +1054,7 @@ pub fn run(cart: Option<PathBuf>, mut roots: Vec<PathBuf>, script: Option<String
     let mut refresh = Instant::now();
     let mut scanning = None::<crossbeam_channel::Receiver<(Vec<PathBuf>, library::Scan)>>;
     let (mut applied, mut saved) = (None, String::new());
-    let (mut view, mut locked) = (View::default(), false);
+    let mut view = View::default();
     let (mut buttons, mut repeat) = (0, Instant::now());
     // When the mouse last did anything: its pointer is shown a while after.
     let mut pointed = None::<Instant>;
@@ -1732,11 +1736,13 @@ pub fn run(cart: Option<PathBuf>, mut roots: Vec<PathBuf>, script: Option<String
         // (And the console's own only while a mouse is being used.)
         let used = pointed.is_some_and(|at| at.elapsed() < Duration::from_secs(4));
         sdl.mouse().show_cursor(used && !preview.hidden() && !player.as_ref().is_some_and(|p| p.paused.is_none()));
-        let lock = player.as_ref().is_some_and(|p| p.pointer_lock && p.paused.is_none());
+        let lock = focused && player.as_ref().is_some_and(|p| !p.preview && p.pointer_lock && p.paused.is_none());
+        let mut locked = sdl.mouse().relative_mouse_mode(ui.canvas.window());
         if lock != locked {
             sdl.mouse().set_relative_mouse_mode(ui.canvas.window(), lock);
             locked = sdl.mouse().relative_mouse_mode(ui.canvas.window());
         }
+        if let Some(p) = &mut player { p.locked = locked && lock; }
         if let Some(p) = &mut player
             && p.lock_id != 0
         {

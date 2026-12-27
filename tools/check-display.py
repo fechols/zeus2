@@ -95,6 +95,16 @@ def check(player, game, root, require_shared, buffering):
     return headless["image_sha256"]
 
 
+def check_resize_shutdown(player, cart, root):
+    for mode, flags in (("shared", []), ("copy", ["--copy"])):
+        result = subprocess.run([player, cart, "--dev-saves", "--data", root / mode,
+                                 "--seconds", "8", *flags], capture_output=True, timeout=30)
+        log = result.stdout + result.stderr
+        if result.returncode or b"resize aborted" not in log or b"resize save committed" not in log:
+            raise RuntimeError(log.decode(errors="replace"))
+        print(mode, "resize cancelled and pagehide save committed", flush=True)
+
+
 if __name__ == "__main__":
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("player", type=Path)
@@ -104,6 +114,9 @@ if __name__ == "__main__":
     with tempfile.TemporaryDirectory() as tmp:
         root = Path(tmp)
         player, game = args.player.resolve(), args.spin.resolve()
+        resize = game.with_name("resize.zcart")
+        if resize.exists():
+            check_resize_shutdown(player, resize, root)
         files = read_cart(game)
         manifest = json.loads(files["manifest.json"])
         assert "buffering" not in manifest, "Use the unmodified Spin example to test the default"

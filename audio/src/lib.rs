@@ -40,6 +40,8 @@
 
 mod calls;
 mod decode;
+mod prepare;
+use prepare::build_context;
 #[cfg(test)]
 mod tests;
 mod worker;
@@ -243,13 +245,29 @@ macro_rules! scheduled {
     };
 }
 
+type EndHandler = Arc<Mutex<Option<(usize, [u64; 2])>>>;
+
 struct Node {
     kind: Kind,
     /// `start` was called: a second is an InvalidStateError, and so is a
     /// `stop` before it.
     started: bool,
+    ended: Arc<std::sync::atomic::AtomicBool>,
+    onended: EndHandler,
     /// A worklet node's end for the cartridge's thread.
     port: Option<Arc<worklet::Port>>,
+}
+
+impl Node {
+    fn new(kind: Kind) -> Box<Self> {
+        Box::new(Self {
+            kind,
+            started: false,
+            ended: Default::default(),
+            onended: Default::default(),
+            port: None,
+        })
+    }
 }
 
 enum Object {
@@ -332,6 +350,10 @@ struct State {
     context: Option<Arc<AudioContext>>,
     /// The context's handle, kept (as a closed context) after it closes.
     context_handle: u64,
+    creating: bool,
+    preparing: usize,
+    impulses: HashMap<u64, Arc<()>>,
+    watchers: HashMap<usize, [u64; 2]>,
     destination: u64,
     listener: u64,
     slots: Vec<Slot>,
@@ -348,9 +370,9 @@ struct State {
 struct Shared {
     /// What the destination took: interleaved stereo.
     audio: Arc<Mutex<Vec<f32>>>,
-    /// Sources that ended: the callback and userdata of each one's
-    /// `onended`.
-    events: Mutex<VecDeque<(usize, [u64; 2])>>,
+    /// Rank, callback and userdata, and the context for a state listener
+    /// (zero for a scheduled source's onended).
+    events: Mutex<VecDeque<(usize, [u64; 2], u64)>>,
     refusals: Mutex<Vec<String>>,
     /// The worklet nodes' ends, by handle: found without `State`'s lock.
     ports: Mutex<HashMap<u64, Arc<worklet::Port>>>,
@@ -381,7 +403,9 @@ impl Engine {
     pub fn control(&self, handle: u32, command: u32) -> bool {
         let mut state = lock(&self.state);
         let handle = u64::from(handle);
-        if state.context_handle != handle || handle == 0 {return false}
+        if state.context_handle != handle || handle == 0 {
+            return false;
+        }
         let context = state.context.clone();
         if matches!(command, 0 | 3) {
             state.context.take();
@@ -393,11 +417,23 @@ impl Engine {
         }
         drop(state);
         let Some(context) = context else { return command == 3 };
+        let before = context.state();
         match command {
             0 | 3 => context.close_sync(),
             1 => context.suspend_sync(),
             2 => context.resume_sync(),
             _ => return false,
+        }
+        if context.state() != before {
+            let state = lock(&self.state);
+            if state.context_handle == handle {
+                let mut events = lock(&self.shared.events);
+                for (&owner, &args) in &state.watchers {
+                    if events.len() < 1024 {
+                        events.push_back((owner, args, handle));
+                    }
+                }
+            }
         }
         true
     }
@@ -539,6 +575,11 @@ impl State {
     /// Lets go of an object, and of what goes with it.
     fn remove(&mut self, shared: &Shared, handle: u64) -> R<()> {
         let index = self.index(handle)?;
+        self.impulses.remove(&handle);
+        if matches!(self.slots[index].object, Some(Object::Context)) {
+            self.watchers.clear();
+            lock(&shared.events).retain(|e| e.2 != handle);
+        }
         self.slots[index].object = None;
         self.held -= std::mem::take(&mut self.slots[index].bytes);
         self.free.push(index);
@@ -599,7 +640,7 @@ impl State {
 
     fn insert_node(&mut self, context: u64, make: impl FnOnce(&AudioContext) -> Kind) -> R<u64> {
         let kind = make(self.context(context)?);
-        self.insert(Object::Node(Box::new(Node { kind, started: false, port: None })))
+        self.insert(Object::Node(Node::new(kind)))
     }
 
     /// The handle of an AudioParam of `owner`'s: a new one the first time.
@@ -635,6 +676,7 @@ impl State {
                 self.free.push(index);
             }
         }
+        self.impulses.clear();
         self.params.clear();
         self.decodes.cancel_all();
         self.held = 0;
@@ -675,37 +717,10 @@ impl State {
             }
 
             F::AudioContextCreate => {
-                if self.context.is_some() {
+                if self.creating || self.context.is_some() {
                     return Err("there is an AudioContext already: one at a time".into());
                 }
-                let context = AudioContext::try_new(AudioContextOptions { sample_rate: Some(SAMPLE_RATE), sink_id: "none".into(), ..Default::default() })
-                    .map_err(|e| e.to_string())?;
-                // The destination is the engine's own node: what comes in
-                // is kept for `take_audio`.
-                let capture = AudioWorkletNode::new::<worklet::Capture>(
-                    &context,
-                    AudioWorkletNodeOptions {
-                        number_of_inputs: 1,
-                        number_of_outputs: 0,
-                        output_channel_count: Vec::new(),
-                        parameter_data: HashMap::new(),
-                        processor_options: worklet::Capture::new(shared.audio.clone()),
-                        audio_node_options: AudioNodeOptions {
-                            channel_count: 2,
-                            channel_count_mode: ChannelCountMode::Explicit,
-                            channel_interpretation: ChannelInterpretation::Speakers,
-                        },
-                    },
-                );
-                let listener = context.listener();
-                if self.context_handle != 0 {
-                    let _ = self.remove(shared, self.context_handle);
-                }
-                self.context = Some(Arc::new(context));
-                self.context_handle = self.insert(Object::Context)?;
-                self.destination = self.insert(Object::Node(Box::new(Node { kind: Kind::Destination(capture), started: false, port: None })))?;
-                self.listener = self.insert(Object::Listener(listener))?;
-                self.context_handle
+                self.install_context(shared, build_context(shared)?)?
             }
             F::AudioContextClose => {
                 self.context(this)?;
@@ -901,6 +916,14 @@ impl State {
                     return Err("InvalidStateError: started already".into());
                 }
                 let when = a.time(1)?;
+                let (flag, callback, shared) = (node.ended.clone(), node.onended.clone(), shared.clone());
+                scheduled!(node, |n| n.set_onended(move |_| {
+                    flag.store(true, Ordering::Release);
+                    if let Some((owner, args)) = *lock(&callback) {
+                        let mut events = lock(&shared.events);
+                        if events.len() < 1024 { events.push_back((owner, args, 0)); }
+                    }
+                }));
                 match f {
                     F::AudioScheduledSourceNodeStart => scheduled!(node, |n| n.start_at(when)),
                     _ => {
@@ -924,18 +947,10 @@ impl State {
             }
             F::AudioScheduledSourceNodeSetOnEnded => {
                 let owner = guest.0.owner();
-                let (callback, userdata, shared) = (a.u(1)?, a.u(2)?, shared.clone());
                 let node = self.node(this)?;
-                if callback == 0 {
-                    return Ok(scheduled!(node, |n| n.clear_onended()).pass());
-                }
-                let ended = move |_| {
-                    let mut events = lock(&shared.events);
-                    if events.len() < 1024 {
-                        events.push_back((owner, [callback, userdata]));
-                    }
-                };
-                scheduled!(node, |n| n.set_onended(ended)).pass()
+                scheduled!(node, |_n| ());
+                *lock(&node.onended) = (a.u(1)? != 0).then_some((owner, [a.u(1)?, a.u(2)?]));
+                0
             }
 
             F::AudioBufferSourceNodeSetBuffer => {
@@ -1053,6 +1068,7 @@ impl State {
                     Some(buffer) => node.set_buffer(buffer),
                     None => node.clear_buffer(),
                 }
+                self.impulses.remove(&this);
                 0
             }
             F::ConvolverNodeGetNormalize => node_as!(self, this, Convolver).normalize() as u64,

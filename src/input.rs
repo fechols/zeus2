@@ -22,13 +22,27 @@ impl Commands {
             self.results.push((id, if ok { DeviceResult::Complete } else { DeviceResult::Refused }));
         }
     }
-    pub fn rumble(&mut self,e:&Effect,accepted:bool,now:f64) {
-        if !accepted {self.results.push((e.id,DeviceResult::Refused));return}
-        if let Some(i)=self.pending.iter().position(|p|p.0==e.index) {
-            let (_,id,deadline)=self.pending.swap_remove(i);
-            self.results.push((id,if now>=deadline{DeviceResult::Complete}else{DeviceResult::Preempted}));
+    pub fn rumble(&mut self, e: &Effect, accepted: bool, now: f64) {
+        if !accepted {
+            self.results.push((e.id, DeviceResult::Refused));
+            return;
         }
-        self.pending.push((e.index,e.id,now+e.duration.min(5000) as f64));
+        if let Some(i) = self.pending.iter().position(|p| p.0 == e.index) {
+            let (_, id, deadline) = self.pending.swap_remove(i);
+            self.results.push((
+                id,
+                if now >= deadline {
+                    DeviceResult::Complete
+                } else {
+                    DeviceResult::Preempted
+                },
+            ));
+        }
+        if e.reset {
+            self.results.push((e.id, DeviceResult::Complete));
+            return;
+        }
+        self.pending.push((e.index, e.id, now + e.duration.min(5000) as f64));
     }
     pub fn collect(&mut self,now:f64,paused:bool)->Vec<(u32,DeviceResult)> {
         self.pending.retain(|&(_,id,deadline)| {
@@ -254,7 +268,14 @@ impl Input {
         let ms = e.duration.min(5000);
         let motors = p.device.set_rumble(power(e.strong), power(e.weak), ms);
         let triggers = p.device.set_rumble_triggers(power(e.left), power(e.right), ms);
-        if e.left > 0. || e.right > 0. { triggers.is_ok() } else { motors.is_ok() }
+        if e.reset {
+            return motors.is_ok() || triggers.is_ok();
+        }
+        if e.left > 0. || e.right > 0. {
+            triggers.is_ok()
+        } else {
+            motors.is_ok()
+        }
     }
     pub fn silence(&mut self) {
         self.stop_vibration();

@@ -1,5 +1,19 @@
 # Zeus 2 release review
 
+## Async preparation and event waits
+
+December 27, 2026. Local verification against `ae13021` with the asynchronous extensions. No tag or public release was made. See the [per-operation timings and whole runs](MEASUREMENTS.md#async-gpu-and-web-audio-preparation).
+
+| Area | Evidence |
+| --- | --- |
+| Compatibility | The new import is optional. A Texture cartridge built with the preceding SDK rendered 20 of 20 headless frames with zero reported errors. Standard WebGPU entry points still use their original signatures. |
+| Workspace | Windows x64 ran 208 tests successfully with three ignored. Added coverage includes snapshotting padded partial mip uploads across layers, GPU readback after handle release, resize quota and busy errors, deferred installation, rank ownership, cancellation, and audio reservations and transitions. |
+| SDK | Source and packaged C, C++23 and Rust games passed the language checks. Two decoder ranks exercised capacity, frame ownership, abandoned waits, reset and flush EOF. A resizing Rust game observed cancellation and completed its chained pagehide save. A real window exposed a race when a queued allocation held the broker connection. An explicit shutdown signal fixed it. Ten consecutive Windows launches alternated shared and forced-copy modes and completed their saves. The C and Rust windowed shutdown regressions passed on Windows, WSL and the Pi. |
+| Player | The packed player checks passed on Windows, Linux under WSL and the Pi, including scripted controls and four-rank Turbo. Windows audio, video and GPU readback checks also passed. The display suite exercised triple and double FIFO, preview takeover, resizing, pause, screenshots and forced copies. Every default-transport submission used shared images. |
+| Performance | Packed players ran seven paired workloads on Windows x64, WSL x64 with software Vulkan, and a physical Pi 5. Each platform completed headless, shared and forced-copy runs. The Pi shared-window p95 interval fell from 33.45 to 24.79 ms. |
+
+Keep the extensions opt-in. Submission and completion have different costs. Input misses varied across runs. In the final shared-window runs WSL missed four ticks with asynchronous preparation and one with synchronous calls. The Pi missed one and two respectively. Earlier asynchronous runs missed 39 ticks on WSL and 11 on the Pi. Repeat on an idle system with a continuous audio graph, log input and audio deadlines during each resize, and verify native Linux graphics, physical motion sensors, haptics, focus changes and audible output before release. The timed workload tears down the context after each trial, so its underrun counts include intentional gaps. Separate six-second Tone runs used dummy audio and also showed some underruns.
+
 ## Async SDK readiness
 
 December 26, 2026. Internal builds from `f0af48f`, following the SDK checkpoint at `dd6ae31`. No version change, tag or public distribution. Each platform qualifies independently. The [measurements](MEASUREMENTS.md#async-sdk-readiness) include the tested hardware and run lengths.

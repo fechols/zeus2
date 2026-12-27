@@ -148,6 +148,11 @@ static void key(const Event *e) {
     case ArrowRight: seek(playhead + 1000000); break;
     }
 }
+static void capacity(WebPromise p, void *user) {
+    (void)user;
+    busy = false;
+    if (webPromiseGetError(p) && webPromiseGetError(p) != WEB_ABORTED) exit(1);
+}
 static void playback(double ms) {
     static double last;
     static bool bottom, left, right;
@@ -189,7 +194,11 @@ static void playback(double ms) {
             break;
         }
         WCStatus status = wcVideoDecoderDecode(decoder, &chunk);
-        if (status == WC_BUSY) break;
+        if (status == WC_BUSY) {
+            busy = true;
+            then(wcVideoDecoderDecodeReady(decoder), capacity);
+            break;
+        }
         check(status);
         submitted++;
         held = false;

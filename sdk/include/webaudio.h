@@ -61,6 +61,16 @@ void waRelease(void *object);
 /* new AudioContext(): the console has one at a time (NULL while there is
    another), at 48000 Hz, running at once. */
 WAAudioContext waAudioContextCreate(void);
+/* Optional native preparation. Coefficients are copied and impulse data is
+   retained before return. Take a fulfilled handle once, then waRelease it. */
+WebPromise waAudioContextCreateAsync(void);
+WebPromise waBaseAudioContextCreateBufferAsync(WAAudioContext, uint32_t channels, uint32_t length, float sampleRate);
+WebPromise waBaseAudioContextCreatePeriodicWaveAsync(WAAudioContext, const float *real, const float *imag, size_t count, bool disableNormalization);
+WebPromise waConvolverNodeSetBufferAsync(WAAudioNode, WAAudioBuffer);
+WAAudioContext webPromiseTakeAudioContext(WebPromise);
+WAPeriodicWave webPromiseTakePeriodicWave(WebPromise);
+void waBaseAudioContextSetOnStateChange(WAAudioContext, WAEventHandler, void *userdata);
+WebPromise waAudioScheduledSourceNodeEnded(WAAudioNode);
 WebPromise waAudioContextClose(WAAudioContext context);
 WebPromise waAudioContextSuspend(WAAudioContext context);
 WebPromise waAudioContextResume(WAAudioContext context);

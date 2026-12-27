@@ -1,6 +1,7 @@
 #pragma once
 // C++23 bindings. A Future has one consumer and never waits in its destructor.
 #include <web.h>
+#include <webgpu_ext.h>
 #include <webaudio.h>
 #include <av1.h>
 #include <turbo.h>
@@ -75,6 +76,7 @@ class Subscription {
 };
 using AudioContext = Handle<WAAudioContext, waRelease>;
 using AudioNode = Handle<WAAudioNode, waRelease>;
+using PeriodicWave = Handle<WAPeriodicWave, waRelease>;
 using AudioBuffer = Handle<WAAudioBuffer, waRelease>;
 // One stereo input and one stereo output, each in 128-sample planes.
 template <class Process> AudioNode worklet(const AudioContext &c, Process process) {
@@ -108,6 +110,11 @@ template <class T> class [[nodiscard]] Future {
         std::optional<Result<T>> result;
         Callback callback;
         std::coroutine_handle<> waiter;
+        WebPromise pending{};
+        void detach() {
+            waiter = {};
+            if (!callback && pending) webPromiseCancelWait(pending);
+        }
         void finish(Result<T> r) {
             if (callback) {
                 auto cb = std::move(callback);
@@ -128,7 +135,7 @@ template <class T> class [[nodiscard]] Future {
     Future &operator=(Future &&other) noexcept {
         if (this != &other) {
             if (state)
-                state->waiter = {};
+                state->detach();
             state = std::move(other.state);
         }
         return *this;
@@ -136,7 +143,7 @@ template <class T> class [[nodiscard]] Future {
     Future(const Future &) = delete;
     ~Future() {
         if (state)
-            state->waiter = {};
+            state->detach();
     }
     using Take = Result<T> (*)(WebPromise);
     Future(WebPromise p, Take take) : Future() {
@@ -146,14 +153,16 @@ template <class T> class [[nodiscard]] Future {
                 p,
                 [](WebPromise p, void *v) {
                     std::unique_ptr<Context> context(static_cast<Context *>(v));
+                    context->first->pending = nullptr;
                     if (auto error = webPromiseGetError(p); error != WEB_OK)
                         context->first->finish(std::unexpected(error));
                     else
                         context->first->finish(context->second(p));
                 },
-                ctx.get()))
+                ctx.get())) {
+            state->pending = p;
             ctx.release();
-        else
+        } else
             state->finish(std::unexpected(WEB_QUOTA));
         webPromiseRelease(p);
     }
@@ -241,6 +250,10 @@ inline auto key_label(uint32_t key) {
 inline auto pointer_lock() {
     return done(requestPointerLock());
 }
+inline Future<double> next_animation_frame() {
+    return {webNextAnimationFrame(), [](WebPromise p) -> Result<double> { return webPromiseGetTimestamp(p); }};
+}
+inline auto gamepad_reset(int pad) { return number(gamepadReset(pad)); }
 inline auto play_effect(int pad, GamepadHapticEffectType type, const GamepadEffectParameters &p) {
     return number(gamepadPlayEffect(pad, type, &p));
 }
@@ -253,6 +266,29 @@ class Stream : public Handle<uint32_t, [](uint32_t id) { webPromiseRelease(strea
     auto close() { return done(streamClose(get())); }
     auto cancel() && { return done(streamCancel(detach())); }
 };
+inline Future<AudioContext> create_audio_context_async() {
+    return {waAudioContextCreateAsync(),
+            [](WebPromise p) -> Result<AudioContext> { return AudioContext(webPromiseTakeAudioContext(p)); }};
+}
+inline Future<AudioBuffer> create_buffer_async(const AudioContext &c, uint32_t channels, uint32_t frames, float rate) {
+    return {waBaseAudioContextCreateBufferAsync(c.get(), channels, frames, rate),
+            [](WebPromise p) -> Result<AudioBuffer> { return AudioBuffer(webPromiseTakeAudioBuffer(p)); }};
+}
+inline Future<PeriodicWave> create_periodic_wave_async(const AudioContext &c, std::span<const float> re,
+                                                      std::span<const float> im, bool disable = false) {
+    auto n = re.empty() ? im.size() : re.size();
+    if (!im.empty() && im.size() != n) n = 0;
+    return {waBaseAudioContextCreatePeriodicWaveAsync(c.get(), re.empty() ? nullptr : re.data(),
+                                                     im.empty() ? nullptr : im.data(), n, disable),
+            [](WebPromise p) -> Result<PeriodicWave> { return PeriodicWave(webPromiseTakePeriodicWave(p)); }};
+}
+inline auto set_buffer_async(const AudioNode &node, const AudioBuffer &impulse) {
+    return done(waConvolverNodeSetBufferAsync(node.get(), impulse.get()));
+}
+inline auto ended(const AudioNode &node) { return done(waAudioScheduledSourceNodeEnded(node.get())); }
+inline void on_state_change(const AudioContext &c, WAEventHandler callback, void *data = nullptr) {
+    waBaseAudioContextSetOnStateChange(c.get(), callback, data);
+}
 inline Future<AudioBuffer> decode(const AudioContext &c, const Buffer &b) {
     return {waBaseAudioContextDecodeAudioData(c.get(), b.get()),
             [](WebPromise p) -> Result<AudioBuffer> { return AudioBuffer(webPromiseTakeAudioBuffer(p)); }};
@@ -266,6 +302,19 @@ inline auto resume(const AudioContext &c) {
 inline auto close(const AudioContext &c) {
     return done(waAudioContextClose(c.get()));
 }
+inline Result<VideoDecoder> decoder(const WCVideoDecoderConfig &config) {
+    VideoDecoder d(wcVideoDecoderCreateQueued());
+    if (!d) return std::unexpected(WEB_QUOTA);
+    if (wcVideoDecoderConfigure(d.get(), &config)) return std::unexpected(WEB_INVALID);
+    return d;
+}
+inline Future<std::optional<VideoFrame>> next_frame_async(const VideoDecoder &d) {
+    return {wcVideoDecoderNextFrameAsync(d.get()), [](WebPromise p) -> Result<std::optional<VideoFrame>> {
+        if (auto frame = webPromiseTakeVideoFrame(p)) return VideoFrame(frame);
+        return std::optional<VideoFrame>{};
+    }};
+}
+inline auto decode_ready(const VideoDecoder &d) { return done(wcVideoDecoderDecodeReady(d.get())); }
 inline auto flush(const VideoDecoder &d) {
     return done(wcVideoDecoderFlush(d.get()));
 }
@@ -333,6 +382,17 @@ using ShaderModule = Handle<WGPUShaderModule, wgpuShaderModuleRelease>;
 using Surface = Handle<WGPUSurface, wgpuSurfaceRelease>;
 using Texture = Handle<WGPUTexture, wgpuTextureRelease>;
 using TextureView = Handle<WGPUTextureView, wgpuTextureViewRelease>;
+inline auto write_buffer_async(const Queue &q, const Buffer &dest, uint64_t offset,
+                               const zeus::Buffer &source, size_t start, size_t size) {
+    return done(webQueueWriteBufferAsync(q.get(), dest.get(), offset, source.get(), start, size));
+}
+inline auto write_texture_async(const Queue &q, const WGPUTexelCopyTextureInfo &to, const zeus::Buffer &source,
+                                const WGPUTexelCopyBufferLayout &layout, const WGPUExtent3D &extent) {
+    return done(webQueueWriteTextureAsync(q.get(), &to, source.get(), &layout, &extent));
+}
+inline auto configure_async(const Surface &s, const WGPUSurfaceConfiguration &config) {
+    return done(webSurfaceConfigureAsync(s.get(), &config));
+}
 inline Future<WGPUDeviceLostReason> lost(const Device &owner) {
     return {webDeviceLost(owner.get()), [](WebPromise p) -> Result<WGPUDeviceLostReason> {
                 return static_cast<WGPUDeviceLostReason>(webPromiseGetNumber(p));

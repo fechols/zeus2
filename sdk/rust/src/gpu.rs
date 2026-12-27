@@ -329,7 +329,45 @@ impl Device {
 unsafe extern "C" fn status(s: u32, _: WGPUStringView, p: *mut c_void, _: *mut c_void) {
     unsafe { complete(p, if s == 1 { Ok(()) } else { Err(Error(s)) }) }
 }
+impl Surface {
+    /// The configuration and its view formats are snapshotted on entry.
+    pub fn configure_async(
+        &self,
+        device: &Device,
+        mut config: WGPUSurfaceConfiguration,
+        formats: &[WGPUTextureFormat],
+    ) -> Promise<()> {
+        config.device = device.raw();
+        config.nextInChain = std::ptr::null_mut();
+        config.viewFormatCount = formats.len();
+        config.viewFormats = formats.as_ptr();
+        super::unit(unsafe { webSurfaceConfigureAsync(self.0, &config) })
+    }
+}
 impl Queue {
+    pub fn write_buffer_async(
+        &self,
+        dest: &Buffer,
+        offset: u64,
+        source: &super::Buffer,
+        start: usize,
+        size: usize,
+    ) -> Promise<()> {
+        super::unit(unsafe {
+            webQueueWriteBufferAsync(self.0, dest.0, offset, source.0.0, start, size)
+        })
+    }
+    pub fn write_texture_async(
+        &self,
+        texture: &Texture,
+        mut to: WGPUTexelCopyTextureInfo,
+        source: &super::Buffer,
+        layout: WGPUTexelCopyBufferLayout,
+        extent: WGPUExtent3D,
+    ) -> Promise<()> {
+        to.texture = texture.0;
+        super::unit(unsafe { webQueueWriteTextureAsync(self.0, &to, source.0.0, &layout, &extent) })
+    }
     pub fn write(&self, buffer: &Buffer, offset: u64, bytes: &[u8]) {
         unsafe {
             wgpuQueueWriteBuffer(self.0, buffer.0, offset, bytes.as_ptr().cast(), bytes.len())
@@ -455,20 +493,15 @@ impl Screen {
         let device = adapter.device().await?;
         let queue = device.queue()?;
         let surface = instance.surface()?;
-        unsafe {
-            wgpuSurfaceConfigure(
-                surface.0,
-                &WGPUSurfaceConfiguration {
-                    device: device.0,
-                    format: WGPUTextureFormat_RGBA8Unorm,
-                    usage: WGPUTextureUsage_RenderAttachment,
-                    width: windowInnerWidth() as u32,
-                    height: windowInnerHeight() as u32,
-                    presentMode: WGPUPresentMode_Fifo,
-                    ..Default::default()
-                },
-            );
-        }
+        let config = WGPUSurfaceConfiguration {
+            format: WGPUTextureFormat_RGBA8Unorm,
+            usage: WGPUTextureUsage_RenderAttachment,
+            width: unsafe { windowInnerWidth() } as u32,
+            height: unsafe { windowInnerHeight() } as u32,
+            presentMode: WGPUPresentMode_Fifo,
+            ..Default::default()
+        };
+        surface.configure_async(&device, config, &[]).await?;
         Ok(Self {
             surface,
             queue,

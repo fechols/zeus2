@@ -30,15 +30,14 @@ static zeus::Task load() {
     cfg.width = windowInnerWidth();
     cfg.height = windowInnerHeight();
     cfg.format = WGPUTextureFormat_RGBA8Unorm;
-    wgpuSurfaceConfigure(surface.get(), &cfg);
-    webReady(0);
+    auto configured = co_await configure_async(surface, cfg);
+    webReady(configured ? 0 : 1);
 }
 extern "C" void webStartup() {
     load();
 }
 
 static void frame(double ms) {
-    requestAnimationFrame(frame);
     WGPUSurfaceTexture target = WGPU_SURFACE_TEXTURE_INIT;
     wgpuSurfaceGetCurrentTexture(surface.get(), &target);
     Texture texture(target.texture);
@@ -61,7 +60,10 @@ static void frame(double ms) {
     wgpuQueueSubmit(queue.get(), 1, &command);
     wgpuSurfacePresent(surface.get());
 }
+static zeus::Task play() {
+    while (auto ms = co_await zeus::next_animation_frame()) frame(*ms);
+}
 int main() {
-    requestAnimationFrame(frame);
+    play();
     return 0;
 }

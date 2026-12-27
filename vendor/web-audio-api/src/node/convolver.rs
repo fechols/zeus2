@@ -197,6 +197,14 @@ impl AudioNode for ConvolverNode {
     }
 }
 
+/// Prepared impulse and FFT partitions, ready to publish to a node.
+pub struct PreparedImpulse(AudioBuffer, ConvolverInfosMessage);
+impl std::fmt::Debug for PreparedImpulse {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PreparedImpulse").field("frames", &self.0.length()).finish_non_exhaustive()
+    }
+}
+
 impl ConvolverNode {
     /// returns a `ConvolverNode` instance
     ///
@@ -257,6 +265,12 @@ impl ConvolverNode {
     /// Panics when the sample rate of the provided AudioBuffer differs from the audio context
     /// sample rate.
     pub fn set_buffer(&mut self, buffer: AudioBuffer) {
+        let impulse = Self::prepare_buffer(buffer, self.normalize, self.context().sample_rate());
+        self.install_buffer(impulse);
+    }
+
+    /// Compute the partitions without borrowing the live graph.
+    pub fn prepare_buffer(buffer: AudioBuffer, normalize: bool, rate: f32) -> PreparedImpulse {
         // If the buffer number of channels is not 1, 2, 4, or if the sample-rate of the buffer is
         // not the same as the sample-rate of its associated BaseAudioContext, a NotSupportedError
         // MUST be thrown.
@@ -264,7 +278,7 @@ impl ConvolverNode {
         let sample_rate = buffer.sample_rate();
         assert_eq!(
             sample_rate,
-            self.context().sample_rate(),
+            rate,
             "NotSupportedError - sample rate of the convolution buffer must match the audio context"
         );
 
@@ -275,7 +289,7 @@ impl ConvolverNode {
         );
 
         // normalize before padding because the length of the buffer affects the scale
-        let scale = if self.normalize {
+        let scale = if normalize {
             normalize_buffer(&buffer)
         } else {
             1.
@@ -312,6 +326,11 @@ impl ConvolverNode {
             impulse_number_of_channels: number_of_channels,
         };
 
+        PreparedImpulse(buffer, msg)
+    }
+
+    /// Commit one prepared impulse to the graph.
+    pub fn install_buffer(&mut self, PreparedImpulse(buffer, msg): PreparedImpulse) {
         self.registration.post_message(msg);
         self.buffer = Some(buffer);
     }

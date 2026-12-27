@@ -519,7 +519,7 @@ fn a_full_readback_ring_preserves_color_order_across_reconfiguration() {
             usage: wgpu::TextureUsages::COPY_SRC | wgpu::TextureUsages::COPY_DST,
             texture_binding_view_dimension: None,
         });
-        e.surface.configure(&e.device, texture);
+        e.surface.install(screen::Prepared::configure(&e.device, texture));
     };
     configure(&mut e);
     for value in 1..=4 {
@@ -918,4 +918,156 @@ fn work_completion_goes_to_the_requesting_rank_on_a_shared_queue() {
     assert_eq!(e.call(&first, spec::EVENTS, &[BASE, 1, 1]), 0);
     wait_for_event(&mut e, &second, BASE);
     assert_eq!(second.read(BASE, 8).unwrap(), future.to_le_bytes());
+}
+
+#[test]
+fn preparing_a_surface_preserves_the_active_generation_until_commit() {
+    let ram = Ram::new();
+    let Some((mut e, instance, device)) = engine(&ram) else {
+        return;
+    };
+    let surface = e.call(&ram, call::INSTANCE_CREATE_SURFACE, &[instance, 0]);
+    let config = |width| {
+        ram.put(abi::SurfaceConfiguration {
+            device: device as u32,
+            format: abi::enums::texture_format::RGBA8_UNORM,
+            width,
+            height: 4,
+            ..Default::default()
+        })
+    };
+    e.call(&ram, call::SURFACE_CONFIGURE, &[surface, config(8)]);
+    let held = e.surface_held;
+    let (tx, rx) = std::sync::mpsc::channel();
+    e.set_vram_budget(held);
+    assert_eq!(e.begin_resize(&ram, surface, config(16), &tx), Err(1));
+    assert_eq!(e.surface.texture.as_ref().unwrap().width(), 8);
+    e.set_vram_budget(u64::MAX);
+    let id = e.begin_resize(&ram, surface, config(16), &tx).unwrap();
+    assert_eq!(e.begin_resize(&ram, surface, config(20), &tx), Err(7));
+    assert!(e.vram_held() > held);
+    assert_eq!(e.poll_resize(0, id, false), None);
+    let current = ram.put(abi::SurfaceTexture::default());
+    e.call(&ram, call::SURFACE_GET_CURRENT_TEXTURE, &[surface, current]);
+    let acquired: abi::SurfaceTexture = ram.get(current);
+    rx.recv().unwrap()();
+    assert_eq!(e.poll_resize(0, id, false), None);
+    assert_eq!(e.surface.texture.as_ref().unwrap().width(), 8);
+    e.release(acquired.texture as u64).unwrap();
+    assert_eq!(e.poll_resize(1, id, false), Some(5));
+    assert_eq!(e.poll_resize(0, id, false), Some(0));
+    assert_eq!(e.surface.texture.as_ref().unwrap().width(), 16);
+    assert_eq!(e.vram_held(), e.surface_held);
+    let id = e.begin_resize(&ram, surface, config(24), &tx).unwrap();
+    assert_eq!(e.poll_resize(0, id, true), Some(5));
+    rx.recv().unwrap()();
+    e.reap_cancelled();
+    assert_eq!(e.surface.texture.as_ref().unwrap().width(), 16);
+    assert_eq!(e.vram_held(), e.surface_held);
+}
+
+#[test]
+fn async_writes_check_sources_and_retain_destinations() {
+    let ram = Ram::new();
+    let Some((mut e, _, device)) = engine(&ram) else { return };
+    let q = e.call(&ram, call::DEVICE_GET_QUEUE, &[device]);
+    let b = buffer(&mut e, &ram, device, flags::buffer_usage::MAP_READ, &[0; 8]);
+    assert!(e.upload_job(&ram, &[q, b, 1, 0, 0, 4]).is_err());
+    assert!(e.upload_job(&ram, &[q, b, 8, 0, 0, 4]).is_err());
+    let short = e.upload_job(&ram, &[q, b, 0, 0, 4, 4]).unwrap();
+    assert!(short(&[0; 4]).is_err());
+    let write = e.upload_job(&ram, &[q, b, 4, 0, 4, 4]).unwrap();
+    let native = e.buffer(b).unwrap();
+    e.release(b).unwrap();
+    write(&[0, 0, 0, 0, 1, 2, 3, 4]).unwrap();
+    e.queue.submit([]);
+    native.slice(..).map_async(wgpu::MapMode::Read, |r| r.unwrap());
+    e.device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
+    assert_eq!(
+        &*native.slice(..).get_mapped_range().unwrap(),
+        &[0, 0, 0, 0, 1, 2, 3, 4]
+    );
+}
+
+#[test]
+fn texture_write_snapshots_padded_rows_partial_mip_and_layers() {
+    let ram = Ram::new();
+    let Some((mut e, _, device)) = engine(&ram) else { return };
+    let q = e.call(&ram, call::DEVICE_GET_QUEUE, &[device]);
+    let texture = e.device.create_texture(&wgpu::TextureDescriptor {
+        label: None,
+        size: wgpu::Extent3d {
+            width: 8,
+            height: 8,
+            depth_or_array_layers: 2,
+        },
+        mip_level_count: 2,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: wgpu::TextureFormat::Rgba8Unorm,
+        view_formats: &[],
+        usage: wgpu::TextureUsages::COPY_DST | wgpu::TextureUsages::COPY_SRC,
+        texture_binding_view_dimension: None,
+    });
+    let handle = e.insert(Object::Texture(texture.clone()));
+    let to = ram.put(abi::TexelCopyTextureInfo {
+        texture: handle as u32,
+        mip_level: 1,
+        origin: abi::Origin3D { x: 1, y: 1, z: 0 },
+        ..abi::TexelCopyTextureInfo::INIT
+    });
+    let layout = ram.put(abi::TexelCopyBufferLayout {
+        offset: 4,
+        bytes_per_row: 12,
+        rows_per_image: 3,
+    });
+    let size = ram.put(abi::Extent3D {
+        width: 2,
+        height: 2,
+        depth_or_array_layers: 2,
+    });
+    let args = [q, to, layout, 0, size];
+    let invalid = e.upload_job(&ram, &args).unwrap();
+    assert!(invalid(&[0; 59]).is_err());
+    let write = e.upload_job(&ram, &args).unwrap();
+    assert!(ram.write(to, &[0; 24]));
+    assert!(ram.write(layout, &[0; 16]));
+    assert!(ram.write(size, &[0; 12]));
+    e.release(handle).unwrap();
+    let bytes = (0..60u8).collect::<Vec<_>>();
+    write(&bytes).unwrap();
+    let read = e.device.create_buffer(&wgpu::BufferDescriptor {
+        label: None,
+        size: 2048,
+        mapped_at_creation: false,
+        usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+    });
+    let mut cmd = e.device.create_command_encoder(&Default::default());
+    cmd.copy_texture_to_buffer(
+        wgpu::TexelCopyTextureInfo {
+            mip_level: 1,
+            ..texture.as_image_copy()
+        },
+        wgpu::TexelCopyBufferInfo {
+            buffer: &read,
+            layout: wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(256),
+                rows_per_image: Some(4),
+            },
+        },
+        wgpu::Extent3d {
+            width: 4,
+            height: 4,
+            depth_or_array_layers: 2,
+        },
+    );
+    e.queue.submit([cmd.finish()]);
+    read.slice(..).map_async(wgpu::MapMode::Read, |r| r.unwrap());
+    e.device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
+    let mapped = read.slice(..).get_mapped_range().unwrap();
+    for (dst, src) in [(260, 4), (516, 16), (1284, 40), (1540, 52)] {
+        assert_eq!(mapped[dst..dst + 8], bytes[src..src + 8]);
+        assert_eq!(mapped[dst - 4..dst], [0; 4]);
+    }
 }

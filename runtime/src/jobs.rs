@@ -102,6 +102,8 @@ pub(super) enum Worker {
     Streams,
     Media,
     Controls,
+    Uploads,
+    AudioPrep,
 }
 
 pub(super) struct Jobs {
@@ -113,6 +115,9 @@ pub(super) struct Jobs {
     streams: Sender<Job>,
     media: Sender<Job>,
     controls: Sender<Job>,
+    uploads: Sender<Job>,
+    pub(super) surfaces: Sender<Job>,
+    audio_prep: Sender<Job>,
     writes: AtomicUsize,
     pub closing: AtomicBool,
     pub save_failed: AtomicBool,
@@ -128,6 +133,9 @@ impl Jobs {
             streams: worker("streams")?,
             media: worker("media-copy")?,
             controls: worker("audio-control")?,
+            uploads: worker("gpu-upload")?,
+            surfaces: worker("surface")?,
+            audio_prep: worker("audio-prepare")?,
             writes: AtomicUsize::new(0),
             closing: AtomicBool::new(false),
             save_failed: AtomicBool::new(false),
@@ -245,6 +253,8 @@ impl Jobs {
             Worker::Streams => &self.streams,
             Worker::Media => &self.media,
             Worker::Controls => &self.controls,
+            Worker::Uploads => &self.uploads,
+            Worker::AudioPrep => &self.audio_prep,
             Worker::Assets => &self.assets,
         };
         if save {

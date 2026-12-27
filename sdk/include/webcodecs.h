@@ -66,6 +66,14 @@ typedef struct {
 /* Callbacks run before animation callbacks, after main returns. Output hands
    one owned frame to the game. The error callback closes the decoder. */
 WCVideoDecoder wcVideoDecoderCreate(const WCVideoDecoderInit *init);
+/* Queued decoders share one FIFO between polling and awaiting. A successful
+   wait with no frame is the end of flushed output. Reset cancels old waits.
+   DecodeReady is advisory. Another caller may take the available slot. */
+WCVideoDecoder wcVideoDecoderCreateQueued(void);
+WCStatus wcVideoDecoderNextFrame(WCVideoDecoder, WCVideoFrame *out);
+WebPromise wcVideoDecoderNextFrameAsync(WCVideoDecoder);
+WCVideoFrame webPromiseTakeVideoFrame(WebPromise);
+WebPromise wcVideoDecoderDecodeReady(WCVideoDecoder);
 WebPromise wcVideoDecoderIsConfigSupported(const WCVideoDecoderConfig *config);
 WCStatus wcVideoDecoderConfigure(WCVideoDecoder decoder, const WCVideoDecoderConfig *config);
 WCCodecState wcVideoDecoderGetState(WCVideoDecoder decoder);

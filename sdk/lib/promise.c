@@ -88,8 +88,29 @@ static bool collect(WebPromise p) {
     uint64_t words[3] = {WEB_ABORTED, 0, 0};
     if (operation(0, p->id, words, 0, 0, 0) == 1)
         return false;
-    __web_resolve(p, words[0], words[1], words[2] ? dropBuffer : NULL);
+    __web_resolve(p, words[0], words[1], words[0] ? NULL : words[2] ? dropBuffer : p->drop);
     return true;
+}
+static bool surface_poll(WebPromise p) {
+    uint64_t result = __web_prepare_call(PREP_POLL_SURFACE, &p->id, 1);
+    if (!result) return false;
+    __web_resolve(p, result >> 32, 0, NULL);
+    return true;
+}
+/* Reserve the SDK reference before posting work. The upper word is an
+   immediate rejection. Otherwise the host returns an owned result ticket. */
+WebPromise __web_prepare(uint32_t op, const uint64_t *args, size_t count, WebDrop drop) {
+    WebPromise p = __web_new(op == PREP_CONFIGURE_SURFACE ? surface_poll : collect);
+    if (!p) return NULL;
+    uint64_t ticket = __web_prepare_call(op, args, count);
+    if (!ticket || ticket >> 32)
+        __web_resolve(p, ticket ? ticket >> 32 : WEB_QUOTA, 0, NULL);
+    else {
+        p->kind = op;
+        p->id = ticket;
+        p->drop = drop;
+    }
+    return p;
 }
 WebPromise __web_rejected(WebError error) {
     WebPromise p = __web_new(NULL);
@@ -147,6 +168,11 @@ bool webPromiseThen(WebPromise p, WebCallback fn, void *data) {
         p->refs++;
         enqueue(p);
     }
+    return true;
+}
+bool webPromiseCancelWait(WebPromise p) {
+    if (!p || !p->passive || p->ready || p->state != WEB_PENDING) return false;
+    __web_resolve(p, WEB_ABORTED, 0, NULL);
     return true;
 }
 void webPromiseRelease(WebPromise p) {

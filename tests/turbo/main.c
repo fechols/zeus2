@@ -9,6 +9,20 @@
 static volatile unsigned marker;
 static unsigned keys, fingers, pens;
 static InputTick tick;
+static int activated, readings, changes, errors, commands;
+static double timestamp = -1;
+static void completed(WebPromise p, void *expected) {
+    if (webPromiseGetError(p) || webPromiseGetNumber(p) != (uintptr_t)expected) exit(20);
+    commands++;
+}
+static void next(WebPromise p, void *unused) {
+    (void)unused;
+    if (!webPromiseGetError(p)) timestamp = webPromiseGetTimestamp(p);
+}
+static void watch(WebPromise p, WebCallback cb, uintptr_t expected) {
+    if (!webPromiseThen(p, cb, (void *)expected)) exit(21);
+    webPromiseRelease(p);
+}
 
 static bool process(const float *in, float *out, const WAAudioWorkletGlobalScope *s, void *arg) {
     (void)in; (void)s; (void)arg;
@@ -24,12 +38,36 @@ static void event(const Event *e) {
     if (e->type == EVENT_KEYDOWN) ++keys;
     if (e->type == EVENT_POINTERDOWN && e->pointer.pointerType == POINTER_TOUCH) ++fingers;
     if (e->type == EVENT_POINTERDOWN && e->pointer.pointerType == POINTER_PEN) ++pens;
+    if (e->type == EVENT_SENSORACTIVATE) activated++;
+    if (e->type == EVENT_SENSORREADING) {
+        if (e->sensor.type != SENSOR_GYROSCOPE || !e->sensor.reading.timestamp || e->sensor.error) exit(22);
+        if (++readings == 1) sensorStop(SENSOR_GYROSCOPE);
+    }
+    if (e->type == EVENT_POINTERLOCKERROR) errors++;
+    if (e->type == EVENT_POINTERLOCKCHANGE) {
+        if (e->lock.locked != (changes == 0)) exit(23);
+        changes++;
+        if (e->lock.locked && turboRank() == turboCount()-1) exitPointerLock();
+    }
+    if (e->type == EVENT_PAGEHIDE)
+        printf("devices rank %u sensors %d/%d lock %d errors %d results %d\n",
+               turboRank(), activated, readings, changes, errors, commands);
     if (e->type == EVENT_PAGEHIDE)
         printf("pagehide rank %u keys %u touch %u pen %u\n", turboRank(), keys, fingers, pens);
 }
 
 static void frame(double ms) {
-    (void)ms;
+    static bool issued;
+    if (issued && timestamp != ms) exit(24);
+    watch(webNextAnimationFrame(), next, 0);
+    if (!issued && turboRank() == turboCount()-1) {
+        webPromiseRelease(requestPointerLock()); // superseded before the player gets it
+        watch(requestPointerLock(), completed, 1);
+        GamepadEffectParameters e = { .duration = 1000, .strongMagnitude = 1 };
+        watch(gamepadPlayEffect(0, GAMEPAD_EFFECT_DUAL_RUMBLE, &e), completed, 0);
+        watch(gamepadReset(0), completed, 1);
+    }
+    issued = true;
     if (turboRank() == 0 && turboCount() > 1 && !tick.sequence) {
         unsigned count = 0;
         while (tick.sequence < 9) {
@@ -89,6 +127,11 @@ int main(void) {
         if (!node) return 11;
         waAudioNodeConnect(node, dest, 0, 0);
     }
+    addEventListener(EVENT_SENSORACTIVATE, event);
+    addEventListener(EVENT_SENSORREADING, event);
+    addEventListener(EVENT_POINTERLOCKCHANGE, event);
+    addEventListener(EVENT_POINTERLOCKERROR, event);
+    sensorStart(SENSOR_GYROSCOPE);
     addEventListener(EVENT_KEYDOWN, event);
     addEventListener(EVENT_POINTERDOWN, event);
     addEventListener(EVENT_PAGEHIDE, event);

@@ -13,7 +13,7 @@ static void request_device(void);
 #include <string.h>
 #include <web.h>
 #include <webaudio.h>
-#include <webgpu/webgpu.h>
+#include <webgpu_ext.h>
 
 enum { MOST = 5000, STRIDE = 256, SHADOW = 2048, THREADS = 4, WORK = 1 << 20, VOICES = 16 };
 static const int loads[] = { 250, 1000, 2500, MOST };
@@ -84,7 +84,8 @@ static WGPUTextureView picture(void) {
     for (uint32_t mip = 0; mip < info->mipLevelCount; mip++) {
         char url[64];
         snprintf(url, sizeof url, "picture.ktx2?level=%u", (unsigned)mip);
-        void *image = fetch(url, &size);
+        WebBuffer image = take_buffer(url);
+        size = webBufferSize(image);
         uint32_t w = info->width >> mip, h = info->height >> mip;
         w = w ? w : 1, h = h ? h : 1;
         const uint32_t across = blocks ? (w + 3) / 4 : w, down = blocks ? (h + 3) / 4 : h;
@@ -95,8 +96,8 @@ static WGPUTextureView picture(void) {
         layout.bytesPerRow = (uint32_t)(size / down);
         layout.rowsPerImage = down;
         const WGPUExtent3D extent = { blocks ? across * 4 : w, blocks ? down * 4 : h, 1 };
-        wgpuQueueWriteTexture(queue, &to, image, size, &layout, &extent);
-        free(image);
+        prepare(webQueueWriteTextureAsync(queue, &to, image, &layout, &extent));
+        webBufferRelease(image);
     }
     free(info);
     return wgpuTextureCreateView(texture, NULL);
@@ -116,20 +117,40 @@ static WGPUBuffer buffer(WGPUBufferUsage usage, const void *data, size_t size) {
     desc.usage = usage | WGPUBufferUsage_CopyDst;
     desc.size = size;
     WGPUBuffer b = wgpuDeviceCreateBuffer(device, &desc);
-    if (data) wgpuQueueWriteBuffer(queue, b, 0, data, size);
+    if (data) {
+        WebBuffer bytes = webBufferCopy(data, size);
+        prepare(webQueueWriteBufferAsync(queue, b, 0, bytes, 0, size));
+        webBufferRelease(bytes);
+    }
     return b;
 }
 /* The picture's size is the surface's: 16 by 9, `lines` high. */
-static void configure(void) {
+static int pending_lines;
+static void configured(WebPromise p, void *user) {
+    (void)user;
+    bool initial = !depth_view;
+    if (!webPromiseGetError(p)) {
+        lines = pending_lines;
+        if (depth_view) wgpuTextureViewRelease(depth_view);
+        depth_view = depth(lines * 16 / 9, lines);
+        printf("stress: %d cubes at %d by %d\n", loads[level - 1], lines * 16 / 9, lines);
+    } else {
+        fprintf(stderr, "resize refused (%d), keeping the current size\n", webPromiseGetError(p));
+    }
+    pending_lines = 0;
+    if (initial) prepared(p, NULL);
+}
+static void configure(int height) {
     WGPUSurfaceConfiguration config = WGPU_SURFACE_CONFIGURATION_INIT;
     config.device = device;
     config.format = WGPUTextureFormat_RGBA8UnormSrgb;
-    config.width = (uint32_t)lines * 16 / 9;
-    config.height = (uint32_t)lines;
-    wgpuSurfaceConfigure(surface, &config);
-    if (depth_view) wgpuTextureViewRelease(depth_view);
-    depth_view = depth(config.width, config.height);
-    printf("stress: %d cubes at %u by %u\n", loads[level - 1], (unsigned)config.width, (unsigned)config.height);
+    config.width = (uint32_t)height * 16 / 9;
+    config.height = (uint32_t)height;
+    if (!depth_view) compiling++;
+    pending_lines = height;
+    WebPromise p = webSurfaceConfigureAsync(surface, &config);
+    if (!webPromiseThen(p, configured, NULL)) exit(1);
+    webPromiseRelease(p);
 }
 
 /* Matrices are sixteen floats, a column after a column. */
@@ -211,10 +232,10 @@ static void frame(double ms) {
     for (int p = 0; p < GAMEPADS; p++)
         for (int b = 0; b < 4; b++)
             if (pads[p].connected && pads[p].buttons[b].pressed) wanted_level = b + 1;
-    if (wanted_level && wanted_level != level || wanted_lines && wanted_lines != lines) {
-        level = wanted_level ? wanted_level : level;
-        lines = wanted_lines ? wanted_lines : lines;
-        configure();
+    if (wanted_level) level = wanted_level;
+    if (!pending_lines && wanted_lines) {
+        if (wanted_lines != lines) configure(wanted_lines);
+        wanted_lines = 0;
     }
     const int count = loads[level - 1], side = (int)ceilf(sqrtf((float)count));
     const float t = (float)ms / 1000, reach = (float)side * 1.25f + 2;
@@ -307,7 +328,7 @@ static int setup(void) {
     queue = wgpuDeviceGetQueue(device);
     WGPUSurfaceDescriptor surface_desc = WGPU_SURFACE_DESCRIPTOR_INIT;
     surface = wgpuInstanceCreateSurface(instance, &surface_desc);
-    configure();
+    configure(lines);
     shadow_view = depth(SHADOW, SHADOW);
 
     /* A cube: each face's four corners as position, normal and texture coordinate. */

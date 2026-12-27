@@ -3,8 +3,20 @@
 #include <cassert>
 
 static std::future<zeus::Result<zeus::Buffer>> file;
+static int transitions;
+static void changed(void *) { ++transitions; }
+
 static zeus::Task check() {
-    zeus::AudioContext context(waAudioContextCreate());
+    auto created = co_await zeus::create_audio_context_async();
+    assert(created);
+    auto context = std::move(*created);
+    auto impulse = co_await zeus::create_buffer_async(context, 1, 4096, 48000);
+    zeus::AudioNode conv(waBaseAudioContextCreateConvolver(context.get()));
+    assert(impulse && conv);
+    assert(co_await zeus::set_buffer_async(conv, *impulse));
+    const float im[] = {0, 1};
+    auto wave = co_await zeus::create_periodic_wave_async(context, {}, im);
+    assert(wave);
     assert(context);
     file = zeus::fetch("tone.opus").into_std_future();
     auto input = co_await zeus::fetch("tone.opus");
@@ -16,6 +28,7 @@ static zeus::Task check() {
     auto sound = co_await std::move(pending);
     assert(sound && waAudioBufferGetLength(sound->get()));
     sound = std::unexpected(WEB_ABORTED);
+    zeus::on_state_change(context, changed);
     assert(co_await zeus::suspend(context));
     assert(co_await zeus::resume(context));
     assert(co_await zeus::close(context));
@@ -34,6 +47,7 @@ static zeus::Task check() {
     assert(saved && saved->bytes() == result->bytes());
     auto missing = co_await zeus::read_file("missing");
     assert(!missing && missing.error() == WEB_NOT_FOUND);
+    assert(transitions == 3);
     consoleLog("owned results passed");
     webReady(0);
 }

@@ -62,6 +62,12 @@ upstream's text, left alone, and no longer compile as doctests.
     cd vendor/web-audio-api
     cargo test --lib
 
+## Asynchronous impulse preparation
+
+`src/node/convolver.rs` splits `set_buffer` into preparation of FFT partitions
+and publication to the node. Zeus runs preparation on its audio worker and
+publishes only if the same node still wants that impulse.
+
 ## Taking a newer upstream version
 
 Replace `src/`, `Cargo.toml`, `LICENSE` and `README.md` with the new

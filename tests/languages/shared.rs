@@ -27,7 +27,10 @@ async fn load() -> Result<()> {
     let _pipeline = compiling.await?;
     let mut staging = device.buffer(4, sys::WGPUBufferUsage_MapRead | sys::WGPUBufferUsage_CopyDst)?;
     let queue = device.queue()?;
-    queue.write(&staging, 0, &[4, 3, 2, 1]);
+    let src = zeus::Buffer::copy(&[0, 0, 0, 0, 4, 3, 2, 1])?;
+    let write = queue.write_buffer_async(&staging, 0, &src, 4, 4);
+    drop(src);
+    write.await?;
     queue.submitted().await?;
     let mapping = staging.mapped(sys::WGPUMapMode_Read, 0, 4).await?;
     let mut dst = [0; 4];
@@ -38,6 +41,7 @@ async fn load() -> Result<()> {
     device.destroy();
     assert_eq!(lost.await?, sys::WGPUDeviceLostReason_Destroyed);
     // Keep a second loss listener parked while the pagehide task chains I/O.
+    let screen = zeus::gpu::Screen::new().await?;
     let watched = adapter.device().await?;
     zeus::spawn_local(async move {
         let _ = watched.lost().await;
@@ -45,7 +49,19 @@ async fn load() -> Result<()> {
     });
     let original = zeus::fetch("tone.opus").await?;
     let input = original.clone();
-    let audio = AudioContext::new()?;
+    let audio = AudioContext::new_async().await?;
+    let impulse = audio.create_buffer_async(1, 4096, 48000.).await?;
+    let conv = audio.convolver()?;
+    let set = conv.set_buffer_async(Some(&impulse));
+    drop(impulse);
+    set.await?;
+    let wave = audio.create_periodic_wave_async(&[], &[0., 1.], false).await?;
+    let node = audio.oscillator(440.)?;
+    node.set_periodic_wave(&wave);
+    let ended = node.ended();
+    node.start(0.);
+    node.stop(0.001);
+    ended.await?;
     let pending = audio.decode(&input);
     drop(input);
     let sound = pending.await?;
@@ -74,12 +90,29 @@ async fn load() -> Result<()> {
         });
     });
     SAVE.with(|s| assert!(s.set(on_close).is_ok()));
+    SCREEN.with(|s| assert!(s.set(screen).is_ok()));
     zeus::log("owned results passed");
     Ok(())
 }
+thread_local! { static SCREEN: OnceCell<zeus::gpu::Screen> = const { OnceCell::new() }; }
+
 fn play() {
     zeus::spawn_local(async {
+        assert!(zeus::next_animation_frame().await.unwrap() >= 0.);
         zeus::storage_estimate().await.unwrap();
+        SCREEN.with(|cell| {
+            let screen = cell.get().unwrap();
+            let config = sys::WGPUSurfaceConfiguration {
+                format: sys::WGPUTextureFormat_RGBA8Unorm,
+                width: 640, height: 360,
+                ..Default::default()
+            };
+            let resizing = screen.surface.configure_async(&screen.device, config, &[]);
+            zeus::spawn_local(async move {
+                assert!(matches!(resizing.await, Err(zeus::Error(sys::WEB_ABORTED))));
+                zeus::log("resize cancelled on pagehide");
+            });
+        });
         zeus::close_game();
     });
 }

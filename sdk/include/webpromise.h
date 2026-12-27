@@ -27,6 +27,9 @@ WebError webPromiseGetError(WebPromise);
 bool webPromiseThen(WebPromise, WebCallback, void *);
 uint64_t webPromiseGetNumber(WebPromise);
 WebBuffer webPromiseTakeBuffer(WebPromise);
+/* Cancel a passive wait before it consumes an event or video frame.
+   This has no effect on work already submitted to a device or file. */
+bool webPromiseCancelWait(WebPromise);
 void webPromiseRelease(WebPromise);
 void webProcessEvents(void);
 /* Optional typed adapter for the WebGPU device-lost future. Its number

@@ -51,6 +51,7 @@ mod memory;
 mod passes;
 mod recipe;
 mod screen;
+mod prepare;
 pub use screen::Completed;
 mod pipelines;
 use pipelines::Compiler;
@@ -374,6 +375,7 @@ type Reported = (u32, String);
 /// and pipelines can be too; what each has of its own is its errors.
 struct DeviceState {
     lost: bool,
+    invalid: Arc<std::sync::atomic::AtomicBool>,
     owner: usize,
     /// The handle the cartridge was first given for it (events name it).
     handle: u64,
@@ -452,6 +454,9 @@ pub struct Engine {
     /// The call being refused is refused for want of memory.
     out_of_memory: bool,
     surface: screen::Surface,
+    acquired: Option<u64>,
+    resize: Option<prepare::Resize>,
+    resize_id: u32,
     /// Shader modules by the hash of their words (`source_hash`).
     shaders: HashMap<u64, Arc<shader::Shader>>,
     compiler: Compiler,
@@ -582,6 +587,9 @@ impl Engine {
             surface_held: 0,
             out_of_memory: false,
             surface: screen::Surface::new(&device)?,
+            acquired: None,
+            resize: None,
+            resize_id: 0,
             shaders: HashMap::new(),
             compiler: Compiler::new()?,
             pipelines: HashMap::new(),
@@ -623,6 +631,7 @@ impl Engine {
 
     /// Poll for the next completed picture. Keep every accepted presentation.
     pub fn picture(&mut self, ack: u64) -> R<Option<Completed>> {
+        self.reap_cancelled();
         let result = self.surface.take()?;
         let released = self.surface.acknowledge(ack, &self.device, &self.queue)?;
         self.give(released);
@@ -961,6 +970,7 @@ impl Engine {
         // handle.
         slot.object = None;
         let bytes = std::mem::take(&mut slot.bytes);
+        if self.acquired == Some(handle) { self.acquired = None; }
         self.give(bytes);
         self.free.push((handle & HANDLE_INDEX) as usize - 1);
         Ok(1)
@@ -1107,6 +1117,7 @@ impl Engine {
     fn lose_device(&mut self, index: usize, status: u32, message: String) {
         let d = &mut self.devices[index];
         if !std::mem::replace(&mut d.lost, true) {
+            d.invalid.store(true, std::sync::atomic::Ordering::Release);
             self.events.lock().unwrap().push_back(Event {
                 future: 0,
                 kind: spec::EVENT_DEVICE_LOST,

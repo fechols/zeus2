@@ -1,5 +1,75 @@
 # Zeus 2 release measurements
 
+## Async GPU and Web Audio preparation
+
+December 27, 2026. Local builds based on `ae13021`. The same two cartridges ran on Windows x64 with an RTX 5080, Ubuntu 22.04 under WSL with Mesa llvmpipe, and a physical 2 GB Raspberry Pi 5 with V3D 7.1 and Wayland. The packed players measured 6,581,760, 6,210,664 and 5,619,536 bytes respectively. WSL used `ZEUS_SOFTWARE_GPU=1` and dummy SDL audio. Software Vulkan timings do not predict native Linux GPU performance.
+
+**The largest reductions in game-thread time came from periodic waves and shared surface configuration.** On the Pi, p95 for setting up the wave fell from 30.16 ms to 0.05 ms of submission time. A shared resize fell from 44.88 ms to 0.06 ms. The game observed the new size after 33.47 ms at p95. It rendered the old size in the meantime. Creating an AudioContext took under 0.4 ms synchronously at p95 in all three shared-window runs. Keep the opt-in path for overlapping work. Waiting for a promise can increase end-to-end time when there is nothing else to do.
+
+Run `python tools/check-async.py` with `ZEUS_BIN` pointing to the staged player and packer. Windows uses `psutil` for process sampling. For another machine, copy that script and the two packed cartridges, then run `python3 check-async.py --player ./zeus2 --prebuilt . --out measurements`. The output includes a JSON report per run and `summary.json`.
+
+The [benchmark](tests/async/main.c) alternates 640 by 360 and 1280 by 720, clears and presents on every animation turn, and checks the acquired size. It runs 21 trials per operation per mode, one series per configuration. The input buffer already exists for both 4 MiB uploads. The texture is RGBA8. Audio uses a new 48 kHz context, a stereo buffer of 1,048,576 frames, 256 wave coefficients and a one-second stereo impulse. The async version continues presenting until it observes settlement. Frame pacing includes a 2.1-second lead-in capped at 2,500 turns, and the player's windowed interval statistics omit the first two seconds.
+
+### Timing by operation
+
+Each cell gives three **p50/p95 pairs in microseconds**, in order from synchronous call to async submission to observed async completion. The last pair includes event-loop delivery. Upload completion means queue acceptance. The following submit is ordered after it. No GPU fence is included.
+
+#### Shared window
+
+| Operation | Windows | WSL | Pi 5 |
+| --- | --- | --- | --- |
+| Buffer upload | 2573/3127 → 11/15 → 16610/16717 | 2331/2756 → 26/33 → 4660/5075 | 4778/5426 → 34/43 → 16486/16901 |
+| Texture upload | 2558/3325 → 13/16 → 16649/17079 | 2358/2725 → 28/34 → 4611/5193 | 4788/5209 → 44/48 → 16597/17008 |
+| Surface configuration | 25243/27232 → 14/18 → 33258/33801 | 30942/31780 → 28/33 → 15180/17718 | 25553/44877 → 50/59 → 25164/33471 |
+| AudioContext | 254/388 → 11/14 → 16665/17040 | 260/291 → 30/37 → 4628/5318 | 237/366 → 17/52 → 11716/16709 |
+| AudioBuffer | 1061/1254 → 10/12 → 16577/17060 | 1165/1333 → 28/34 → 5400/5945 | 2538/3136 → 29/49 → 16774/16938 |
+| PeriodicWave | 18712/25440 → 22/30 → 32846/33376 | 14495/15364 → 28/33 → 18647/21290 | 29529/30159 → 40/45 → 33070/33430 |
+| Convolver impulse | 1042/1300 → 11/13 → 16542/17052 | 637/734 → 26/31 → 4609/5357 | 1888/2280 → 19/24 → 16588/17495 |
+
+#### Forced copy window
+
+| Operation | Windows | WSL | Pi 5 |
+| --- | --- | --- | --- |
+| Buffer upload | 2368/2615 → 11/18 → 16666/17066 | 1528/2009 → 28/41 → 6250/7936 | 5630/6966 → 20/44 → 16555/17902 |
+| Texture upload | 2468/2737 → 14/17 → 16605/16814 | 1543/2127 → 32/36 → 6231/10285 | 5335/7025 → 26/1344 → 16851/31399 |
+| Surface configuration | 46/82 → 14/19 → 16651/17126 | 38/51 → 29/42 → 5901/7309 | 93/106 → 31/33 → 16640/17006 |
+| AudioContext | 267/423 → 10/12 → 16577/16899 | 289/396 → 28/32 → 6801/7807 | 261/361 → 18/25 → 16668/16924 |
+| AudioBuffer | 996/1177 → 10/13 → 16641/17057 | 1229/1626 → 28/36 → 7226/7654 | 2755/3666 → 18/26 → 16652/17026 |
+| PeriodicWave | 17917/21282 → 23/36 → 32816/33252 | 14275/15160 → 28/34 → 17959/21247 | 29508/29804 → 22/28 → 35624/47987 |
+| Convolver impulse | 1138/1399 → 11/13 → 16532/16793 | 630/812 → 30/41 → 6296/7796 | 1759/1842 → 18/27 → 16500/18480 |
+
+#### Headless
+
+| Operation | Windows | WSL | Pi 5 |
+| --- | --- | --- | --- |
+| Buffer upload | 2832/3057 → 12/24 → 1430/2076 | 1911/2185 → 20/33 → 4012/5004 | 5352/6318 → 20/45 → 5217/8231 |
+| Texture upload | 2666/3405 → 13/27 → 1092/2421 | 2061/2216 → 22/24 → 6694/7682 | 6092/7616 → 23/928 → 7446/12332 |
+| Surface configuration | 43/94 → 11/32 → 623/1876 | 18/21 → 23/27 → 1994/4811 | 85/109 → 36/46 → 933/2826 |
+| AudioContext | 242/419 → 9/18 → 882/1863 | 220/322 → 21/22 → 3116/4963 | 283/458 → 16/26 → 3549/8283 |
+| AudioBuffer | 1080/1309 → 9/17 → 2422/2777 | 1057/1137 → 20/24 → 4976/7504 | 2964/3593 → 20/29 → 9635/16095 |
+| PeriodicWave | 18585/19741 → 13/25 → 20048/22640 | 13601/13753 → 20/26 → 15089/16338 | 29412/30032 → 21/70 → 32469/34981 |
+| Convolver impulse | 1053/1212 → 10/13 → 1555/2056 | 539/680 → 21/25 → 4437/5028 | 1837/2213 → 15/26 → 6858/10104 |
+
+### Whole runs
+
+Each pair is **synchronous / asynchronous**. Startup ends at the first picture, before the timed operations begin. Windowed p95 is the presentation interval. Headless p95 measures frame processing and includes the lead-in. Peak RSS sums the player and worker samples roughly every 10 ms and can count shared pages twice. Misses and underruns are counts over the run. The async workloads can span more turns. A dash means the headless run has no corresponding live device statistic.
+
+| Host | Mode | Startup ms | p95 ms | Peak RSS MiB | Input ticks missed | Audio underruns |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| Windows | window | 1383 / 425 | 39.74 / 18.12 | 359.5 / 321.8 | 86 / 0 | 20 / 20 |
+| Windows | copy | 440 / 432 | 34.01 / 18.55 | 386.1 / 388.4 | 0 / 0 | 20 / 20 |
+| Windows | headless | 318 / 404 | 1.49 / 1.57 | 232.1 / 236.7 | - | - |
+| WSL | window | 86 / 79 | 32.82 / 7.16 | 180.5 / 184.3 | 1 / 4 | 20 / 19 |
+| WSL | copy | 77 / 76 | 20.44 / 9.79 | 193.6 / 205.0 | 1 / 0 | 21 / 14 |
+| WSL | headless | 54 / 54 | 5.16 / 4.69 | 192.7 / 206.5 | - | - |
+| Pi 5 | window | 150 / 150 | 33.45 / 24.79 | 107.6 / 108.1 | 2 / 1 | 20 / 20 |
+| Pi 5 | copy | 201 / 150 | 37.69 / 22.75 | 116.3 / 116.2 | 7 / 1 | 22 / 20 |
+| Pi 5 | headless | 107 / 106 | 7.81 / 3.76 | 108.3 / 113.9 | - | - |
+
+Every shared-window picture used the shared transport. Forced-copy runs used zero shared pictures. The final sequence matched the number submitted in all twelve windows. The p95 interval fell on all three machines in both window modes. Headless frame processing on Windows rose from 1.49 to 1.57 ms at p95. Input misses varied between runs. In the final shared-window pair WSL missed one tick with synchronous calls and four with asynchronous calls. An earlier pair missed one and 39 respectively. The Pi missed two and one in the final pair and zero and 11 earlier. The interval improvement alone does not establish better input latency.
+
+The benchmark deliberately releases and recreates the context 21 times, leaving gaps in the audio stream. As a separate continuous playback check, six-second Tone runs with SDL dummy audio recorded 1, 3 and 2 underruns on Windows, WSL and the Pi respectively. They missed 1, 0 and 0 input ticks. These counters need follow-up with real audio devices and repeat runs before a release decision.
+
 ## Cartridge isolation
 
 ### Desktop checks

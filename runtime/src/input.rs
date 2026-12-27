@@ -13,6 +13,10 @@ pub(super) struct Feed {
 #[derive(Default)]
 pub(super) struct State {
     pub hidden: bool,
+    locked: bool,
+    pub locks: std::collections::HashMap<u32, usize>,
+    sensor_state: Vec<[u8; ipc::SENSORS]>,
+    sensor_sequence: u64,
     closed: bool,
     history: VecDeque<Arc<InputTick>>,
     pub events: Vec<VecDeque<u8>>,
@@ -21,6 +25,84 @@ pub(super) struct State {
 }
 
 impl State {
+    fn push(&mut self, rank: usize, record: [u8; EVENT_BYTES]) {
+        let q = &mut self.events[rank];
+        if q.len() >= ipc::MAX_EVENTS * EVENT_BYTES {
+            q.drain(..EVENT_BYTES);
+        }
+        q.extend(record);
+    }
+
+    pub fn lock_error(&mut self, rank: usize) {
+        let mut e = event(ipc::POINTERLOCKERROR);
+        e[8] = self.locked as u8;
+        self.push(rank, e);
+    }
+    pub fn lock_result(&mut self, id: u32, ok: bool) {
+        if let Some(rank) = self.locks.remove(&id)
+            && !ok
+        {
+            self.lock_error(rank);
+        }
+    }
+    pub fn stop_sensor(&mut self, rank: usize, sensor: usize) {
+        self.sensor_state[rank][sensor] = 0;
+        let q = &mut self.events[rank];
+        // Drop undelivered notifications without touching the raw tick history.
+        let mut offset = 0;
+        while offset < q.len() {
+            if (ipc::SENSORACTIVATE..=ipc::SENSORERROR).contains(&u32::from(q[offset])) && q[offset + 8] == sensor as u8
+            {
+                q.drain(offset..offset + EVENT_BYTES);
+            } else {
+                offset += EVENT_BYTES;
+            }
+        }
+    }
+    // Synthesize once per game turn from the most recent acknowledged sample.
+    fn notify_sensors(&mut self, wanted: &[std::sync::atomic::AtomicU8]) {
+        let Some(sample) = self.history.back().cloned() else {
+            return;
+        };
+        if sample.hidden || sample.preview || self.sensor_sequence == sample.sequence {
+            return;
+        }
+        self.sensor_sequence = sample.sequence;
+        for (rank, mask) in wanted.iter().enumerate() {
+            let active = mask.load(Relaxed) & sample.sampled_sensors;
+            for sensor in 0..ipc::SENSORS {
+                if active & (1 << sensor) == 0 {
+                    continue;
+                }
+                let start = sensor * ipc::SENSOR_BYTES;
+                let reading = sample
+                    .sensors
+                    .get(start..start + ipc::SENSOR_BYTES)
+                    .filter(|r| r[24..] != [0; 8]);
+                let status = if reading.is_some() {
+                    ipc::SENSORACTIVATE
+                } else {
+                    ipc::SENSORERROR
+                };
+                let mut e = event(status);
+                e[8] = sensor as u8;
+                if let Some(r) = reading {
+                    e[16..48].copy_from_slice(r)
+                } else {
+                    e[12] = 4
+                } // WEB_REFUSED
+                if self.sensor_state[rank][sensor] != status as u8 {
+                    self.sensor_state[rank][sensor] = status as u8;
+                    self.push(rank, e);
+                }
+                if reading.is_some() {
+                    e[..4].copy_from_slice(&ipc::SENSORREADING.to_le_bytes());
+                    self.push(rank, e);
+                }
+            }
+        }
+    }
+
     pub fn latest(&self) -> Option<&InputTick> {
         self.history.back().map(AsRef::as_ref)
     }
@@ -98,6 +180,7 @@ fn event(ty: u32) -> [u8; EVENT_BYTES] {
 impl Feed {
     pub fn new(n: usize) -> Self {
         let state = State {
+            sensor_state: vec![[0; ipc::SENSORS]; n],
             taps: vec![[0; 4]; n],
             events: vec![VecDeque::new(); n],
             ..Default::default()
@@ -113,7 +196,7 @@ impl Feed {
         self.changed.notify_all();
     }
 
-    pub fn before(&self, frame: &Frame) {
+    pub fn before(&self, frame: &Frame, sensors: &[std::sync::atomic::AtomicU8]) {
         let state = self.state.lock().unwrap();
         let mut state = self
             .changed
@@ -121,6 +204,20 @@ impl Feed {
                 !s.closed && !frame.quit && s.latest().map_or(0, |t| t.sequence) < frame.sequence
             })
             .unwrap();
+        for &(id, ref result) in &frame.device_results {
+            state.lock_result(id, matches!(result, ipc::DeviceResult::Complete));
+        }
+        if !frame.quit && state.locked != frame.locked {
+            state.locked = frame.locked;
+            let mut e = event(ipc::POINTERLOCKCHANGE);
+            e[8] = frame.locked as u8;
+            for rank in 0..state.events.len() {
+                state.push(rank, e);
+            }
+        }
+        if !frame.quit && !frame.pump {
+            state.notify_sensors(sensors);
+        }
         if frame.quit {
             let hidden = state.hidden;
             state.hidden = true;
@@ -222,6 +319,42 @@ pub(super) fn tick(c: &mut Call<'_>, a: &[u64]) -> Result<u64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn notifications_are_per_rank_and_do_not_change_tick_history() {
+        use std::sync::atomic::AtomicU8;
+        let feed = Feed::new(2);
+        let mut s = feed.state.lock().unwrap();
+        let wanted = [AtomicU8::new(1), AtomicU8::new(2)];
+        for sequence in 1..=2 {
+            let mut sensors = vec![0; 64];
+            sensors[24..32].copy_from_slice(&(sequence as f64).to_le_bytes());
+            s.publish(InputTick {
+                sequence,
+                sensors,
+                sampled_sensors: 3,
+                ..Default::default()
+            });
+        }
+        s.notify_sensors(&wanted);
+        s.notify_sensors(&wanted);
+        assert_eq!(s.events[0].len(), 2 * EVENT_BYTES);
+        assert_eq!(s.events[0][0], 16);
+        assert_eq!(s.events[0][EVENT_BYTES], 17);
+        assert_eq!(s.events[1][0], 18);
+        assert_eq!(s.events[1][8], 1);
+        assert_eq!(s.events[1].len(), EVENT_BYTES);
+        assert!(s.after(0).unwrap().events.is_empty());
+        assert!(s.after(1).unwrap().events.is_empty());
+        s.stop_sensor(0, 0);
+        assert!(s.events[0].is_empty());
+        s.locks.insert(5, 0);
+        s.lock_result(5, false);
+        s.lock_result(5, false);
+        assert_eq!(s.events[0].len(), EVENT_BYTES);
+        assert_eq!(s.events[0][0], 20);
+        assert_eq!(s.events[1].len(), EVENT_BYTES);
+    }
 
     #[test]
     fn a_pause_cancels_held_controls_for_both_kinds_of_reader() {

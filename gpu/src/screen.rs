@@ -122,36 +122,12 @@ impl Surface {
             retired: vec![],
         })
     }
-    pub fn configure_shared(
-        &mut self,
-        device: &wgpu::Device,
-        queue: &wgpu::Queue,
-        size: (u32, u32),
-        views: &[wgpu::TextureFormat],
-    ) -> Result<(), String> {
-        let mutable = views.iter().any(|&v| v != wgpu::TextureFormat::Rgba8Unorm);
-        let grant = self.allocate.as_mut().ok_or("sharing disabled")?(size.0, size.1, mutable)?;
-        let ring = grant.handles.into_iter()
-            .map(|h| share::import(device, queue, size, views, h, grant.bytes, grant.memory_type))
-            .collect::<Result<Vec<_>, _>>()?;
-        self.grant = grant.generation;
-        self.ring = Arc::new(ring);
+    pub fn install(&mut self, p: Prepared) {
+        self.texture = p.texture;
+        self.free = p.free;
+        self.ring = Arc::new(p.ring);
+        self.grant = p.grant;
         self.select();
-        Ok(())
-    }
-    pub fn configure(&mut self, device: &wgpu::Device, texture: wgpu::Texture) {
-        let size = u64::from((texture.width() * 4).next_multiple_of(ROW)) * u64::from(texture.height());
-        self.free = (0..COPIES)
-            .map(|_| {
-                device.create_buffer(&wgpu::BufferDescriptor {
-                    label: Some("FIFO readback"),
-                    size,
-                    usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
-                    mapped_at_creation: false,
-                })
-            })
-            .collect();
-        self.texture = Some(texture);
     }
     pub fn unconfigure(&mut self, held: u64) -> u64 {
         self.retired.push((self.generation, held));
@@ -312,5 +288,45 @@ impl Surface {
             self.free.push(b)
         }
         Ok(Some(image))
+    }
+}
+
+/// Resources for a configuration that has not been made visible yet.
+/// The old FIFO, leases and sequence numbers stay on the live surface.
+#[derive(Default)]
+pub(super) struct Prepared {
+    pub texture: Option<wgpu::Texture>,
+    free: Vec<wgpu::Buffer>,
+    ring: Vec<wgpu::Texture>,
+    grant: u64,
+}
+impl Prepared {
+    pub fn configure_shared(
+        allocate: &mut share::Allocate,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        size: (u32, u32),
+        views: &[wgpu::TextureFormat],
+    ) -> Result<Self, String> {
+        let mutable = views.iter().any(|&v| v != wgpu::TextureFormat::Rgba8Unorm);
+        let grant = allocate(size.0, size.1, mutable)?;
+        let ring = grant.handles.into_iter()
+            .map(|h| share::import(device, queue, size, views, h, grant.bytes, grant.memory_type))
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(Self { grant: grant.generation, ring, ..Default::default() })
+    }
+    pub fn configure(device: &wgpu::Device, texture: wgpu::Texture) -> Self {
+        let size = u64::from((texture.width() * 4).next_multiple_of(ROW)) * u64::from(texture.height());
+        let free = (0..COPIES)
+            .map(|_| {
+                device.create_buffer(&wgpu::BufferDescriptor {
+                    label: Some("FIFO readback"),
+                    size,
+                    usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+                    mapped_at_creation: false,
+                })
+            })
+            .collect();
+        Self { texture: Some(texture), free, ..Default::default() }
     }
 }

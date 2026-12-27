@@ -108,7 +108,9 @@ C operations return a `WebPromise`. Check `webPromiseGetState` without waiting, 
 | Fetch, file contents, directory keys, compressed data, frame pixels, fonts, key labels | `webPromiseTakeBuffer` |
 | Byte counts, seek timestamp, support check, rumble result | `webPromiseGetNumber` |
 | Storage usage and quota | `webPromiseGetEstimate` |
-| Sound | `webPromiseTakeAudioBuffer` |
+| Audio context, samples, periodic wave | `webPromiseTakeAudioContext`, `webPromiseTakeAudioBuffer`, `webPromiseTakePeriodicWave` |
+| Frame from a queued decoder | `webPromiseTakeVideoFrame` |
+| Animation time in milliseconds | `webPromiseGetTimestamp` |
 | Video reader or packet | `av1TakeReader` or `av1GetChunk` |
 | Success or failure | `webPromiseGetError` after settlement |
 
@@ -130,12 +132,43 @@ WebGPU retains the [asynchronous operations](https://www.w3.org/TR/webgpu/#async
 
 Windowed modes present pictures in order at the display refresh rate or a lower cap. A full queue delays the next animation turn and can increase input latency. The console continues sampling controls. Headless frame-count and wall-clock runs have no display cap. They collect every submitted picture in order before reporting, without generating extra input ticks for pending readbacks.
 
+### Optional asynchronous preparation
+
+The Zeus extensions use the optional `web.v2.prepare` import. Existing cartridges keep their synchronous entry points and import signatures. A cartridge that uses a new host operation needs a player with that import. Every completion runs on the requesting rank's event loop. Submit independent work together, then wait before using its result.
+
+| C operation | C++23 in `zeus` | Rust |
+| --- | --- | --- |
+| `webQueueWriteBufferAsync` | `gpu::write_buffer_async` | `queue.write_buffer_async` |
+| `webQueueWriteTextureAsync` | `gpu::write_texture_async` | `queue.write_texture_async` |
+| `webSurfaceConfigureAsync` | `gpu::configure_async` | `surface.configure_async` |
+| `waAudioContextCreateAsync` | `create_audio_context_async` | `AudioContext::new_async` |
+| `waBaseAudioContextCreateBufferAsync` | `create_buffer_async` | `context.create_buffer_async` |
+| `waBaseAudioContextCreatePeriodicWaveAsync` | `create_periodic_wave_async` | `context.create_periodic_wave_async` |
+| `waConvolverNodeSetBufferAsync` | `set_buffer_async` | `node.set_buffer_async` |
+
+**Uploads.** Include `<webgpu_ext.h>`. Pass an immutable `WebBuffer`, for example a fetched KTX2 mip. The call snapshots the descriptors and retains the bytes and destination. You may release your handles after submission. Buffer source and destination offsets are in bytes. For textures, `layout.offset` starts at the beginning of the source. Use the usual block, row, layer and mip rules. Display textures are ineligible. See [Texture](examples/texture/main.c).
+
+The native upload worker processes writes in order. Fulfillment means the write is queued and safe for the next submission. Await the write before a dependent submit or a conflicting synchronous write. Use `wgpuQueueOnSubmittedWorkDone` after submission to wait for GPU execution. Keep small per-frame uniforms on the synchronous path.
+
+**Resizing.** Submit one configuration at a time. Another pending request rejects with `WEB_BUSY`. Continue acquiring, rendering and presenting at the current size. The event loop installs the prepared surface outside an acquire/present pair. Switch depth targets and viewport only on success. With no initial surface, wait before drawing. Both generations count toward the budget, including old pictures still in flight. A budget failure returns `WEB_QUOTA` and keeps the active surface. The platform can fall back from shared images to ordered copies. Synchronous reconfiguration, device loss and shutdown can abort a pending request. See [Stress](examples/stress/main.c).
+
+**Audio.** The audio preparation queue accepts up to 16 jobs per engine, separately from decoding and playback controls. Context creation reserves the one available context. Buffer reservations and retained impulse data count against the 256 MiB sample budget. Periodic wave coefficients are copied before return. An impulse is prepared while its predecessor continues playing. A newer assignment supersedes a pending one. Pass a null buffer to clear it. Closing a context or releasing a target invalidates unfinished preparation with `WEB_ABORTED`. Take each returned handle once and use `waRelease` when done. See [Tone](examples/tone/main.c).
+
+### Waiting for events
+
+- `webNextAnimationFrame()` or `zeus::next_animation_frame()` resumes during the next visible animation turn with its timestamp. Start in `main` or Rust `play`. A wait during `webStartup` rejects because animation starts after `webReady`. Pagehide aborts outstanding waits.
+- `waAudioScheduledSourceNodeEnded`, C++ `ended(node)` and Rust `node.ended()` coexist with `waAudioScheduledSourceNodeSetOnEnded`. Keep the source alive through playback. Register a context listener with `waBaseAudioContextSetOnStateChange` and read `waBaseAudioContextGetState` in it. Pass a null callback to unsubscribe.
+- `gamepadReset(index)` or `zeus::gamepad_reset(index)` stops vibration. A confirmed reset fulfills with 1. An interrupted effect fulfills with 0. A refused request rejects.
+- `EVENT_POINTERLOCKCHANGE` reports the confirmed `event.lock.locked` state to all ranks. A rejected request sends `EVENT_POINTERLOCKERROR` to its requester. `EVENT_SENSORACTIVATE`, `EVENT_SENSORREADING` and `EVENT_SENSORERROR` carry `event.sensor.type`, `reading` and `error`. Only ranks that started that sensor receive notifications. The latest reading is sampled once per game turn. For full 120 Hz history use `readInputTick`. See [Input](examples/input/main.c).
+- Passive waits do not hold up final saves. `webPromiseCancelWait` aborts a pending passive wait. Dropping the corresponding C++ or Rust future before delivery cancels that wait. Submitted device work and storage operations continue.
+
 ### Headers
 
 | Header | What |
 |---|---|
 | `<web.h>` | The frame loop, time, language, the log; `fetch` of the cartridge's files; saves (Origin Private File System); Compression Streams; gamepads and rumble; pointer, key, wheel and text events; pointer lock |
 | `<turbo.h>` | Rank identity, frame pacing and local message passing |
+| [`<webgpu_ext.h>`](include/webgpu_ext.h) | Optional `WebPromise` uploads and surface configuration |
 | `<webgpu/webgpu.h>` | WebGPU, as the standard C header has it. Shaders are SPIR-V (`WGPUShaderSourceSPIRV`) |
 | `<webaudio.h>` | Web Audio: one context at 48 kHz, stereo, with AudioWorklet and asynchronous decoding of FLAC, Ogg Vorbis and Ogg Opus |
 | [`<webcodecs.h>`](include/webcodecs.h) | Asynchronous 8-bit AV1 decoding, frame copies and direct WebGPU uploads |
@@ -239,6 +272,12 @@ The console accepts up to 64 outstanding decodes and 256 MiB of compressed input
 ### AV1 video
 
 The [video example](examples/video/main.c) plays a WebM file on a WebGPU texture. Pause with Space or the bottom face button. Seek with the left and right arrows or the D-pad. The SDK follows the [WebCodecs VideoDecoder](https://www.w3.org/TR/webcodecs/#videodecoder-interface) model and the [AV1 codec registration](https://www.w3.org/TR/webcodecs-av1-codec-registration/). It supports 8-bit SDR AV1 up to 4096 × 2160, including portrait orientation, monochrome, 4:2:0, 4:2:2 and 4:4:4. Use an 8-bit source throughout. The player rejects 10-bit, 12-bit, PQ and HLG streams and does no HDR tone mapping.
+
+#### Waiting for a frame
+
+Use `wcVideoDecoderCreateQueued`, C++ `zeus::decoder(config)` or Rust `Decoder::new` to consume owned frames from a FIFO. Poll with `wcVideoDecoderNextFrame` or use `wcVideoDecoderNextFrameAsync`. Both consume from the same queue. C++ `next_frame_async(decoder)` and Rust `decoder.next_frame_async()` yield an optional frame. After a successful flush and all preceding frames, an empty result means EOF. In C this is a fulfilled promise with a null frame. Close each taken frame with `wcVideoFrameClose`. Reset and close abort unfinished waits and discard undelivered frames.
+
+The callback-based `wcVideoDecoderCreate` still delivers outputs directly to its callback. Both modes support `wcVideoDecoderDecodeReady` or `decode_ready`. This is an advisory signal that the decode queue is below eight chunks. Check the result of `decode` and retry on `WC_BUSY`. Continue consuming output while feeding a long movie.
 
 #### Encoding for smooth playback
 

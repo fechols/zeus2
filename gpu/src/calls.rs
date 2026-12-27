@@ -171,6 +171,7 @@ impl Calls for Engine {
                     0 => wgpu::TextureUsages::RENDER_ATTACHMENT,
                     usage => conv::texture_usage(usage)?,
                 };
+                self.cancel_resize();
                 // The surface's memory is the cartridge's too; what it had
                 // is given back first.
                 let old = std::mem::take(&mut self.surface_held);
@@ -191,8 +192,9 @@ impl Calls for Engine {
                 let mut held = crate::screen::Surface::bytes(config.width, config.height, shared);
                 self.hold(held)?;
                 if shared {
-                    match self.surface.configure_shared(&self.device, &self.queue, (config.width, config.height), &view_formats) {
-                        Ok(()) => {
+                    match screen::Prepared::configure_shared(self.surface.allocate.as_mut().unwrap(), &self.device, &self.queue, (config.width, config.height), &view_formats) {
+                        Ok(p) => {
+                            self.surface.install(p);
                             self.surface_held = held;
                             return Ok(0);
                         }
@@ -219,12 +221,13 @@ impl Calls for Engine {
                 });
                 self.surface_held = self.made(held, before);
                 if self.surface_held != 0 {
-                    self.surface.configure(&self.device, texture);
+                    self.surface.install(screen::Prepared::configure(&self.device, texture));
                 }
                 Ok(0)
             }
             call::SURFACE_UNCONFIGURE => {
                 self.surface(a(0)?)?;
+                self.cancel_resize();
                 let old = std::mem::take(&mut self.surface_held);
                 let released = self.surface.unconfigure(old);
                 self.give(released);
@@ -234,10 +237,11 @@ impl Calls for Engine {
                 self.surface(a(0)?)?;
                 let mut out: abi::SurfaceTexture = g.get(a(1)?)?;
                 let (texture, status) = match self.surface.texture.clone() {
-                    _ if self.surface.blocked() => (0, enums::surface_get_current_texture_status::TIMEOUT),
+                    _ if self.surface.blocked() || (self.resize.is_some() && self.surface.texture.is_none()) => (0, enums::surface_get_current_texture_status::TIMEOUT),
                     Some(texture) => {
                         let handle = self.insert(Object::Texture(texture));
                         self.slot(handle)?.surface = true;
+                        self.acquired = Some(handle);
                         (handle, enums::surface_get_current_texture_status::SUCCESS_OPTIMAL)
                     }
                     None => (0, enums::surface_get_current_texture_status::ERROR),
@@ -283,7 +287,7 @@ impl Calls for Engine {
                 if let Some(r) = self.passes.as_mut() {
                     r.present();
                 }
-                Ok(if self.surface.present(&self.device, &self.queue) { STATUS_SUCCESS } else { STATUS_ERROR })
+                Ok(if self.surface.present(&self.device, &self.queue) { self.acquired = None; STATUS_SUCCESS } else { STATUS_ERROR })
             }
             spec::REQUEST_ADAPTER => {
                 self.slot(a(0)?)?;
@@ -308,7 +312,7 @@ impl Calls for Engine {
                 }
                 let index = self.devices.len();
                 let handle = self.insert(Object::Device(index));
-                self.devices.push(DeviceState { lost: false, owner: g.0.owner(), handle, scopes: Vec::new() });
+                self.devices.push(DeviceState { lost: false, invalid: Arc::default(), owner: g.0.owner(), handle, scopes: Vec::new() });
                 Ok(handle)
             }
             call::DEVICE_DESTROY => {

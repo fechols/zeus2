@@ -111,6 +111,11 @@ void navigatorGetGamepads(Gamepad pads[GAMEPADS]) {
     memset(pads, 0, GAMEPADS * sizeof *pads);
     web_gamepads(pads, GAMEPADS * sizeof *pads);
 }
+WebPromise gamepadReset(int32_t index) {
+    if (index < 0 || index >= GAMEPADS) return __web_rejected(WEB_INVALID);
+    uint64_t pad = index;
+    return __web_prepare(PREP_RESET_GAMEPAD, &pad, 1, NULL);
+}
 WebPromise gamepadPlayEffect(int32_t index, GamepadHapticEffectType type, const GamepadEffectParameters *p) {
     if (!p || index < 0 || index >= GAMEPADS || type > GAMEPAD_EFFECT_TRIGGER_RUMBLE)
         return __web_rejected(WEB_INVALID);
@@ -186,6 +191,22 @@ extern int __web_tasks_active(void) __attribute__((weak));
 extern int __web_tasks_runnable(void) __attribute__((weak));
 extern void webStartup(void) __attribute__((weak));
 static int starting;
+static bool leaving;
+static bool animationPoll(WebPromise p) {
+    return p->refs == 1 && !p->callback;
+}
+WebPromise webNextAnimationFrame(void) {
+    if (starting || leaving) return __web_rejected(WEB_ABORTED);
+    WebPromise p = __web_new(animationPoll);
+    if (p) p->passive = true;
+    return p;
+}
+double webPromiseGetTimestamp(WebPromise p) {
+    double ms = 0;
+    if (p && p->poll == animationPoll && p->state == WEB_FULFILLED)
+        memcpy(&ms, &p->value, sizeof ms);
+    return ms;
+}
 void webReady(int status) {
     starting = status ? -1 : 0;
 }
@@ -225,11 +246,20 @@ __attribute__((export_name("__web_active"))) int __web_active(void) {
 __attribute__((export_name("__web_frame"))) void __web_frame(double milliseconds) {
     Event event;
     while (web_event(&event)) {
+        if (event.type == EVENT_PAGEHIDE) leaving = true;
         if (event.type == EVENT_GEOMETRYCHANGE)
             keyboard = (DOMRect){ event.geometry.x, event.geometry.y, event.geometry.width, event.geometry.height };
         if (event.type < EVENT_TYPES)
             for (int i = 0; i < LISTENERS; i++)
                 if (listeners[event.type][i]) listeners[event.type][i](&event);
+    }
+    /* Snapshot before running tasks so a resumed task can ask for the next turn. */
+    if (leaving || !documentHidden()) {
+        uint64_t bits;
+        memcpy(&bits, &milliseconds, sizeof bits);
+        for (WebPromise p = __web_first; p; p = p->next)
+            if (!p->ready && p->poll == animationPoll)
+                __web_resolve(p, leaving ? WEB_ABORTED : WEB_OK, bits, NULL);
     }
     /* Pause and pagehide dispatch their events without advancing the game. */
     webProcessEvents();

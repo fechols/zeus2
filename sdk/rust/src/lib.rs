@@ -56,11 +56,23 @@ impl Buffer {
 struct Completion<T> {
     result: Option<Result<T>>,
     waker: Option<Waker>,
+    pending: sys::WebPromise,
 }
 type Shared<T> = Rc<RefCell<Completion<T>>>;
 /// One owned result. Dropping the future detaches it from the operation.
 #[must_use]
 pub struct Promise<T>(Shared<T>);
+impl<T> Drop for Promise<T> {
+    fn drop(&mut self) {
+        // While pending, the callback owns the only other reference.
+        if Rc::strong_count(&self.0) == 2 {
+            let pending = self.0.borrow().pending;
+            if !pending.is_null() {
+                unsafe { sys::webPromiseCancelWait(pending) };
+            }
+        }
+    }
+}
 impl<T> Future for Promise<T> {
     type Output = Result<T>;
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
@@ -77,6 +89,7 @@ impl<T> Promise<T> {
         Self(Rc::new(RefCell::new(Completion {
             result: None,
             waker: None,
+            pending: std::ptr::null_mut(),
         })))
     }
     pub fn try_take(&mut self) -> Option<Result<T>> {
@@ -101,6 +114,7 @@ impl<T> Promise<T> {
         type Listener<T> = (Promise<T>, fn(sys::WebPromise) -> Result<T>);
         unsafe extern "C" fn ready<T>(p: sys::WebPromise, ptr: *mut c_void) {
             let callback = unsafe { Box::from_raw(ptr.cast::<Listener<T>>()) };
+            callback.0.0.borrow_mut().pending = std::ptr::null_mut();
             let e = unsafe { sys::webPromiseGetError(p) };
             callback.0.finish(if e == sys::WEB_OK {
                 callback.1(p)
@@ -114,6 +128,8 @@ impl<T> Promise<T> {
             if !sys::webPromiseThen(raw, Some(ready::<T>), callback.cast()) {
                 drop(Box::from_raw(callback));
                 p.finish(Err(Error(sys::WEB_QUOTA)));
+            } else {
+                p.0.borrow_mut().pending = raw;
             }
             sys::webPromiseRelease(raw)
         }
@@ -180,6 +196,14 @@ pub fn request_pointer_lock() -> Promise<()> {
 }
 pub fn exit_pointer_lock() {
     unsafe { sys::exitPointerLock() }
+}
+pub fn next_animation_frame() -> Promise<f64> {
+    Promise::wrap(unsafe { sys::webNextAnimationFrame() }, |p| {
+        Ok(unsafe { sys::webPromiseGetTimestamp(p) })
+    })
+}
+pub fn gamepad_reset(pad: i32) -> Promise<u64> {
+    number(unsafe { sys::gamepadReset(pad) })
 }
 pub fn play_effect(pad: i32, kind: u32, effect: &sys::GamepadEffectParameters) -> Promise<u64> {
     number(unsafe { sys::gamepadPlayEffect(pad, kind, effect) })

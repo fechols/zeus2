@@ -5,7 +5,7 @@ static void request_device(void);
 #include <stdio.h>
 #include <stdlib.h>
 #include <web.h>
-#include <webgpu/webgpu.h>
+#include <webgpu_ext.h>
 
 enum { WIDTH = 1280, HEIGHT = 720 };
 static WGPUAdapter adapter;
@@ -14,6 +14,7 @@ static WGPUSurface surface;
 static WGPUQueue queue;
 static WGPURenderPipeline pipeline;
 static WGPUBindGroup group;
+static WGPUTextureView image_view;
 
 #include "../load.h"
 static void on_adapter(WGPURequestAdapterStatus status, WGPUAdapter a, WGPUStringView message, void *u1, void *u2) {
@@ -71,7 +72,8 @@ static WGPUTextureView picture(void) {
     for (uint32_t level = 0; level < info->mipLevelCount; level++) {
         char url[64];
         snprintf(url, sizeof url, "picture.ktx2?level=%u", (unsigned)level);
-        void *image = fetch(url, &size);
+        WebBuffer image = take_buffer(url);
+        size = webBufferSize(image);
         uint32_t w = info->width >> level, h = info->height >> level;
         w = w ? w : 1, h = h ? h : 1;
         /* Blocks are 4 by 4 texels, and a part of one is a whole one. */
@@ -83,8 +85,8 @@ static WGPUTextureView picture(void) {
         layout.bytesPerRow = (uint32_t)(size / down);
         layout.rowsPerImage = down;
         const WGPUExtent3D extent = { blocks ? across * 4 : w, blocks ? down * 4 : h, 1 };
-        wgpuQueueWriteTexture(queue, &to, image, size, &layout, &extent);
-        free(image);
+        prepare(webQueueWriteTextureAsync(queue, &to, image, &layout, &extent));
+        webBufferRelease(image);
     }
     free(info);
     return wgpuTextureCreateView(texture, NULL);
@@ -158,7 +160,8 @@ static int setup(void) {
     config.format = WGPUTextureFormat_RGBA8UnormSrgb;
     config.width = WIDTH;
     config.height = HEIGHT;
-    wgpuSurfaceConfigure(surface, &config);
+    prepare(webSurfaceConfigureAsync(surface, &config));
+    image_view = picture();
 
     WGPUColorTargetState target = WGPU_COLOR_TARGET_STATE_INIT;
     target.format = WGPUTextureFormat_RGBA8UnormSrgb;
@@ -180,7 +183,7 @@ static int finish_setup(void) {
     sampler_desc.mipmapFilter = WGPUMipmapFilterMode_Linear;
     WGPUBindGroupEntry entries[2] = { WGPU_BIND_GROUP_ENTRY_INIT, WGPU_BIND_GROUP_ENTRY_INIT };
     entries[0].binding = 0;
-    entries[0].textureView = picture();
+    entries[0].textureView = image_view;
     entries[1].binding = 1;
     entries[1].sampler = wgpuDeviceCreateSampler(device, &sampler_desc);
     WGPUBindGroupDescriptor group_desc = WGPU_BIND_GROUP_DESCRIPTOR_INIT;

@@ -156,6 +156,21 @@ pub fn worker(inspect: bool) -> Result<()> {
 
 type SurfaceRequest = (ipc::Surface, crossbeam_channel::Sender<Reply>);
 
+struct DisplayRequests {
+    requests: Receiver<SurfaceRequest>,
+    // Dropping this endpoint wakes the broker even when a queued request
+    // still owns the sender for its answer.
+    _until_close: crossbeam_channel::Sender<()>,
+}
+
+fn surface_reply(grant: &Receiver<Reply>, closed: &Receiver<()>) -> Result<Reply> {
+    crossbeam_channel::select_biased! {
+        recv(grant) -> reply => Ok(reply.unwrap_or(Reply::Refused)),
+        recv(closed) -> _ => Ok(Reply::Refused),
+        default(Duration::from_secs(5)) => anyhow::bail!("display request timed out"),
+    }
+}
+
 #[derive(Default)]
 struct Protocol {
     live: bool,
@@ -257,7 +272,7 @@ pub struct Session {
     tx: crossbeam_channel::Sender<Vec<u8>>,
     protocol: Protocol,
     failure: Fault,
-    surfaces: Option<Receiver<SurfaceRequest>>,
+    surfaces: Option<DisplayRequests>,
     #[cfg(unix)]
     delivery: Option<std::os::unix::net::UnixDatagram>,
     devices: Option<(PipeWriter, io::PipeReader)>,
@@ -531,7 +546,8 @@ impl Session {
             memory: opts.memory_bytes, ..Default::default()
         };
         let (requests, surfaces) = bounded(1);
-        self.surfaces = Some(surfaces);
+        let (until_close, closed) = bounded(0);
+        self.surfaces = Some(DisplayRequests { requests: surfaces, _until_close: until_close });
         let fault = self.failure.clone();
         self.save_thread = Some(thread::spawn(move || {
             let mut serve = || -> Result<()> {
@@ -550,8 +566,13 @@ impl Session {
                         Request::Surface(desc) => {
                             ensure!(allow_share && desc.valid(), "invalid surface request");
                             let (answer, grant) = bounded(1);
-                            requests.try_send((desc, answer)).map_err(|_| anyhow::anyhow!("display unavailable"))?;
-                            grant.recv_timeout(Duration::from_secs(5)).context("display request timed out")?
+                            // An orderly close drops the display receiver before pagehide.
+                            // Refuse pending allocations while leaving the save pipe live.
+                            match requests.try_send((desc, answer)) {
+                                Err(crossbeam_channel::TrySendError::Disconnected(_)) => Reply::Refused,
+                                Err(_) => anyhow::bail!("display unavailable"),
+                                Ok(()) => surface_reply(&grant, &closed)?,
+                            }
                         }
                         Request::Choose { discard_demo } => {
                             ensure!(fault.reason.get().is_none(), "worker session closed");
@@ -607,7 +628,7 @@ impl Session {
     /// All allocations happen on the SDL thread, including during startup.
     pub fn serve_surface(&mut self, allocate: impl FnOnce(ipc::Surface, u64, u64) -> Result<zeus_gpu::share::Grant>) -> Result<()> {
         if let Some(error) = self.failure.reason.get() { anyhow::bail!("{error}"); }
-        let Some((request, answer)) = self.surfaces.as_ref().and_then(|s| s.try_recv().ok()) else {
+        let Some((request, answer)) = self.surfaces.as_ref().and_then(|s| s.requests.try_recv().ok()) else {
             return Ok(());
         };
         ensure!(!self.protocol.refused, "repeated request after sharing was refused");
@@ -712,7 +733,7 @@ impl Session {
         self.surfaces.take();
         let _ = self.sample(ipc::InputTick::default());
         let quit =
-            self.send(&Frame { sequence: 0, quit: true, pump: false, released: 0, device_results: Vec::new(), elapsed: 0. });
+            self.send(&Frame { sequence: 0, quit: true, pump: false, released: 0, locked: false, device_results: Vec::new(), elapsed: 0. });
         let status = self.guest_exit.clone();
         // Prefer the worker's actual failure to a subsequent broken pipe.
         let result = self.wait_for_exit().and(quit.context("sending the final save event"));
@@ -737,6 +758,17 @@ impl Session {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn queued_surface_request_cannot_block_pagehide_saves() {
+        let (requests, surfaces) = bounded(1);
+        let (until_close, closed) = bounded(0);
+        let display = DisplayRequests { requests: surfaces, _until_close: until_close };
+        let (answer, grant) = bounded(1);
+        requests.try_send((ipc::Surface { width: 640, height: 360, mutable: false }, answer)).unwrap();
+        drop(display);
+        assert!(matches!(surface_reply(&grant, &closed), Ok(Reply::Refused)));
+    }
+
     #[test]
     fn only_the_console_can_publish_a_preview_once() -> Result<()> {
         let folder = tempfile::tempdir()?;

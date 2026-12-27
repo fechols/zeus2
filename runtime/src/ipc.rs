@@ -61,6 +61,7 @@ pub struct Frame {
     /// Last shared image no longer in use by the presenter.
     pub released: u64,
     /// Device commands are acknowledged on the reliable frame channel.
+    pub locked: bool,
     pub device_results: Vec<(u32,DeviceResult)>,
     pub elapsed: f64,
     pub quit: bool,
@@ -88,6 +89,7 @@ pub struct InputTick {
     /// started (`Output::sensors`); one with no timestamp is no reading.
     #[serde(with = "serde_bytes")]
     pub sensors: Vec<u8>,
+    pub sampled_sensors: u8,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -98,9 +100,14 @@ pub struct DeviceOutput {
 }
 /// `sizeof(Event)` in `web.h`.
 pub const EVENT_BYTES: usize = 64;
-/// `EVENT_VISIBILITYCHANGE` and `EVENT_PAGEHIDE` in `web.h`.
+/// Appended event types from `web.h`. Keep existing numbers stable.
 pub const VISIBILITYCHANGE: u32 = 14;
 pub const PAGEHIDE: u32 = 15;
+pub const SENSORACTIVATE: u32 = 16;
+pub const SENSORREADING: u32 = 17;
+pub const SENSORERROR: u32 = 18;
+pub const POINTERLOCKCHANGE: u32 = 19;
+pub const POINTERLOCKERROR: u32 = 20;
 /// How long a game has to save once it is told that it is closing, in milliseconds.
 pub const QUIT_GRACE_MS: u64 = 2000;
 /// `sizeof(SensorReading)` in `web.h`, and how many `SensorType`s there are.
@@ -159,6 +166,7 @@ pub struct Output {
 pub enum DeviceResult { Complete, Preempted, Refused }
 #[derive(Serialize, Deserialize, Clone, Debug)]
 pub struct Effect {
+    pub reset: bool,
     pub id: u32,
     pub index: u32,
     pub duration: u32,
@@ -232,7 +240,8 @@ pub fn read<T: DeserializeOwned>(mut r: impl Read, max: usize) -> Result<T> {
 // Validate the dimensions before allocating, including for headless runs.
 impl Effect {
     fn valid(&self) -> bool {
-        self.id != 0 && self.duration <= 5000 && self.index < 4
+        (!self.reset || (self.duration == 0 && [self.strong, self.weak, self.left, self.right] == [0.; 4]))
+            && self.id != 0 && self.duration <= 5000 && self.index < 4
             && [self.strong, self.weak, self.left, self.right].iter().all(|v| (0.0..=1.0).contains(v))
     }
 }
@@ -333,7 +342,7 @@ mod tests {
         for (generation, slot) in [(0, 0), (1, zeus_gpu::share::SLOTS as u32)] {
             reject(Output { picture_sequence: 1, picture: Some(Picture { generation, slot }), ..Default::default() });
         }
-        let mut effect = Effect { id: 1, index: 0, duration: 1, strong: 1., weak: 0., left: 0., right: 0. };
+        let mut effect = Effect { reset: false, id: 1, index: 0, duration: 1, strong: 1., weak: 0., left: 0., right: 0. };
         reject(Output { effects: vec![effect.clone(); 33], ..Default::default() });
         for value in [f32::NAN, f32::INFINITY, -0.1, 1.1] {
             effect.strong = value;

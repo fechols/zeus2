@@ -762,10 +762,79 @@ fn onended_callbacks_keep_the_address_space_of_the_listener() {
     let first = Mem::new();
     let mut second = Mem::new();
     second.1 = 1;
-    e.shared.events.lock().unwrap().extend([(1, [9, 1]), (0, [9, 2]), (1, [9, 3])]);
+    e.shared.events.lock().unwrap().extend([(1, [9, 1], 0), (0, [9, 2], 0), (1, [9, 3], 0)]);
     for (mem, value) in [(&first, 2u64), (&second, 1), (&second, 3)] {
         assert_eq!(e.call(mem, F::Events as u32, &[BASE, 1]), 1);
         assert_eq!(mem.read(BASE + 8, 8).unwrap(), value.to_le_bytes());
     }
     assert_eq!(e.call(&second, F::Events as u32, &[BASE, 1]), 0);
+}
+
+#[test]
+fn preparation_reservations_snapshots_and_graph_lifetime() {
+    let (engine, mem) = (Engine::new().unwrap(), Mem::new());
+    let first = engine.prepare(&mem, 10, &[]).unwrap();
+    assert_eq!(engine.prepare(&mem, 10, &[]).err(), Some(7));
+    drop(first); // A submission that did not get a ticket.
+    let c = engine.prepare(&mem, 10, &[]).unwrap()().unwrap();
+    let buffer = |frames| engine.prepare(&mem, 11, &[c, 2, frames, f32w(48000.)]);
+    assert_eq!(buffer(0).err(), Some(3));
+    assert_eq!(buffer(u32::MAX as u64).err(), Some(1));
+    let full = buffer(crate::BUFFER_LIMIT / 8).unwrap();
+    assert_eq!(buffer(1).err(), Some(1));
+    drop(full);
+    let b = buffer(4096).unwrap()().unwrap();
+    assert_eq!(engine.call(&mem, F::AudioBufferGetLength as u32, &[b]), 4096);
+    assert_eq!(engine.call(&mem, F::AudioBufferGetNumberOfChannels as u32, &[b]), 2);
+
+    mem.put_floats(BASE, &[0., 1., 0.25]);
+    let wave = engine.prepare(&mem, 12, &[c, 0, BASE, 3, 0]).unwrap();
+    mem.put_floats(BASE, &[0.; 3]);
+    let wave = wave().unwrap();
+    assert_ne!(wave, 0);
+    let n = engine.call(&mem, F::BaseAudioContextCreateConvolver as u32, &[c]);
+    let old = engine.prepare(&mem, 13, &[n, b]).unwrap();
+    let current = engine.prepare(&mem, 13, &[n, b]).unwrap();
+    engine.call(&mem, F::Release as u32, &[b]);
+    assert_eq!(old(), Err(5));
+    assert_eq!(current(), Ok(0));
+    let clear = engine.prepare(&mem, 13, &[n, 0]).unwrap();
+    engine.call(&mem, F::Release as u32, &[n]);
+    assert_eq!(clear(), Err(5));
+    let stale = buffer(128).unwrap();
+    assert!(engine.control(c as u32, 0));
+    assert_eq!(stale(), Err(5));
+    let next = engine.prepare(&mem, 10, &[]).unwrap()().unwrap();
+    assert_ne!(next, c);
+    assert_eq!(engine.state.lock().unwrap().held, 0);
+}
+
+#[test]
+fn state_notifications_follow_actual_transitions_and_source_waits_share_onended() {
+    let rig = Rig::new();
+    let (e, c) = (&rig.engine, rig.context);
+    rig.listen(|s| !s.is_empty());
+    assert!(e.watch_state(0, c, 42, 4));
+    assert!(e.watch_state(1, c, 43, 5));
+    for command in [1, 1, 2, 2] {
+        assert!(e.control(c as u32, command));
+    }
+    assert!(e.watch_state(1, c, 0, 0));
+    let node = rig.call(F::BaseAudioContextCreateOscillator, &[c]);
+    rig.ok(F::AudioNodeConnect, &[node, rig.destination, 0, 0]);
+    rig.ok(F::AudioScheduledSourceNodeSetOnEnded, &[node, 7, 9]);
+    assert_eq!(e.ended(node), Some(false));
+    rig.call(F::AudioScheduledSourceNodeStart, &[node, 0]);
+    rig.call(F::AudioScheduledSourceNodeStop, &[node, 0]);
+    let start = Instant::now();
+    while e.ended(node) != Some(true) || e.shared.events.lock().unwrap().len() < 3 {
+        assert!(start.elapsed() < Duration::from_secs(3));
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    assert!(e.control(c as u32, 0));
+    assert!(e.ended(node).is_none());
+    let events = e.shared.events.lock().unwrap();
+    assert_eq!(events.iter().filter(|v| v.1 == [42, 4]).count(), 3);
+    assert_eq!(events.iter().filter(|v| v.1 == [7, 9]).count(), 1);
+    assert_eq!(events.len(), 4);
 }

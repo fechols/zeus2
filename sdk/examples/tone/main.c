@@ -27,9 +27,23 @@ static void frame(double ms) {
     requestAnimationFrame(frame);
 }
 
+static void changed(void *user) {
+    (void)user;
+    printf("audio state %d\n", waBaseAudioContextGetState(context));
+}
+static void created(WebPromise p, void *user) {
+    (void)user;
+    context = webPromiseTakeAudioContext(p);
+    if (context) waBaseAudioContextSetOnStateChange(context, changed, NULL);
+    webReady(!context);
+}
+void webStartup(void) {
+    WebPromise p = waAudioContextCreateAsync();
+    if (!webPromiseThen(p, created, NULL)) webReady(1);
+    webPromiseRelease(p);
+}
 int main(void) {
     static double phase;
-    context = waAudioContextCreate();
     if (!context) {
         fprintf(stderr, "no AudioContext\n");
         return 1;

@@ -22,6 +22,7 @@ pub(crate) fn import(ns: &str, name: &str) -> Option<Host> {
         ("web", "language") => language,
         // `window.innerWidth` and `innerHeight`: the picture the player chose.
         ("web", "inner") => |c, a| Ok(if a[0] == 0 { c.data.launch.width } else { c.data.launch.height } as u64),
+        ("web.v2", "prepare") => prepare,
         ("web.v2", "operation") => super::jobs::operation,
         ("web", "gamepads") => gamepads,
         ("web", "input_tick") => super::input::tick,
@@ -161,6 +162,9 @@ fn event(c: &mut Call<'_>, a: &[u64]) -> Result<u64> {
 }
 /// `GamepadHapticActuator.playEffect`: (pad, milliseconds, then four doubles).
 fn effect(c: &mut Call<'_>, a: &[u64]) -> Result<u64> {
+    haptic(c, a, false)
+}
+fn haptic(c: &mut Call<'_>, a: &[u64], reset: bool) -> Result<u64> {
     if a[0] >= 4 || a[2..6].iter().any(|v| !f64::from_bits(*v).is_finite()) {
         return Ok(0);
     }
@@ -176,6 +180,7 @@ fn effect(c: &mut Call<'_>, a: &[u64]) -> Result<u64> {
     let id = c.data.jobs.device(c.data.rank, running);
     if running && id != 0 {
         list.push(ipc::Effect {
+            reset,
             id,
             index: a[0] as u32,
             duration: a[1].min(5000) as u32,
@@ -189,20 +194,32 @@ fn effect(c: &mut Call<'_>, a: &[u64]) -> Result<u64> {
 }
 /// `requestPointerLock` and `exitPointerLock`.
 fn pointer_lock(c: &mut Call<'_>, a: &[u64]) -> Result<u64> {
-    if c.data.preview.load(Acquire) {
-        return Ok(c.data.jobs.device(c.data.rank, false) as u64);
-    }
-    let mut lock = c.data.pointer_lock.lock().unwrap();
-    c.data.jobs.acknowledge(lock.1, ipc::DeviceResult::Refused);
     let request = a[0] != 0;
-    let running = c.data.running[c.data.rank].load(Relaxed);
-    let id = if request { c.data.jobs.device(c.data.rank, running) } else { 0 };
-    *lock = (request && running && id != 0, id);
+    let owner = c.data.rank;
+    let mut lock = c.data.pointer_lock.lock().unwrap();
+    let running =
+        c.data.running[owner].load(Relaxed) && !c.data.preview.load(Acquire) && !c.data.jobs.closing.load(Acquire);
+    let id = if request { c.data.jobs.device(owner, running) } else { 0 };
+    let mut state = c.data.input.state.lock().unwrap();
+    if request && (!running || id == 0) {
+        state.lock_error(owner);
+        return Ok(id as u64);
+    }
+    c.data.jobs.acknowledge(lock.1, ipc::DeviceResult::Refused);
+    state.lock_result(lock.1, false);
+    if request {
+        state.locks.insert(id, owner);
+    }
+    *lock = (request, id);
     Ok(id as u64)
 }
 /// `Sensor.start()` and `stop()`: (type, on).
 fn sensor(c: &mut Call<'_>, a: &[u64]) -> Result<u64> {
     ensure!(a[0] < ipc::SENSORS as u64, "no such sensor");
+    let mut input = c.data.input.state.lock().unwrap();
+    if a[1] == 0 {
+        input.stop_sensor(c.data.rank, a[0] as usize);
+    }
     match a[1] {
         0 => c.data.sensors[c.data.rank].fetch_and(!(1 << a[0]), Relaxed),
         _ => c.data.sensors[c.data.rank].fetch_or(1 << a[0], Relaxed),
@@ -245,6 +262,90 @@ fn show_after_hide_has_a_new_generation() {
     assert_ne!(keyboard_request(hidden, true), first);
     assert_ne!(keyboard_request(first, true), first);
 }
+/// Optional extension. Snapshot the argument words on the submitting thread.
+/// Errors in the high word never collide with a valid 32-bit result ticket.
+fn prepare(c: &mut Call<'_>, a: &[u64]) -> Result<u64> {
+    use super::jobs::{Value, Worker};
+    // sdk/lib/promise.h. The audio crate decodes the preparation range.
+    const WRITE_BUFFER: u32 = 1;
+    const WRITE_TEXTURE: u32 = 2;
+    const CONFIGURE_SURFACE: u32 = 3;
+    const POLL_SURFACE: u32 = 4;
+    const AUDIO_CONTEXT: u32 = 10;
+    const SET_IMPULSE: u32 = 13;
+    const WATCH_AUDIO_STATE: u32 = 14;
+    const SOURCE_ENDED: u32 = 15;
+    const RESET_GAMEPAD: u32 = 20;
+    const INVALID: u64 = 3 << 32;
+    const ABORTED: u64 = 5 << 32;
+    let op = a[0] as u32;
+    let n = a[2] as usize;
+    if n > 6 {
+        return Ok(INVALID);
+    }
+    let mut words = [0; 6];
+    for (i, word) in words[..n].iter_mut().enumerate() {
+        let mut bytes = [0; 8];
+        c.memory.read(a[1] + 8 * i as u64, &mut bytes)?;
+        *word = u64::from_le_bytes(bytes);
+    }
+    let args = &words[..n];
+    if let (RESET_GAMEPAD, &[pad]) = (op, args) {
+        return haptic(c, &[pad, 0, 0, 0, 0, 0], true);
+    }
+    let sh = &c.data.shared;
+    let owner = c.data.rank;
+    let guest = Guest(c.memory, owner);
+    let closing = sh.jobs.closing.load(Acquire);
+    Ok(match (op, args) {
+        (POLL_SURFACE, &[id]) => sh
+            .gpu
+            .lock()
+            .unwrap()
+            .poll_resize(owner, id as u32, closing)
+            .map_or(0, |e| (u64::from(e) << 32) | 1),
+        _ if closing => ABORTED,
+        (AUDIO_CONTEXT..=SET_IMPULSE, _) => match sh.audio.prepare(&guest, op, args) {
+            Err(e) => e << 32,
+            Ok(job) => sh.jobs.submit(sh, owner, Worker::AudioPrep, move |s, _| {
+                Ok(if s.jobs.closing.load(Acquire) {
+                    Value::Error(5)
+                } else {
+                    job().map_or_else(Value::Error, Value::Number)
+                })
+            }),
+        },
+        (WATCH_AUDIO_STATE, &[context, callback, user]) => {
+            u64::from(sh.audio.watch_state(owner, context, callback, user))
+        }
+        (SOURCE_ENDED, &[node]) => sh.audio.ended(node).map_or(ABORTED, u64::from),
+        (WRITE_BUFFER, [_, _, _, _, _, _]) | (WRITE_TEXTURE, [_, _, _, _, _]) => {
+            let Some(bytes) = sh.jobs.buffer(owner, words[3] as u32) else {
+                return Ok(INVALID);
+            };
+            let Ok(upload) = sh.gpu.lock().unwrap().upload_job(&guest, args) else {
+                return Ok(INVALID);
+            };
+            sh.jobs.submit(sh, owner, Worker::Uploads, move |s, _| {
+                Ok(if s.jobs.closing.load(Acquire) {
+                    Value::Error(5)
+                } else if upload(bytes.as_ref().as_ref()).is_ok() {
+                    Value::Number(1)
+                } else {
+                    Value::Error(3)
+                })
+            })
+        }
+        (CONFIGURE_SURFACE, &[surface, config]) => sh
+            .gpu
+            .lock()
+            .unwrap()
+            .begin_resize(&guest, surface, config, &sh.jobs.surfaces)
+            .map_or_else(|e| u64::from(e) << 32, u64::from),
+        _ => INVALID,
+    })
+}
+
 /// Every `webgpu.h` function: (its number, its arguments, how many).
 fn wgpu(c: &mut Call<'_>, a: &[u64]) -> Result<u64> {
     let mut words = [0u64; 16];

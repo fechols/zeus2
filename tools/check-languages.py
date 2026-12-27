@@ -154,6 +154,7 @@ def exercise(work, packaged, build_only):
             assert "owned results passed" in log, log
             if language == "rust":
                 assert "shutdown chain passed" in log and "WASI clock and stdout passed" in log, log
+                assert "resize cancelled on pagehide" in log, log
                 shutil.copyfile(root / "tests/languages/turbo.rs", project / entry)
                 shutil.copyfile(root / "sdk/examples/video/game/clip.webm", game / "clip.webm")
                 meta["turbo"] = True

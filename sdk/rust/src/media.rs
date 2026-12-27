@@ -1,9 +1,9 @@
 //! Owning audio and video objects. All callbacks stay on the creating rank.
 use super::*;
-use std::collections::VecDeque;
 use sys::*;
 
 pub struct AudioContext(WAAudioContext);
+pub struct PeriodicWave(WAPeriodicWave);
 pub struct AudioBuffer(WAAudioBuffer);
 pub struct AudioNode(WAAudioNode);
 macro_rules! release {
@@ -16,9 +16,79 @@ macro_rules! release {
     };
 }
 release!(AudioContext);
+release!(PeriodicWave);
 release!(AudioBuffer);
 release!(AudioNode);
 impl AudioContext {
+    pub fn new_async() -> Promise<Self> {
+        Promise::wrap(unsafe { waAudioContextCreateAsync() }, |p| {
+            Ok(Self(unsafe { webPromiseTakeAudioContext(p) }))
+        })
+    }
+    pub fn create_buffer_async(
+        &self,
+        channels: u32,
+        frames: u32,
+        rate: f32,
+    ) -> Promise<AudioBuffer> {
+        Promise::wrap(
+            unsafe { waBaseAudioContextCreateBufferAsync(self.0, channels, frames, rate) },
+            |p| Ok(AudioBuffer(unsafe { webPromiseTakeAudioBuffer(p) })),
+        )
+    }
+    pub fn create_periodic_wave_async(
+        &self,
+        re: &[f32],
+        im: &[f32],
+        disable: bool,
+    ) -> Promise<PeriodicWave> {
+        if !re.is_empty() && !im.is_empty() && re.len() != im.len() {
+            return Promise::err(WEB_INVALID);
+        }
+        let ptr = |s: &[f32]| {
+            if s.is_empty() {
+                std::ptr::null()
+            } else {
+                s.as_ptr()
+            }
+        };
+        Promise::wrap(
+            unsafe {
+                waBaseAudioContextCreatePeriodicWaveAsync(
+                    self.0,
+                    ptr(re),
+                    ptr(im),
+                    re.len().max(im.len()),
+                    disable,
+                )
+            },
+            |p| Ok(PeriodicWave(unsafe { webPromiseTakePeriodicWave(p) })),
+        )
+    }
+    pub fn convolver(&self) -> Result<AudioNode> {
+        let n = unsafe { waBaseAudioContextCreateConvolver(self.0) };
+        if n.is_null() {
+            Err(Error(WEB_REFUSED))
+        } else {
+            Ok(AudioNode(n))
+        }
+    }
+    pub fn state(&self) -> WAAudioContextState {
+        unsafe { waBaseAudioContextGetState(self.0) }
+    }
+    pub fn on_state_change(&self, handler: Option<fn()>) {
+        unsafe extern "C" fn invoke(data: *mut c_void) {
+            let f: fn() = unsafe { std::mem::transmute(data) };
+            f()
+        }
+        unsafe {
+            if let Some(f) = handler {
+                waBaseAudioContextSetOnStateChange(self.0, Some(invoke), f as *mut c_void);
+            } else {
+                waBaseAudioContextSetOnStateChange(self.0, None, std::ptr::null_mut());
+            }
+        }
+    }
     pub fn new() -> Result<Self> {
         let c = unsafe { waAudioContextCreate() };
         if c.is_null() {
@@ -62,6 +132,16 @@ impl AudioContext {
     }
 }
 impl AudioNode {
+    pub fn ended(&self) -> Promise<()> {
+        unit(unsafe { waAudioScheduledSourceNodeEnded(self.0) })
+    }
+    pub fn set_buffer_async(&self, impulse: Option<&AudioBuffer>) -> Promise<()> {
+        let b = impulse.map_or(std::ptr::null_mut(), |b| b.0);
+        unit(unsafe { waConvolverNodeSetBufferAsync(self.0, b) })
+    }
+    pub fn set_periodic_wave(&self, wave: &PeriodicWave) {
+        unsafe { waOscillatorNodeSetPeriodicWave(self.0, wave.0) }
+    }
     pub fn start(&self, time: f64) {
         unsafe { waAudioScheduledSourceNodeStart(self.0, time) }
     }
@@ -169,8 +249,7 @@ impl Movie {
         .await
     }
 }
-type Output = VecDeque<Result<VideoFrame>>;
-pub struct Decoder(WCVideoDecoder, Box<RefCell<Output>>);
+pub struct Decoder(WCVideoDecoder);
 impl Drop for Decoder {
     fn drop(&mut self) {
         unsafe { wcVideoDecoderClose(self.0) }
@@ -178,34 +257,30 @@ impl Drop for Decoder {
 }
 impl Decoder {
     pub fn new(movie: &Movie) -> Result<Self> {
-        unsafe extern "C" fn output(frame: WCVideoFrame, d: *mut c_void) {
-            unsafe { &*d.cast::<RefCell<Output>>() }
-                .borrow_mut()
-                .push_back(Ok(VideoFrame(frame)))
-        }
-        unsafe extern "C" fn error(status: u32, d: *mut c_void) {
-            unsafe { &*d.cast::<RefCell<Output>>() }
-                .borrow_mut()
-                .push_back(Err(Error(status)))
-        }
-        let mut frames = Box::<RefCell<Output>>::default();
-        let decoder = unsafe {
-            wcVideoDecoderCreate(&WCVideoDecoderInit {
-                output: Some(output),
-                error: Some(error),
-                ondequeue: None,
-                userdata: (&raw mut *frames).cast(),
-            })
-        };
+        let decoder = unsafe { wcVideoDecoderCreateQueued() };
         if decoder.is_null() {
             return Err(Error(WEB_QUOTA));
         }
-        let d = Decoder(decoder, frames);
+        let d = Decoder(decoder);
         check(unsafe { wcVideoDecoderConfigure(decoder, &movie.config) })?;
         Ok(d)
     }
     pub fn next_frame(&self) -> Option<Result<VideoFrame>> {
-        self.1.borrow_mut().pop_front()
+        let mut frame = std::ptr::null_mut();
+        let status = unsafe { wcVideoDecoderNextFrame(self.0, &mut frame) };
+        if status != WC_OK {
+            return Some(Err(Error(status)));
+        }
+        (!frame.is_null()).then(|| Ok(VideoFrame(frame)))
+    }
+    pub fn next_frame_async(&self) -> Promise<Option<VideoFrame>> {
+        Promise::wrap(unsafe { wcVideoDecoderNextFrameAsync(self.0) }, |p| {
+            let frame = unsafe { webPromiseTakeVideoFrame(p) };
+            Ok((!frame.is_null()).then(|| VideoFrame(frame)))
+        })
+    }
+    pub fn decode_ready(&self) -> Promise<()> {
+        unit(unsafe { wcVideoDecoderDecodeReady(self.0) })
     }
     pub fn decode(&self, c: &Chunk) -> Result<()> {
         check(unsafe {
@@ -226,7 +301,6 @@ impl Decoder {
     }
     pub fn reset(&self, movie: &Movie) -> Result<()> {
         check(unsafe { wcVideoDecoderReset(self.0) })?;
-        self.1.borrow_mut().clear();
         check(unsafe { wcVideoDecoderConfigure(self.0, &movie.config) })
     }
 }

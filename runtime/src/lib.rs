@@ -509,7 +509,7 @@ pub unsafe fn play(
         for &(id, ref result) in &frame.device_results {
             shared.jobs.acknowledge(id, result.clone());
         }
-        shared.input.before(&frame);
+        shared.input.before(&frame, &shared.sensors);
         let tick = Instant::now();
         if !frame.quit && !frame.pump {
             elapsed = frame.elapsed

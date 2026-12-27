@@ -39,22 +39,35 @@ static void frame(double ms) {
             const GamepadEffectParameters rumble = { .duration = 200, .strongMagnitude = 1, .weakMagnitude = 0.5 };
             webPromiseRelease(gamepadPlayEffect(p->index, GAMEPAD_EFFECT_DUAL_RUMBLE, &rumble));
         }
+        if (p->buttons[1].pressed && !before[i].buttons[1].pressed)
+            webPromiseRelease(gamepadReset(p->index));
         before[i] = *p;
-    }
-    /* The sensors, as they change. */
-    static const char *const sensors[] = { "accelerometer", "gyroscope" };
-    static SensorReading last[2];
-    for (int i = 0; i < 2; i++) {
-        SensorReading r;
-        if (!sensorRead(i, &r) || (r.x == last[i].x && r.y == last[i].y && r.z == last[i].z)) continue;
-        printf("%s %.2f,%.2f,%.2f at %.0f ms\n", sensors[i], r.x, r.y, r.z, r.timestamp);
-        last[i] = r;
     }
     fflush(stdout);
     requestAnimationFrame(frame);
 }
 
+static void sensor_event(const Event *e) {
+    static const char *const names[] = {"accelerometer", "gyroscope"};
+    static SensorReading last[2];
+    SensorType i = e->sensor.type;
+    SensorReading r = e->sensor.reading;
+    if (e->type != EVENT_SENSORREADING)
+        printf("%s %s\n", names[i], e->sensor.error ? "unavailable" : "active");
+    else if (r.x != last[i].x || r.y != last[i].y || r.z != last[i].z) {
+        printf("%s %.2f,%.2f,%.2f at %.0f ms\n", names[i], r.x, r.y, r.z, r.timestamp);
+        last[i] = r;
+    }
+}
+static void lock_event(const Event *e) {
+    printf("pointer %s\n", e->type == EVENT_POINTERLOCKERROR ? "refused" : e->lock.locked ? "locked" : "unlocked");
+}
 int main(void) {
+    addEventListener(EVENT_POINTERLOCKCHANGE, lock_event);
+    addEventListener(EVENT_POINTERLOCKERROR, lock_event);
+    addEventListener(EVENT_SENSORACTIVATE, sensor_event);
+    addEventListener(EVENT_SENSORREADING, sensor_event);
+    addEventListener(EVENT_SENSORERROR, sensor_event);
     addEventListener(EVENT_KEYDOWN, key);
     addEventListener(EVENT_KEYUP, key);
     addEventListener(EVENT_POINTERDOWN, pointer);

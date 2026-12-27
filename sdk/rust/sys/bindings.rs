@@ -52,6 +52,9 @@ unsafe extern "C" {
     pub fn webPromiseTakeBuffer(arg1: WebPromise) -> WebBuffer;
 }
 unsafe extern "C" {
+    pub fn webPromiseCancelWait(arg1: WebPromise) -> bool;
+}
+unsafe extern "C" {
     pub fn webPromiseRelease(arg1: WebPromise);
 }
 unsafe extern "C" {
@@ -134,6 +137,12 @@ unsafe extern "C" {
 pub type FrameRequestCallback = ::core::option::Option<unsafe extern "C" fn(milliseconds: f64)>;
 unsafe extern "C" {
     pub fn requestAnimationFrame(callback: FrameRequestCallback) -> u32;
+}
+unsafe extern "C" {
+    pub fn webNextAnimationFrame() -> WebPromise;
+}
+unsafe extern "C" {
+    pub fn webPromiseGetTimestamp(arg1: WebPromise) -> f64;
 }
 unsafe extern "C" {
     pub fn cancelAnimationFrame(id: u32);
@@ -382,6 +391,9 @@ const _: () = {
         [::core::mem::offset_of!(GamepadEffectParameters, rightTrigger) - 32usize];
 };
 unsafe extern "C" {
+    pub fn gamepadReset(index: i32) -> WebPromise;
+}
+unsafe extern "C" {
     pub fn gamepadPlayEffect(
         index: i32,
         type_: GamepadHapticEffectType,
@@ -433,7 +445,12 @@ pub const EVENT_COMPOSITIONEND: EventType = 12;
 pub const EVENT_GEOMETRYCHANGE: EventType = 13;
 pub const EVENT_VISIBILITYCHANGE: EventType = 14;
 pub const EVENT_PAGEHIDE: EventType = 15;
-pub const EVENT_TYPES: EventType = 16;
+pub const EVENT_SENSORACTIVATE: EventType = 16;
+pub const EVENT_SENSORREADING: EventType = 17;
+pub const EVENT_SENSORERROR: EventType = 18;
+pub const EVENT_POINTERLOCKCHANGE: EventType = 19;
+pub const EVENT_POINTERLOCKERROR: EventType = 20;
+pub const EVENT_TYPES: EventType = 21;
 pub type EventType = ::core::ffi::c_uint;
 pub const MODIFIER_SHIFT: _bindgen_ty_3 = 1;
 pub const MODIFIER_CTRL: _bindgen_ty_3 = 2;
@@ -458,8 +475,10 @@ pub union Event__bindgen_ty_1 {
     pub pointer: Event__bindgen_ty_1__bindgen_ty_2,
     pub wheel: Event__bindgen_ty_1__bindgen_ty_3,
     pub gamepad: Event__bindgen_ty_1__bindgen_ty_4,
-    pub composition: Event__bindgen_ty_1__bindgen_ty_5,
-    pub geometry: Event__bindgen_ty_1__bindgen_ty_6,
+    pub sensor: Event__bindgen_ty_1__bindgen_ty_5,
+    pub lock: Event__bindgen_ty_1__bindgen_ty_6,
+    pub composition: Event__bindgen_ty_1__bindgen_ty_7,
+    pub geometry: Event__bindgen_ty_1__bindgen_ty_8,
 }
 #[repr(C)]
 #[derive(Debug, Default, Copy, Clone)]
@@ -562,16 +581,22 @@ const _: () = {
 #[repr(C)]
 #[derive(Debug, Copy, Clone)]
 pub struct Event__bindgen_ty_1__bindgen_ty_5 {
-    pub data: [::core::ffi::c_char; 56usize],
+    pub type_: SensorType,
+    pub error: WebError,
+    pub reading: SensorReading,
 }
 #[allow(clippy::unnecessary_operation, clippy::identity_op)]
 const _: () = {
     ["Size of Event__bindgen_ty_1__bindgen_ty_5"]
-        [::core::mem::size_of::<Event__bindgen_ty_1__bindgen_ty_5>() - 56usize];
+        [::core::mem::size_of::<Event__bindgen_ty_1__bindgen_ty_5>() - 40usize];
     ["Alignment of Event__bindgen_ty_1__bindgen_ty_5"]
-        [::core::mem::align_of::<Event__bindgen_ty_1__bindgen_ty_5>() - 1usize];
-    ["Offset of field: Event__bindgen_ty_1__bindgen_ty_5::data"]
-        [::core::mem::offset_of!(Event__bindgen_ty_1__bindgen_ty_5, data) - 0usize];
+        [::core::mem::align_of::<Event__bindgen_ty_1__bindgen_ty_5>() - 8usize];
+    ["Offset of field: Event__bindgen_ty_1__bindgen_ty_5::type_"]
+        [::core::mem::offset_of!(Event__bindgen_ty_1__bindgen_ty_5, type_) - 0usize];
+    ["Offset of field: Event__bindgen_ty_1__bindgen_ty_5::error"]
+        [::core::mem::offset_of!(Event__bindgen_ty_1__bindgen_ty_5, error) - 4usize];
+    ["Offset of field: Event__bindgen_ty_1__bindgen_ty_5::reading"]
+        [::core::mem::offset_of!(Event__bindgen_ty_1__bindgen_ty_5, reading) - 8usize];
 };
 impl Default for Event__bindgen_ty_1__bindgen_ty_5 {
     fn default() -> Self {
@@ -585,6 +610,43 @@ impl Default for Event__bindgen_ty_1__bindgen_ty_5 {
 #[repr(C)]
 #[derive(Debug, Default, Copy, Clone)]
 pub struct Event__bindgen_ty_1__bindgen_ty_6 {
+    pub locked: bool,
+}
+#[allow(clippy::unnecessary_operation, clippy::identity_op)]
+const _: () = {
+    ["Size of Event__bindgen_ty_1__bindgen_ty_6"]
+        [::core::mem::size_of::<Event__bindgen_ty_1__bindgen_ty_6>() - 1usize];
+    ["Alignment of Event__bindgen_ty_1__bindgen_ty_6"]
+        [::core::mem::align_of::<Event__bindgen_ty_1__bindgen_ty_6>() - 1usize];
+    ["Offset of field: Event__bindgen_ty_1__bindgen_ty_6::locked"]
+        [::core::mem::offset_of!(Event__bindgen_ty_1__bindgen_ty_6, locked) - 0usize];
+};
+#[repr(C)]
+#[derive(Debug, Copy, Clone)]
+pub struct Event__bindgen_ty_1__bindgen_ty_7 {
+    pub data: [::core::ffi::c_char; 56usize],
+}
+#[allow(clippy::unnecessary_operation, clippy::identity_op)]
+const _: () = {
+    ["Size of Event__bindgen_ty_1__bindgen_ty_7"]
+        [::core::mem::size_of::<Event__bindgen_ty_1__bindgen_ty_7>() - 56usize];
+    ["Alignment of Event__bindgen_ty_1__bindgen_ty_7"]
+        [::core::mem::align_of::<Event__bindgen_ty_1__bindgen_ty_7>() - 1usize];
+    ["Offset of field: Event__bindgen_ty_1__bindgen_ty_7::data"]
+        [::core::mem::offset_of!(Event__bindgen_ty_1__bindgen_ty_7, data) - 0usize];
+};
+impl Default for Event__bindgen_ty_1__bindgen_ty_7 {
+    fn default() -> Self {
+        let mut s = ::core::mem::MaybeUninit::<Self>::uninit();
+        unsafe {
+            ::core::ptr::write_bytes(s.as_mut_ptr(), 0, 1);
+            s.assume_init()
+        }
+    }
+}
+#[repr(C)]
+#[derive(Debug, Default, Copy, Clone)]
+pub struct Event__bindgen_ty_1__bindgen_ty_8 {
     pub x: f64,
     pub y: f64,
     pub width: f64,
@@ -592,18 +654,18 @@ pub struct Event__bindgen_ty_1__bindgen_ty_6 {
 }
 #[allow(clippy::unnecessary_operation, clippy::identity_op)]
 const _: () = {
-    ["Size of Event__bindgen_ty_1__bindgen_ty_6"]
-        [::core::mem::size_of::<Event__bindgen_ty_1__bindgen_ty_6>() - 32usize];
-    ["Alignment of Event__bindgen_ty_1__bindgen_ty_6"]
-        [::core::mem::align_of::<Event__bindgen_ty_1__bindgen_ty_6>() - 8usize];
-    ["Offset of field: Event__bindgen_ty_1__bindgen_ty_6::x"]
-        [::core::mem::offset_of!(Event__bindgen_ty_1__bindgen_ty_6, x) - 0usize];
-    ["Offset of field: Event__bindgen_ty_1__bindgen_ty_6::y"]
-        [::core::mem::offset_of!(Event__bindgen_ty_1__bindgen_ty_6, y) - 8usize];
-    ["Offset of field: Event__bindgen_ty_1__bindgen_ty_6::width"]
-        [::core::mem::offset_of!(Event__bindgen_ty_1__bindgen_ty_6, width) - 16usize];
-    ["Offset of field: Event__bindgen_ty_1__bindgen_ty_6::height"]
-        [::core::mem::offset_of!(Event__bindgen_ty_1__bindgen_ty_6, height) - 24usize];
+    ["Size of Event__bindgen_ty_1__bindgen_ty_8"]
+        [::core::mem::size_of::<Event__bindgen_ty_1__bindgen_ty_8>() - 32usize];
+    ["Alignment of Event__bindgen_ty_1__bindgen_ty_8"]
+        [::core::mem::align_of::<Event__bindgen_ty_1__bindgen_ty_8>() - 8usize];
+    ["Offset of field: Event__bindgen_ty_1__bindgen_ty_8::x"]
+        [::core::mem::offset_of!(Event__bindgen_ty_1__bindgen_ty_8, x) - 0usize];
+    ["Offset of field: Event__bindgen_ty_1__bindgen_ty_8::y"]
+        [::core::mem::offset_of!(Event__bindgen_ty_1__bindgen_ty_8, y) - 8usize];
+    ["Offset of field: Event__bindgen_ty_1__bindgen_ty_8::width"]
+        [::core::mem::offset_of!(Event__bindgen_ty_1__bindgen_ty_8, width) - 16usize];
+    ["Offset of field: Event__bindgen_ty_1__bindgen_ty_8::height"]
+        [::core::mem::offset_of!(Event__bindgen_ty_1__bindgen_ty_8, height) - 24usize];
 };
 #[allow(clippy::unnecessary_operation, clippy::identity_op)]
 const _: () = {
@@ -617,6 +679,10 @@ const _: () = {
         [::core::mem::offset_of!(Event__bindgen_ty_1, wheel) - 0usize];
     ["Offset of field: Event__bindgen_ty_1::gamepad"]
         [::core::mem::offset_of!(Event__bindgen_ty_1, gamepad) - 0usize];
+    ["Offset of field: Event__bindgen_ty_1::sensor"]
+        [::core::mem::offset_of!(Event__bindgen_ty_1, sensor) - 0usize];
+    ["Offset of field: Event__bindgen_ty_1::lock"]
+        [::core::mem::offset_of!(Event__bindgen_ty_1, lock) - 0usize];
     ["Offset of field: Event__bindgen_ty_1::composition"]
         [::core::mem::offset_of!(Event__bindgen_ty_1, composition) - 0usize];
     ["Offset of field: Event__bindgen_ty_1::geometry"]
@@ -922,6 +988,45 @@ unsafe extern "C" {
 }
 unsafe extern "C" {
     pub fn waAudioContextCreate() -> WAAudioContext;
+}
+unsafe extern "C" {
+    pub fn waAudioContextCreateAsync() -> WebPromise;
+}
+unsafe extern "C" {
+    pub fn waBaseAudioContextCreateBufferAsync(
+        arg1: WAAudioContext,
+        channels: u32,
+        length: u32,
+        sampleRate: f32,
+    ) -> WebPromise;
+}
+unsafe extern "C" {
+    pub fn waBaseAudioContextCreatePeriodicWaveAsync(
+        arg1: WAAudioContext,
+        real: *const f32,
+        imag: *const f32,
+        count: usize,
+        disableNormalization: bool,
+    ) -> WebPromise;
+}
+unsafe extern "C" {
+    pub fn waConvolverNodeSetBufferAsync(arg1: WAAudioNode, arg2: WAAudioBuffer) -> WebPromise;
+}
+unsafe extern "C" {
+    pub fn webPromiseTakeAudioContext(arg1: WebPromise) -> WAAudioContext;
+}
+unsafe extern "C" {
+    pub fn webPromiseTakePeriodicWave(arg1: WebPromise) -> WAPeriodicWave;
+}
+unsafe extern "C" {
+    pub fn waBaseAudioContextSetOnStateChange(
+        arg1: WAAudioContext,
+        arg2: WAEventHandler,
+        userdata: *mut ::core::ffi::c_void,
+    );
+}
+unsafe extern "C" {
+    pub fn waAudioScheduledSourceNodeEnded(arg1: WAAudioNode) -> WebPromise;
 }
 unsafe extern "C" {
     pub fn waAudioContextClose(context: WAAudioContext) -> WebPromise;
@@ -7314,6 +7419,21 @@ unsafe extern "C" {
     pub fn wcVideoDecoderCreate(init: *const WCVideoDecoderInit) -> WCVideoDecoder;
 }
 unsafe extern "C" {
+    pub fn wcVideoDecoderCreateQueued() -> WCVideoDecoder;
+}
+unsafe extern "C" {
+    pub fn wcVideoDecoderNextFrame(arg1: WCVideoDecoder, out: *mut WCVideoFrame) -> WCStatus;
+}
+unsafe extern "C" {
+    pub fn wcVideoDecoderNextFrameAsync(arg1: WCVideoDecoder) -> WebPromise;
+}
+unsafe extern "C" {
+    pub fn webPromiseTakeVideoFrame(arg1: WebPromise) -> WCVideoFrame;
+}
+unsafe extern "C" {
+    pub fn wcVideoDecoderDecodeReady(arg1: WCVideoDecoder) -> WebPromise;
+}
+unsafe extern "C" {
     pub fn wcVideoDecoderIsConfigSupported(config: *const WCVideoDecoderConfig) -> WebPromise;
 }
 unsafe extern "C" {
@@ -7433,3 +7553,28 @@ const _: () = {
     ["Offset of field: turboStatus::port"][::core::mem::offset_of!(turboStatus, port) - 4usize];
     ["Offset of field: turboStatus::size"][::core::mem::offset_of!(turboStatus, size) - 8usize];
 };
+unsafe extern "C" {
+    pub fn webQueueWriteBufferAsync(
+        queue: WGPUQueue,
+        buffer: WGPUBuffer,
+        offset: u64,
+        source: WebBuffer,
+        sourceOffset: usize,
+        size: usize,
+    ) -> WebPromise;
+}
+unsafe extern "C" {
+    pub fn webQueueWriteTextureAsync(
+        queue: WGPUQueue,
+        to: *const WGPUTexelCopyTextureInfo,
+        source: WebBuffer,
+        layout: *const WGPUTexelCopyBufferLayout,
+        extent: *const WGPUExtent3D,
+    ) -> WebPromise;
+}
+unsafe extern "C" {
+    pub fn webSurfaceConfigureAsync(
+        surface: WGPUSurface,
+        config: *const WGPUSurfaceConfiguration,
+    ) -> WebPromise;
+}

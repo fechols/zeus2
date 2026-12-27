@@ -23,6 +23,8 @@ extern "C" {
  * of them have no lock: ask for frames and add listeners from that thread. */
 typedef void (*FrameRequestCallback)(double milliseconds);
 uint32_t requestAnimationFrame(FrameRequestCallback callback);
+WebPromise webNextAnimationFrame(void);
+double webPromiseGetTimestamp(WebPromise);
 void cancelAnimationFrame(uint32_t id);
 double performanceNow(void);                     /* performance.now() */
 void windowClose(void);                          /* window.close() */
@@ -111,6 +113,7 @@ typedef struct GamepadEffectParameters {
     double duration; /* milliseconds */
     double strongMagnitude, weakMagnitude, leftTrigger, rightTrigger;
 } GamepadEffectParameters;
+WebPromise gamepadReset(int32_t index);
 WebPromise gamepadPlayEffect(int32_t index, GamepadHapticEffectType type, const GamepadEffectParameters *params);
 
 /* ---- Generic Sensor: Accelerometer and Gyroscope ------------------------ */
@@ -141,6 +144,8 @@ typedef enum EventType {
     EVENT_GEOMETRYCHANGE, /* navigator.virtualKeyboard's */
     EVENT_VISIBILITYCHANGE, /* documentHidden() has changed: the player paused, or is back */
     EVENT_PAGEHIDE,         /* the game is being closed: save now, there is a moment for it */
+    EVENT_SENSORACTIVATE, EVENT_SENSORREADING, EVENT_SENSORERROR,
+    EVENT_POINTERLOCKCHANGE, EVENT_POINTERLOCKERROR,
     EVENT_TYPES
 } EventType;
 enum { MODIFIER_SHIFT = 1, MODIFIER_CTRL = 2, MODIFIER_ALT = 4, MODIFIER_META = 8 };
@@ -171,6 +176,8 @@ typedef struct Event {
         struct { /* GamepadEvent */
             int32_t index;
         } gamepad;
+        struct { SensorType type; WebError error; SensorReading reading; } sensor;
+        struct { bool locked; } lock;
         struct { /* CompositionEvent */
             char data[56];
         } composition;

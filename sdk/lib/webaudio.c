@@ -21,6 +21,39 @@ WebPromise waAudioContextResume(WAAudioContext c) {
 static void dropAudio(uintptr_t b) {
     waRelease((void *)b);
 }
+WebPromise waAudioContextCreateAsync(void) {
+    return __web_prepare(PREP_AUDIO_CONTEXT, NULL, 0, dropAudio);
+}
+WebPromise waBaseAudioContextCreateBufferAsync(WAAudioContext c, uint32_t channels, uint32_t length, float rate) {
+    uint64_t a[] = {(uintptr_t)c, channels, length, __wa_f32(rate)};
+    return __web_prepare(PREP_AUDIO_BUFFER, a, 4, dropAudio);
+}
+WebPromise waBaseAudioContextCreatePeriodicWaveAsync(WAAudioContext c, const float *re, const float *im, size_t count, bool disable) {
+    uint64_t a[] = {(uintptr_t)c, (uintptr_t)re, (uintptr_t)im, count, disable};
+    return __web_prepare(PREP_PERIODIC_WAVE, a, 5, dropAudio);
+}
+WebPromise waConvolverNodeSetBufferAsync(WAAudioNode n, WAAudioBuffer b) {
+    uint64_t a[] = {(uintptr_t)n, (uintptr_t)b};
+    return __web_prepare(PREP_SET_IMPULSE, a, 2, NULL);
+}
+WAAudioContext webPromiseTakeAudioContext(WebPromise p) {
+    return p && p->kind == PREP_AUDIO_CONTEXT ? (WAAudioContext)__web_take(p, dropAudio) : NULL;
+}
+WAPeriodicWave webPromiseTakePeriodicWave(WebPromise p) {
+    return p && p->kind == PREP_PERIODIC_WAVE ? (WAPeriodicWave)__web_take(p, dropAudio) : NULL;
+}
+static bool endedPoll(WebPromise p) {
+    if (p->refs == 1 && !p->callback) return true;
+    uint64_t v = __web_prepare_call(PREP_SOURCE_ENDED, &p->id, 1);
+    if (!v) return false;
+    __web_resolve(p, v >> 32, 0, NULL);
+    return true;
+}
+WebPromise waAudioScheduledSourceNodeEnded(WAAudioNode n) {
+    WebPromise p = __web_new(endedPoll);
+    if (p) { p->id = (uintptr_t)n; p->passive = true; }
+    return p;
+}
 static bool decodePoll(WebPromise p) {
     uint64_t v = p->id ? __audio_call(WA_CALL_DECODE_RESULT, &p->id, 1) : 3;
     if (v == 1)
@@ -39,7 +72,7 @@ WebPromise waBaseAudioContextDecodeAudioData(WAAudioContext c, WebBuffer data) {
     return p;
 }
 WAAudioBuffer webPromiseTakeAudioBuffer(WebPromise p) {
-    return (WAAudioBuffer)__web_take(p, dropAudio);
+    return p && (!p->kind || p->kind == PREP_AUDIO_BUFFER) ? (WAAudioBuffer)__web_take(p, dropAudio) : NULL;
 }
 
 /* ---- onended: events, between two frames ------------------------------- */
@@ -53,6 +86,11 @@ static void events(void) {
         for (uint64_t i = 0; i < count && i < EVENTS; i++)
             ((WAEventHandler)(uintptr_t)event[i][0])((void *)(uintptr_t)event[i][1]);
     } while (count == EVENTS);
+}
+
+void waBaseAudioContextSetOnStateChange(WAAudioContext c, WAEventHandler fn, void *userdata) {
+    uint64_t a[] = {(uintptr_t)c, (uintptr_t)fn, (uintptr_t)userdata};
+    if (__web_prepare_call(PREP_WATCH_AUDIO_STATE, a, 3) == 1 && fn) __wa_dispatch = events;
 }
 
 void waAudioScheduledSourceNodeSetOnEnded(WAAudioNode node, WAEventHandler onended, void *userdata) {

@@ -7,9 +7,18 @@ async fn load() -> Result<()> {
     let chunk = clip.read().await?.unwrap();
     assert!(chunk.key && !chunk.bytes.is_empty());
     let decoder = zeus::media::Decoder::new(&clip)?;
+    let stale = decoder.next_frame_async();
+    decoder.reset(&clip)?;
+    assert!(matches!(stale.await, Err(zeus::Error(zeus::sys::WEB_ABORTED))));
+    decoder.decode_ready().await?;
+    drop(decoder.next_frame_async()); // Dropping a wait must leave the frame for the next reader.
+    let waiting = decoder.next_frame_async();
     decoder.decode(&chunk)?;
-    decoder.flush().await?;
-    let frame = decoder.next_frame().unwrap()?;
+    let flush = decoder.flush();
+    let frame = waiting.await?.unwrap();
+    flush.await?;
+    assert!(decoder.next_frame_async().await?.is_none());
+    assert!(decoder.next_frame().is_none());
     let pixels = frame.copy(zeus::sys::WC_RGBA);
     drop(frame);
     drop(decoder);

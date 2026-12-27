@@ -41,6 +41,10 @@ mkdir "$tmp/console"
 cp tests/console/manifest.json tests/console/answer.spv "$tmp/console/"
 sh sdk/build.sh -o "$tmp/console/main.wasm" tests/console/main.c
 "$bin/zeus-cart" pack "$tmp/console" -o "$out/console.zcart"
+mkdir "$tmp/resize"
+cp tests/async/manifest.json "$tmp/resize/"
+sh sdk/build.sh -o "$tmp/resize/main.wasm" tests/async/main.c -DASYNC=1 -DTEST_SHUTDOWN
+"$bin/zeus-cart" pack "$tmp/resize" -o "$out/resize.zcart"
 mkdir "$tmp/turbo"
 cp tests/turbo/manifest.json "$tmp/turbo/"
 ZEUS_TURBO=1 sh sdk/build.sh -o "$tmp/turbo/main.wasm" tests/turbo/main.c

@@ -11,13 +11,22 @@ extern int64_t codecs(uint32_t op, const uint64_t *words, size_t count);
                              sizeof((const uint64_t[]){__VA_ARGS__}) / sizeof(uint64_t))
 
 #include "promise.h"
+/* Match the host's frame handle limit so a queued decoder can still be
+   flushed at the same point as a decoder using output callbacks. */
+enum { FRAME_LIMIT = 256 };
 typedef struct {
     WCVideoDecoder handle;
     WCVideoDecoderInit init;
     WebPromise pending[16];
     unsigned count;
+    uint64_t generation, input, flushed[16];
+    bool queued, eof, reported;
+    WCVideoFrame frames[FRAME_LIMIT];
+    unsigned size;
+    WCStatus error;
 } Decoder;
 static Decoder slots[4];
+static uint64_t generation;
 extern void (*__wc_dispatch)(void);
 
 static Decoder *lookup(WCVideoDecoder d) {
@@ -30,6 +39,9 @@ static void dispatch(void);
 static void cancel(Decoder *s, bool close) {
     Decoder old = *s;
     s->count = 0;
+    s->generation = ++generation;
+    s->eof = false;
+    while (s->size) wcVideoFrameClose(s->frames[--s->size]);
     if (close) {
         s->handle = NULL;
         __wc_dispatch = NULL;
@@ -46,18 +58,22 @@ static void dispatch(void) {
         Decoder *s = &slots[i];
         WCVideoDecoder d = s->handle;
         for (unsigned n = 0; d && d == s->handle && n < 16; n++) {
+            if (s->error || s->size == FRAME_LIMIT) break;
             int64_t event = CALL(9, ID(d));
             if (event <= 0) break;
             uint32_t value = (uint32_t)event;
             WCVideoDecoderInit init = s->init;
             switch (event >> 32) {
             case 1:
-                init.output((WCVideoFrame)(uintptr_t)value, init.userdata);
+                if (s->queued) s->frames[s->size++] = (WCVideoFrame)(uintptr_t)value;
+                else init.output((WCVideoFrame)(uintptr_t)value, init.userdata);
                 break;
             case 2:
                 if (s->count) {
                     WebPromise c = s->pending[0];
                     memmove(s->pending, s->pending + 1, --s->count * sizeof(c));
+                    s->eof = s->flushed[0] == s->input;
+                    memmove(s->flushed, s->flushed + 1, s->count * sizeof(uint64_t));
                     __web_resolve(c,WEB_OK,1,NULL);
                 }
                 break;
@@ -65,26 +81,89 @@ static void dispatch(void) {
                 if (init.ondequeue) init.ondequeue(init.userdata);
                 break;
             case 4:
-                wcVideoDecoderClose(d);
-                init.error((WCStatus)value, init.userdata);
+                if (s->queued) {
+                    /* Keep already delivered frames and the final error for the
+                       consumer, and release the native worker immediately. */
+                    s->error = (WCStatus)value;
+                    CALL(8, ID(d));
+                    while (s->count) __web_resolve(s->pending[--s->count], WEB_ENCODING, 0, NULL);
+                } else {
+                    wcVideoDecoderClose(d);
+                    init.error((WCStatus)value, init.userdata);
+                }
                 break;
             }
         }
     }
 }
 
-WCVideoDecoder wcVideoDecoderCreate(const WCVideoDecoderInit *init) {
-    if (!init || !init->output || !init->error) return NULL;
+static WCVideoDecoder create(const WCVideoDecoderInit *init) {
     for (unsigned i = 0; i < 4; i++) {
         if (slots[i].handle) continue;
         int64_t id = codecs(0, NULL, 0);
         if (id <= 0) return NULL;
         WCVideoDecoder d = (WCVideoDecoder)(uintptr_t)id;
-        slots[i] = (Decoder){.handle = d, .init = *init};
+        slots[i] = (Decoder){.handle = d, .generation = ++generation, .queued = !init};
+        if (init) slots[i].init = *init;
         __wc_dispatch = dispatch;
         return d;
     }
     return NULL;
+}
+
+WCVideoDecoder wcVideoDecoderCreate(const WCVideoDecoderInit *init) {
+    return init && init->output && init->error ? create(init) : NULL;
+}
+WCVideoDecoder wcVideoDecoderCreateQueued(void) { return create(NULL); }
+WCStatus wcVideoDecoderNextFrame(WCVideoDecoder d, WCVideoFrame *out) {
+    Decoder *s = lookup(d);
+    if (!out || !s || !s->queued) return WC_INVALID_STATE;
+    *out = NULL;
+    if (!s->size) {
+        if (!s->error || s->reported) return WC_OK;
+        s->reported = true;
+        return s->error;
+    }
+    *out = s->frames[0];
+    memmove(s->frames, s->frames + 1, --s->size * sizeof(*out));
+    return WC_OK;
+}
+static void dropFrame(uintptr_t f) { wcVideoFrameClose((WCVideoFrame)f); }
+static bool decoderPoll(WebPromise p) {
+    if (p->refs == 1 && !p->callback) return true;
+    Decoder *s = lookup((WCVideoDecoder)(uintptr_t)p->id);
+    if (!s || s->generation != p->value) {
+        __web_resolve(p, WEB_ABORTED, 0, NULL);
+    } else if (p->kind == 1 && s->size) {
+        WCVideoFrame frame;
+        wcVideoDecoderNextFrame(s->handle, &frame);
+        __web_resolve(p, WEB_OK, ID(frame), dropFrame);
+    } else if (s->error) {
+        __web_resolve(p, WEB_ENCODING, 0, NULL);
+    } else {
+        if (p->kind == 1 ? !s->eof : wcVideoDecoderGetDecodeQueueSize(s->handle) >= 8)
+            return false;
+        __web_resolve(p, WEB_OK, 0, NULL);
+    }
+    return true;
+}
+static WebPromise waitFor(WCVideoDecoder d, unsigned kind) {
+    Decoder *s = lookup(d);
+    if (!s || (kind == 1 && !s->queued) || (!s->error && wcVideoDecoderGetState(d) != WC_CONFIGURED))
+        return __web_rejected(WEB_INVALID);
+    WebPromise p = __web_new(decoderPoll);
+    if (p) {
+        p->id = ID(d);
+        p->value = s->generation;
+        p->kind = kind;
+        p->passive = true;
+    }
+    return p;
+}
+WebPromise wcVideoDecoderNextFrameAsync(WCVideoDecoder d) { return waitFor(d, 1); }
+WebPromise wcVideoDecoderDecodeReady(WCVideoDecoder d) { return waitFor(d, 2); }
+WCVideoFrame webPromiseTakeVideoFrame(WebPromise p) {
+    return (WCVideoFrame)__web_take(p, dropFrame);
 }
 
 static int64_t config(uint32_t op, WCVideoDecoder d, const WCVideoDecoderConfig *c) {
@@ -116,15 +195,18 @@ uint32_t wcVideoDecoderGetDecodeQueueSize(WCVideoDecoder d) {
 }
 WCStatus wcVideoDecoderDecode(WCVideoDecoder d, const WCEncodedVideoChunk *chunk) {
     if (!chunk) return WC_INVALID;
-    return -CALL(5, ID(d), chunk->type, chunk->timestamp, chunk->duration,
+    WCStatus status = -CALL(5, ID(d), chunk->type, chunk->timestamp, chunk->duration,
                  ID(chunk->data), chunk->byteLength);
+    Decoder *s = lookup(d);
+    if (s && !status) { s->eof = false; s->input++; }
+    return status;
 }
 WebPromise wcVideoDecoderFlush(WCVideoDecoder d) {
     WebPromise p=__web_new(NULL);
     if (!p) return NULL;
     Decoder *s=lookup(d);
     if (!s || s->count==16 || CALL(6,ID(d))) __web_resolve(p,WEB_INVALID,0,NULL);
-    else s->pending[s->count++]=p;
+    else { s->flushed[s->count] = s->input; s->pending[s->count++]=p; }
     return p;
 }
 WCStatus wcVideoDecoderReset(WCVideoDecoder d) {
@@ -136,7 +218,7 @@ WCStatus wcVideoDecoderReset(WCVideoDecoder d) {
 }
 void wcVideoDecoderClose(WCVideoDecoder d) {
     Decoder *s = lookup(d);
-    if (s && !CALL(8, ID(d))) cancel(s, true);
+    if (s && (s->error || !CALL(8, ID(d)))) cancel(s, true);
 }
 
 WCStatus wcVideoFrameGetInfo(WCVideoFrame f, WCVideoFrameInfo *info) {

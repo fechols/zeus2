@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- Added opt-in asynchronous GPU uploads, surface configuration and Web Audio preparation. The standard WebGPU functions and existing cartridge imports stay available.
+- C++23 and Rust can await animation timestamps, decoded video frames, decoder capacity and audio source completion. Games can reset rumble and listen for sensor, pointer lock and audio state events.
+
 - Cartridge isolation now covers library inspection, live previews, play and the console's handling of worker replies.
   - A shader that passes a texture or sampler to a function is still checked against the pipeline's layout. A layout must also show each binding to the stage that uses it, and have room for the shader's immediates.
   - The console creates and clears the shared images. It exports them to the worker and accepts only a generation and slot in return. A game that destroys a surface texture cannot close the console's copy.
