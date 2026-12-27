@@ -27,7 +27,11 @@ def indexed():
             raise SystemExit(f"Check the index or initialize submodules at {path}")
         entries[path] = int(mode, 8) & 0o777
     for path in ("vendor/spirv-tools/LICENSE", "vendor/spirv-headers/LICENSE",
-                 "video/Cargo.toml", "COPYING-AGPL-3.0.txt", "tools/package-source.py"):
+                 "video/Cargo.toml", "COPYING-AGPL-3.0.txt", "tools/package-source.py",
+                 "tools/sdl-ready.cmake", "tools/rust-sdk.py", "runtime/src/jobs.rs",
+                 "src/shell/capture.rs", "gpu/src/pipelines.rs", "sdk/lib/promise.c",
+                 "sdk/include/webpromise.h", "sdk/include/zeus.hpp", "sdk/rust/Cargo.toml",
+                 "sdk/rust/sys/bindings.rs", "sdk/rust/sys/turbo.c"):
         if path not in entries:
             raise SystemExit(f"Missing source {path}. Check submodules and stage new files.")
     return entries

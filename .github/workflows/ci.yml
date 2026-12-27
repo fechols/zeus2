@@ -1,7 +1,6 @@
-# The workspace's tests on the two desktop hosts. A runner has no GPU: the
-# tests that need one say so and pass. The example and usability checks need
-# the WASI SDK and a Vulkan driver, and are run by hand before a release
-# (README, "Building").
+# Desktop tests build and pack all three game languages. Mesa's software
+# Vulkan driver also exercises the event loop on Linux. Physical display,
+# input and audio checks are recorded separately for each platform.
 name: CI
 on:
   push:
@@ -27,12 +26,50 @@ jobs:
             libasound2-dev libpulse-dev libpipewire-0.3-dev libx11-dev libxext-dev libxrandr-dev \
             libxcursor-dev libxi-dev libxfixes-dev libxss-dev libxtst-dev libxkbcommon-dev \
             libwayland-dev wayland-protocols libdecor-0-dev libdrm-dev libgbm-dev libudev-dev \
-            libdbus-1-dev libvulkan-dev libzstd1
+            libdbus-1-dev libvulkan-dev mesa-vulkan-drivers libzstd1
           # Games run in unprivileged user namespaces, which this image restricts.
           sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
       - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt
+          targets: wasm32-wasip1-threads
       - uses: Swatinem/rust-cache@v2
+        with:
+          # Cargo cannot see changes to the SDL toolchain's included CMake file.
+          prefix-key: zeus-${{ hashFiles('tools/sdl*.cmake') }}
       - run: cargo test --locked --profile checks --workspace --features zeus-cart/tool
+      - name: Install WASI SDK 35
+        shell: bash
+        run: |
+          if [ "$RUNNER_OS" = Windows ]; then
+            host=windows
+            digest=1b7b1a913800d15a033e70ec0d2ea5809023e683e08d0d57fd88c752545935ab
+          else
+            host=linux
+            digest=92848e3c1e3ba924d88489232ab916af7e7ff143ae9dd5f0e437ee0ba4e88d72
+          fi
+          sdk=wasi-sdk-35.0-x86_64-$host
+          curl --fail --location --retry 3 -o sdk.tar.gz "https://github.com/WebAssembly/wasi-sdk/releases/download/wasi-sdk-35/$sdk.tar.gz"
+          echo "$digest  sdk.tar.gz" | sha256sum --check -
+          mkdir -p "$HOME/opt"
+          tar -xzf sdk.tar.gz -C "$HOME/opt"
+      - name: Check generated Rust bindings
+        if: runner.os == 'Linux'
+        run: |
+          cargo install --locked bindgen-cli --version 0.73.2
+          python3 tools/rust-sdk.py --check
+      - name: Test the C, C++ and Rust SDKs
+        shell: bash
+        env:
+          ZEUS_BIN: target/checks
+        run: |
+          cargo build --locked --profile checks --workspace --features zeus-cart/tool
+          if [ "$RUNNER_OS" = Windows ]; then
+            python tools/check-languages.py --build-only
+          else
+            python3 tools/check-languages.py
+            python3 tools/check-audio.py
+          fi
       - name: Packed player and worker isolation
         run: python tools/check-upx.py
       - name: Licences of what is compiled in

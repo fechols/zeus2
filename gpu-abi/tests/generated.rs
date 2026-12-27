@@ -521,7 +521,8 @@ mod tests {
     use std::path::Path;
 
     fn current(path: &str, want: String) {
-        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("..").join(path);
+        let manifest = std::env::var_os("CARGO_MANIFEST_DIR").unwrap_or_else(|| env!("CARGO_MANIFEST_DIR").into());
+        let path = Path::new(&manifest).join("..").join(path);
         if std::env::var_os("ZEUS_BLESS").is_some() {
             std::fs::create_dir_all(path.parent().unwrap()).unwrap();
             std::fs::write(&path, &want).unwrap();

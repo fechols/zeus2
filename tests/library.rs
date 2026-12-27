@@ -14,7 +14,7 @@ fn every_writer_respects_the_library_lock() -> anyhow::Result<()> {
         &["--headless", "--dev-saves"],
         &["--watch", "--dev-saves", "--shell-script", "back"],
     ] {
-        let output = Command::new(env!("CARGO_BIN_EXE_zeus2"))
+        let output = Command::new(std::env::var_os("CARGO_BIN_EXE_zeus2").unwrap_or_else(|| env!("CARGO_BIN_EXE_zeus2").into()))
             .arg("unused.zcart").arg("--data").arg(data.path()).args(flags)
             .output()?;
         let error = String::from_utf8_lossy(&output.stderr);

@@ -20,8 +20,7 @@ FLAGS = ["--target=wasm32-wasip1-threads", "-pthread", "-msimd128", "-mbulk-memo
 def generate(check):
     resources = subprocess.check_output([CLANG, "-print-resource-dir"], text=True).strip()
     env = os.environ.copy()
-    if HOST == "windows":
-        env.setdefault("LIBCLANG_PATH", str(WASI / "bin"))
+    env.setdefault("LIBCLANG_PATH", str(WASI / ("bin" if HOST == "windows" else "lib")))
     with tempfile.TemporaryDirectory() as work:
         out = Path(work) / "bindings.rs"
         # The Turbo functions need the import attributes from turbo.c.

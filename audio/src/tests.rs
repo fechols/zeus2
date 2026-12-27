@@ -661,7 +661,8 @@ fn the_sdk_is_the_table() {
         assert_eq!(F::of(number as u32).map(|f| format!("{f:?}")).as_deref(), Some(call.name));
     }
     assert_eq!(F::of(CALLS.len() as u32), None);
-    let lib = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../sdk/lib");
+    let manifest = std::env::var_os("CARGO_MANIFEST_DIR").unwrap_or_else(|| env!("CARGO_MANIFEST_DIR").into());
+    let lib = std::path::Path::new(&manifest).join("../sdk/lib");
     for (name, text) in [("webaudio_calls.h", calls_h()), ("webaudio_stubs.c", stubs_c())] {
         let path = lib.join(name);
         if std::env::var_os("ZEUS_BLESS").is_some() {
