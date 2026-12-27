@@ -132,6 +132,20 @@ pub trait Memory {
     fn owner(&self) -> usize { 0 }
     /// `len` bytes at `addr`, or None if any of them is not memory.
     fn read(&self, addr: u64, len: usize) -> Option<Vec<u8>>;
+    /// Whether `len` bytes at `addr` are all memory.
+    fn has(&self, addr: u64, len: usize) -> bool {
+        self.read(addr, len).is_some()
+    }
+    /// `len` bytes at `addr` to `to`, with no copy of them between. False,
+    /// and nothing written, if any of them is not memory.
+    ///
+    /// # Safety
+    /// `to` is valid for writes of `len` bytes. Nothing is read through it:
+    /// it may be a device's upload memory.
+    unsafe fn read_to(&self, addr: u64, to: *mut u8, len: usize) -> bool {
+        // SAFETY: the caller's, and `bytes` is `len` long.
+        self.read(addr, len).map(|bytes| unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), to, len) }).is_some()
+    }
     /// False, and nothing written, if any of the bytes is not memory that
     /// can be written.
     fn write(&self, addr: u64, bytes: &[u8]) -> bool;
@@ -157,6 +171,30 @@ impl Guest<'_> {
             return Err(format!("{len} bytes are too many to read at once"));
         }
         self.0.read(addr, len).ok_or_else(|| format!("{len} bytes at {addr:#x} are not the caller's memory"))
+    }
+    /// What `bytes` would refuse, without the bytes: for a caller that is
+    /// about to `fill` memory that it could not give back.
+    fn check(&self, addr: impl Into<u64>, len: usize) -> R<()> {
+        let addr = addr.into();
+        if len > READ_LIMIT {
+            return Err(format!("{len} bytes are too many to read at once"));
+        }
+        if len != 0 && !self.0.has(addr, len) {
+            return Err(format!("{len} bytes at {addr:#x} are not the caller's memory"));
+        }
+        Ok(())
+    }
+    /// `bytes`, straight into `out`: an upload is copied once, not twice.
+    fn fill(&self, addr: impl Into<u64>, mut out: wgpu::WriteOnly<'_, [u8]>) -> R<()> {
+        let addr = addr.into();
+        // SAFETY: the view is that many bytes that may be written.
+        if out.is_empty() || unsafe { self.0.read_to(addr, out.as_raw_element_ptr().as_ptr(), out.len()) } {
+            return Ok(());
+        }
+        // (Checked a moment ago, and gone since: what `out` holds must not
+        // be whatever was there.)
+        out.fill(0);
+        Err(format!("{} bytes at {addr:#x} are not the caller's memory", out.len()))
     }
 
     fn get<T: Plain>(&self, addr: impl Into<u64>) -> R<T> {

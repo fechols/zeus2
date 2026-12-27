@@ -437,9 +437,9 @@ impl Calls for Engine {
                 if size == 0 {
                     return Ok(STATUS_SUCCESS);
                 }
-                let bytes = g.bytes(from, size as usize)?;
+                g.check(from, size as usize)?;
                 match buffer.get_mapped_range_mut(offset..end) {
-                    Ok(mut view) => view.copy_from_slice(&bytes),
+                    Ok(mut view) => g.fill(from, view.slice(..))?,
                     Err(_) => return Ok(STATUS_ERROR),
                 }
                 Ok(STATUS_SUCCESS)
@@ -447,8 +447,19 @@ impl Calls for Engine {
             call::QUEUE_WRITE_BUFFER => {
                 self.device(a(0)?)?;
                 let buffer = self.buffer(a(1)?)?;
-                let bytes = g.bytes(a(3)?, a(4)? as usize)?;
-                self.queue.write_buffer(&buffer, a(2)?, &bytes);
+                let (offset, from, size) = (a(2)?, a(3)?, a(4)?);
+                g.check(from, size as usize)?;
+                match wgpu::BufferSize::new(size) {
+                    // The game's bytes go straight to the memory the queue
+                    // uploads from. A write that the queue refuses has
+                    // raised its error and takes nothing.
+                    Some(size) => {
+                        if let Some(mut view) = self.queue.write_buffer_with(&buffer, offset, size) {
+                            g.fill(from, view.slice(..))?
+                        }
+                    }
+                    None => self.queue.write_buffer(&buffer, offset, &[]),
+                }
                 Ok(0)
             }
             call::QUEUE_SUBMIT => {

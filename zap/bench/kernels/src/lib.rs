@@ -25,6 +25,7 @@ pub const KERNELS: &[(&str, Kernel, u32)] = &[
     ("aabb", aabb, 20_000),
     ("interp", interp, 2_000_000),
     ("calls", calls, 300_000),
+    ("blocks", blocks, 1_500_000),
 ];
 
 /// The name of kernel `i` in this module's memory as `length << 32 | address`,
@@ -503,4 +504,33 @@ pub extern "C" fn calls(n: u32) -> u64 {
         s = step_xor(step_add(s, i), i >> 2);
     }
     s
+}
+
+/// Blocks copied and filled, of the sizes a game's `memcpy` and `memset`
+/// have: `memory.copy` and `memory.fill`, which the runtime carries out.
+#[unsafe(no_mangle)]
+pub extern "C" fn blocks(n: u32) -> u64 {
+    const HALF: usize = 1 << 15;
+    let mut bytes = [0u8; 2 * HALF];
+    for (i, b) in bytes.iter_mut().enumerate() {
+        *b = (i ^ (i >> 8)) as u8
+    }
+    let mut seed = 7u32;
+    let mut sum = 0u64;
+    for _ in 0..n {
+        let r = lcg(&mut seed) >> 8;
+        let s = lcg(&mut seed) >> 8;
+        // Sixteen bytes to two thousand, most of them a few hundred.
+        let len = 16 + ((r & 2047) >> ((r >> 11) & 3)) as usize;
+        let from = (r >> 13) as usize % (HALF - 2064);
+        let to = s as usize % (HALF - 2064);
+        let (low, high) = bytes.split_at_mut(HALF);
+        high[to..to + len].copy_from_slice(&low[from..from + len]);
+        // One byte to a hundred and twenty-eight, most of them a few.
+        let short = 1 + ((s & 127) >> ((s >> 7) & 3)) as usize;
+        let at = (s >> 9) as usize % (HALF - 128);
+        low[at..at + short].fill(r as u8);
+        sum = sum.wrapping_add(high[to + len / 2] as u64 ^ ((low[at] as u64) << 8)).rotate_left(1);
+    }
+    sum
 }

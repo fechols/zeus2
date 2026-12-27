@@ -310,6 +310,32 @@ December 27, 2026. Player built from `3914bc0`, Chopper 2 at `1d6ea75`, the whol
 - **Headless is no frame benchmark on the Pi.** 600 fixed-step frames took 13.0 to 13.5 s, bounded by the 34 ms it takes to read each picture back, and a third of all samples were libc's copy in that thread. On Windows the same run has a median frame of 6.8 to 7.1 ms.
 - **The headless report** now carries `render_p50_us` and `render_p95_us`, as the windowed one does. With ranks it times the hand-off to the presenter's rank: 4.4 to 4.5 ms on Windows, and 2 to 3 µs on the Pi, which was not looked into.
 
+### The player's share of the render thread: copies
+
+Later on December 27, 2026, working tree on top of `54c8285`. A Pi 5 profile of the whole game with a player that has symbols (2,000 Hz, 25 s in a window) named what Chopper 2's busiest thread does outside generated code.
+
+**Half of that thread's time outside generated code was copying: the game's `memory.copy` and `memory.fill`, and the GPU engine reading buffer uploads out of the game's memory. Message passing between ranks was 0.13% of all samples.**
+
+- **Who copied.** In steady flight the game copied about 2.8 MB a frame in about 5,000 copies. Half of the bytes were the renderer's draw list copying each mesh into the frame's arrays (`DrawList::copy_indexed`), 15% its plain triangles, and the rest mostly the wildlife step, the terrain's sea and the uniform blocks. The GPU engine then read the frame's four arrays out of the game's memory, 64 KB to 2 MB a call.
+- **Buffer uploads copy once, not twice.** `wgpuQueueWriteBuffer` and mapped writes now read the game's bytes straight into wgpu's own staging memory (`Guest::fill`, `SharedMemory::read_to`). Before, they were read into a `Vec` and copied again. Texture uploads still copy twice.
+- **The helper loops read the memory's base once** and move a word at a time with one aligned side (`SharedMemory::read`, `write`, `fill`, `copy`, `transfer`). All accesses stay 64-bit atomics, as the module's rule asks.
+- **A thirteenth kernel, `blocks`,** copies 16 to 2,063 bytes and fills 1 to 128 bytes with `memory.copy` and `memory.fill`: 158 to 150 ms on Windows (native 36 ms), and 316 to 284 ms on the Pi against an earlier build there. It is still 4.2 times native on Windows, so the helper path, not the loop, is most of its cost.
+- **Same results:** Chopper 2's integration cartridge gives the same aircraft samples and the same final image with the committed player and this one on Windows. Zap's tests pass on Windows, Linux x64 and the Pi; the GPU engine's and the runtime's pass on Windows.
+
+#### Chopper 2 with its geometry kept on the GPU
+
+Chopper 2 itself was then changed (in its own repository) to keep geometry in GPU buffers and to light the terrain in a vertex shader, which removes most of those copies at the source. CPU time of the render thread's rank over the same 1,500 headless fixed-step frames on the Pi 5, loading included, three interleaved runs:
+
+| Player | Cartridge | Rank 1 CPU time |
+| --- | --- | ---: |
+| `54c8285` | as committed (`1d6ea75`) | 11.7 to 14.6 s |
+| This tree | as committed | 10.0 to 10.9 s |
+| This tree | terrain, sea, scenery, casters and cockpit kept on the GPU | 8.3 to 9.4 s |
+| This tree | the same, and the terrain lit on the GPU | 8.1 to 8.3 s |
+
+- **Windows, 900 headless frames:** frame time at the median went from 6.1 to 6.3 ms to 5.4 to 5.8 ms.
+- **The picture:** identical with kept geometry. With the terrain lit on the GPU, 8.6% of the integration picture's pixels differ, nearly all by 1 to 5 levels of 255; the aircraft samples are identical.
+
 ### What is still slow
 
 - **Calls (`calls` 1.8 on the Pi, 1.6 to 1.7 on Windows).** Arguments and results travel through the frame. The call itself is one branch since the fourth round.

@@ -15,6 +15,59 @@ struct Waiter {
     notified: Mutex<bool>,
     signal: Condvar,
 }
+/// The base of a memory, read once: a store to guest bytes may be to
+/// anything as far as the compiler knows, so a loop that asks the memory for
+/// its base loads it again for every word.
+///
+/// Every method is unsafe for one reason: the caller has checked that the
+/// bytes it names are inside the memory.
+#[derive(Clone, Copy)]
+struct Words(*mut u8);
+impl Words {
+    #[inline(always)]
+    unsafe fn word<'a>(self, addr: usize) -> &'a AtomicU64 {
+        // SAFETY: the base is at a page, and the aligned word cannot
+        // straddle the end of a committed Wasm page.
+        unsafe { AtomicU64::from_ptr(self.0.add(addr & !7).cast()) }
+    }
+    #[inline(always)]
+    unsafe fn bits(self, addr: usize, n: usize) -> u64 {
+        unsafe {
+            let shift = (addr & 7) * 8;
+            let mut v = self.word(addr).load(Relaxed) >> shift;
+            if (addr & 7) + n > 8 {
+                v |= self.word(addr + n - 1).load(Relaxed) << (64 - shift)
+            }
+            v
+        }
+    }
+    #[inline(always)]
+    unsafe fn put(self, addr: usize, n: usize, v: u64) {
+        unsafe {
+            if n == 8 {
+                self.word(addr).store(v, Relaxed)
+            } else {
+                let _ = self.update(addr, n, Relaxed, |_| v);
+            }
+        }
+    }
+    #[inline(always)]
+    unsafe fn update(self, addr: usize, n: usize, order: Ordering, mut f: impl FnMut(u64) -> u64) -> u64 {
+        debug_assert!(n > 0 && n + (addr & 7) <= 8);
+        let shift = 8 * (addr & 7);
+        let mask = u64::MAX >> (64 - 8 * n);
+        let atom = unsafe { self.word(addr) };
+        let mut old = atom.load(order);
+        loop {
+            let part = (old >> shift) & mask;
+            let new = (old & !(mask << shift)) | ((f(part) & mask) << shift);
+            match atom.compare_exchange_weak(old, new, order, order) {
+                Ok(_) => return part,
+                Err(actual) => old = actual,
+            }
+        }
+    }
+}
 // Windows charges commit for MEM_COMMIT, even for untouched bytes. Linux
 // normally demand-pages MAP_NORESERVE, but ignores it in strict mode.
 // In those cases make just the faulting host page accessible. The bitmap
@@ -410,44 +463,19 @@ impl SharedMemory {
     // does not permit concurrent overlapping atomics of different widths.
     // The reservation and each published length are multiples of 64 KiB.
     #[inline]
+    fn words(&self) -> Words {
+        Words(self.base())
+    }
+    #[inline]
     fn word(&self, addr: usize) -> &AtomicU64 {
         debug_assert!(addr < self.len());
-        // SAFETY: callers check the complete range before accessing it. The
-        // aligned word cannot straddle the end of a committed Wasm page.
-        unsafe { AtomicU64::from_ptr(self.base().add(addr & !7).cast()) }
+        // SAFETY: callers check the complete range before accessing it.
+        unsafe { self.words().word(addr) }
     }
-    #[inline]
-    fn bits(&self, addr: usize, n: usize) -> u64 {
-        let shift = (addr & 7) * 8;
-        let mut v = self.word(addr).load(Relaxed) >> shift;
-        if (addr & 7) + n > 8 {
-            v |= self.word(addr + n - 1).load(Relaxed) << (64 - shift)
-        }
-        v
-    }
-    #[inline]
-    fn put(&self, addr: usize, n: usize, v: u64) {
-        if n == 8 {
-            self.word(addr).store(v, Relaxed)
-        } else {
-            let _ = self.update(addr, n, Relaxed, |_| v);
-        }
-    }
-    #[inline]
-    fn update(&self, addr: usize, n: usize, order: Ordering, mut f: impl FnMut(u64) -> u64) -> u64 {
-        debug_assert!(n > 0 && n + (addr & 7) <= 8);
-        let shift = 8 * (addr & 7);
-        let mask = u64::MAX >> (64 - 8 * n);
-        let atom = self.word(addr);
-        let mut old = atom.load(order);
-        loop {
-            let part = (old >> shift) & mask;
-            let new = (old & !(mask << shift)) | ((f(part) & mask) << shift);
-            match atom.compare_exchange_weak(old, new, order, order) {
-                Ok(_) => return part,
-                Err(actual) => old = actual,
-            }
-        }
+    #[cfg(test)]
+    fn update(&self, addr: usize, n: usize, order: Ordering, f: impl FnMut(u64) -> u64) -> u64 {
+        // SAFETY: as for `word`.
+        unsafe { self.words().update(addr, n, order, f) }
     }
     /// Own the bytes before validating or passing them to a native API.
     /// Check the entire range before attempting a guest-sized allocation.
@@ -461,39 +489,95 @@ impl SharedMemory {
     }
 
     pub fn read(&self, addr: u64, out: &mut [u8]) -> Result<()> {
-        let a = addr as usize;
-        if let Some(src) = self.rom_bytes(addr, out.len()) {
-            out.copy_from_slice(src);
+        // SAFETY: `out` is that many bytes that may be written.
+        unsafe { self.read_to(addr, out.as_mut_ptr(), out.len()) }
+    }
+    /// `read` into memory that is only ever written here, a byte of it
+    /// never read: a device's upload memory can be given as it is.
+    ///
+    /// # Safety
+    /// `to` is valid for writes of `n` bytes, and is not this memory.
+    pub unsafe fn read_to(&self, addr: u64, mut to: *mut u8, mut n: usize) -> Result<()> {
+        let mut a = addr as usize;
+        if let Some(src) = self.rom_bytes(addr, n) {
+            unsafe { std::ptr::copy_nonoverlapping(src.as_ptr(), to, n) };
             return Ok(());
         }
-        self.access(a, out.len())?;
-        for (i, b) in out.chunks_mut(8).enumerate() {
-            let bytes = self.bits(a + i * 8, b.len()).to_le_bytes();
-            b.copy_from_slice(&bytes[..b.len()])
+        self.access(a, n)?;
+        let w = self.words();
+        // SAFETY: the whole range was checked, here and in each routine
+        // below, before the first word of it is read or written.
+        unsafe {
+            if a & 7 != 0 {
+                let head = (8 - (a & 7)).min(n);
+                let first = w.bits(a, head).to_le_bytes();
+                std::ptr::copy_nonoverlapping(first.as_ptr(), to, head);
+                to = to.add(head);
+                a += head;
+                n -= head
+            }
+            // The source is at a word now: a load and a store for each.
+            while n >= 8 {
+                to.cast::<u64>().write_unaligned(w.word(a).load(Relaxed).to_le());
+                to = to.add(8);
+                a += 8;
+                n -= 8
+            }
+            if n != 0 {
+                let last = w.word(a).load(Relaxed).to_le_bytes();
+                std::ptr::copy_nonoverlapping(last.as_ptr(), to, n)
+            }
         }
         Ok(())
     }
     pub fn write(&self, addr: u64, mut data: &[u8]) -> Result<()> {
         let mut a = addr as usize;
         self.access(a, data.len())?;
-        while !data.is_empty() {
-            let n = (8 - (a & 7)).min(data.len());
+        let w = self.words();
+        let part = |b: &[u8]| {
             let mut bytes = [0; 8];
-            bytes[..n].copy_from_slice(&data[..n]);
-            self.put(a, n, u64::from_le_bytes(bytes));
-            a += n;
-            data = &data[n..]
+            bytes[..b.len()].copy_from_slice(b);
+            u64::from_le_bytes(bytes)
+        };
+        unsafe {
+            if a & 7 != 0 {
+                let n = (8 - (a & 7)).min(data.len());
+                w.put(a, n, part(&data[..n]));
+                a += n;
+                data = &data[n..]
+            }
+            while data.len() >= 8 {
+                // SAFETY: eight bytes of `data` are left.
+                let v = u64::from_le(data.as_ptr().cast::<u64>().read_unaligned());
+                w.word(a).store(v, Relaxed);
+                a += 8;
+                data = &data[8..]
+            }
+            if !data.is_empty() {
+                w.put(a, data.len(), part(data))
+            }
         }
         Ok(())
     }
     pub(crate) fn fill(&self, mut to: usize, val: u8, mut n: usize) -> Result<()> {
         self.access(to, n)?;
+        let w = self.words();
         let pattern = u64::from_le_bytes([val; 8]);
-        while n != 0 {
-            let size = (8 - (to & 7)).min(n);
-            self.put(to, size, pattern);
-            to += size;
-            n -= size
+        unsafe {
+            if to & 7 != 0 && n != 0 {
+                let size = (8 - (to & 7)).min(n);
+                w.put(to, size, pattern);
+                to += size;
+                n -= size
+            }
+            while n >= 8 {
+                w.word(to).store(pattern, Relaxed);
+                to += 8;
+                n -= 8
+            }
+            if n != 0 {
+                w.put(to, n, pattern)
+            }
         }
         Ok(())
     }
@@ -506,16 +590,21 @@ impl SharedMemory {
         if to == from {
             return Ok(());
         }
-        if to > from && to - from < n {
-            while n != 0 {
-                let size = (1 + ((to + n - 1) & 7)).min(n);
-                n -= size;
-                self.put(to + n, size, self.bits(from + n, size));
+        let w = self.words();
+        unsafe {
+            if to > from && to - from < n {
+                // The ranges overlap and the bytes move up: from the end
+                // down, the destination at a word after the first piece.
+                while n != 0 {
+                    let size = (1 + ((to + n - 1) & 7)).min(n);
+                    n -= size;
+                    w.put(to + n, size, w.bits(from + n, size));
+                }
+                return Ok(());
             }
-        } else {
             if n != 0 && to & 7 != 0 {
                 let size = (8 - (to & 7)).min(n);
-                self.put(to, size, self.bits(from, size));
+                w.put(to, size, w.bits(from, size));
                 to += size;
                 from += size;
                 n -= size;
@@ -523,22 +612,27 @@ impl SharedMemory {
             // Keep Rust's uniform atomic width. For equally aligned ranges
             // the interior needs neither masks nor read/modify/write loops.
             if from & 7 == 0 {
-                while n >= 32 {
-                    for i in 0..4 {
-                        self.word(to + 8 * i)
-                            .store(self.word(from + 8 * i).load(Relaxed), Relaxed);
-                    }
-                    to += 32;
-                    from += 32;
-                    n -= 32;
+                while n >= 16 {
+                    let (x, y) = (w.word(from).load(Relaxed), w.word(from + 8).load(Relaxed));
+                    w.word(to).store(x, Relaxed);
+                    w.word(to + 8).store(y, Relaxed);
+                    to += 16;
+                    from += 16;
+                    n -= 16;
+                }
+                while n >= 8 {
+                    w.word(to).store(w.word(from).load(Relaxed), Relaxed);
+                    to += 8;
+                    from += 8;
+                    n -= 8;
                 }
             } else if n >= 8 {
                 // The upper word supplies the next iteration's lower part.
                 let shift = (from & 7) * 8;
-                let mut low = self.word(from).load(Relaxed);
+                let mut low = w.word(from).load(Relaxed);
                 while n >= 8 {
-                    let high = self.word(from + 7).load(Relaxed);
-                    self.word(to)
+                    let high = w.word(from + 7).load(Relaxed);
+                    w.word(to)
                         .store((low >> shift) | (high << (64 - shift)), Relaxed);
                     low = high;
                     to += 8;
@@ -546,14 +640,8 @@ impl SharedMemory {
                     n -= 8;
                 }
             }
-            while n >= 8 {
-                self.put(to, 8, self.bits(from, 8));
-                to += 8;
-                from += 8;
-                n -= 8;
-            }
             if n != 0 {
-                self.put(to, n, self.bits(from, n))
+                w.put(to, n, w.bits(from, n))
             }
         }
         Ok(())
@@ -574,22 +662,26 @@ impl SharedMemory {
             !Arc::ptr_eq(&self.0, &dest.0),
             "transfer requires distinct memories"
         );
+        let (src, dst) = (self.words(), dest.words());
         let mut i = 0;
-        if (from | to) & 7 == 0 {
-            // Four independent words expose instruction-level parallelism
-            // without racing a guest or device via non-atomic memcpy.
-            while i + 32 <= n {
-                for j in [0, 8, 16, 24] {
-                    dest.word(to + i + j)
-                        .store(self.word(from + i + j).load(Relaxed), Relaxed);
+        // SAFETY: both ranges were checked above.
+        unsafe {
+            if (from | to) & 7 == 0 {
+                // Two independent words expose instruction-level parallelism
+                // without racing a guest or device via non-atomic memcpy.
+                while i + 16 <= n {
+                    let x = src.word(from + i).load(Relaxed);
+                    let y = src.word(from + i + 8).load(Relaxed);
+                    dst.word(to + i).store(x, Relaxed);
+                    dst.word(to + i + 8).store(y, Relaxed);
+                    i += 16;
                 }
-                i += 32;
             }
-        }
-        while i < n {
-            let count = (8 - ((to + i) & 7)).min(n - i);
-            dest.put(to + i, count, self.bits(from + i, count));
-            i += count;
+            while i < n {
+                let count = (8 - ((to + i) & 7)).min(n - i);
+                dst.put(to + i, count, src.bits(from + i, count));
+                i += count;
+            }
         }
         Ok(())
     }

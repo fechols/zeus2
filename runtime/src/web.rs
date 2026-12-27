@@ -493,6 +493,13 @@ impl zeus_gpu::Memory for Guest<'_> {
     fn read(&self, addr: u64, len: usize) -> Option<Vec<u8>> {
         self.0.snapshot(addr, len).ok()
     }
+    fn has(&self, addr: u64, len: usize) -> bool {
+        self.0.readable(addr, len)
+    }
+    unsafe fn read_to(&self, addr: u64, to: *mut u8, len: usize) -> bool {
+        // SAFETY: the caller's.
+        unsafe { self.0.read_to(addr, to, len) }.is_ok()
+    }
     fn write(&self, addr: u64, bytes: &[u8]) -> bool {
         self.0.write(addr, bytes).is_ok()
     }

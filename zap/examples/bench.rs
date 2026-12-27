@@ -20,7 +20,8 @@
 //!
 //! `--compile FILE` only compiles a module, five times, and reports how
 //! fast and how much native code came of it. With `--dump FILE` it writes
-//! all of that code instead. `--census FILE` counts a module's
+//! all of that code instead, and beside it a `.map` of where each function's
+//! is (its number, offset and length). `--census FILE` counts a module's
 //! instructions by kind, and what follows each float comparison.
 use anyhow::{Context, Result, bail, ensure};
 use std::{
@@ -257,6 +258,12 @@ fn compile_only(engine: &Engine, file: &Path, dump: Option<&Path>) -> Result<()>
     let bytes = wat::parse_bytes(&bytes)?.into_owned();
     if let Some(out) = dump {
         let module = engine.compile(&bytes)?;
+        // Beside the code, where each function's is: a profile's addresses
+        // can be given the functions' names by it.
+        let map: String = (0..module.function_count() as u32)
+            .filter_map(|i| module.code_range(i).map(|r| format!("{i} {} {}\n", r.start, r.len())))
+            .collect();
+        std::fs::write(out.with_extension("map"), map)?;
         return std::fs::write(out, module.native_code()).with_context(|| format!("writing {}", out.display()));
     }
     let mut best: Option<zap::CompileStats> = None;
