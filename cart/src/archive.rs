@@ -310,10 +310,9 @@ mod tests {
             pack(path, temp.as_file_mut(), PackOptions { jobs, level })?;
             Ok(fs::read(temp.path())?)
         };
-        let serial = encode(1, 22)?;
-        let parallel = encode(4, 22)?;
-        assert!(serial == parallel);
-        for data in [parallel, encode(4, 7)?] {
+        for level in [1, 7, 22] {
+            let data = encode(4, level)?;
+            assert!(data == encode(1, level)?, "worker count changed level {level} output");
             let cart = Archive::open(&data)?;
             assert_eq!(cart.files["empty"].frames.len(), 1);
             assert!(cart.file("empty")?.is_empty());

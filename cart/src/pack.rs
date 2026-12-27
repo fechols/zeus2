@@ -27,7 +27,7 @@ fn physical_cores() -> usize {
 impl Default for PackOptions {
     fn default() -> Self {
         Self {
-            level: 22,
+            level: 1,
             jobs: physical_cores(),
         }
     }
