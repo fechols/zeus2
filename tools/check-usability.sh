@@ -120,6 +120,15 @@ expect 'keyboard dismissed'
 [ "$(grep -c 'keyboard open' "$log")" = 2 ] || fail "reopen virtual keyboard"
 echo "Virtual keyboard dismissal and reopening passed"
 
+# A paused game asleep inside its frame has no reply to give. Quit, the last
+# row of the pause menu, must still close it and let it save: at once, and
+# not when the script that outlasts this check runs out.
+build tools/usability.c -DBUILD=2 -DTEST_ASLEEP
+timeout 12 "$bin/zeus2" "$cart" --data "$out/data" --copy --dev-saves \
+    --shell-script "wait:1200 pause wait:300 up ok wait:30000" >"$report" 2>"$log" || fail "quit while asleep"
+expect 'saved on pagehide'
+echo "Quitting a game asleep in its frame passed"
+
 # Use a separate library with no games and operate Settings from the shelf.
 "$bin/zeus2" --copy --games "$out/empty" --data "$out/settings" \
     --shell-script "wait:400 lb down down down ok down ok back" >"$report" 2>"$log" || fail "settings"

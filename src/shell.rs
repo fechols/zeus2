@@ -197,6 +197,8 @@ const MARGIN: usize = BYTES_PER_MS * if cfg!(target_arch = "aarch64") { 32 } els
 const LATE: usize = BYTES_PER_MS * 48;
 /// How long a screenshot's note stays over the game.
 const NOTE: Duration = Duration::from_secs(2);
+/// How long a game asked to end may take over the frame it is making.
+const END_WAIT: Duration = Duration::from_millis(250);
 struct Player {
     stats: Stats,
     session: Session,
@@ -208,6 +210,8 @@ struct Player {
     pending: Option<Instant>,
     draining: bool,
     end: Option<&'static str>,
+    /// When the console asked for the end: how long a reply has been waited for.
+    ending: Option<Instant>,
     blocked: bool,
     last_picture: u64,
     released: u64,
@@ -757,6 +761,7 @@ fn start(mut session: Session, path: &Path, expected: Option<&str>, share: bool,
         pending: None,
         draining: false,
         end: None,
+        ending: None,
         blocked: false,
         last_picture: 0,
         released: 0,
@@ -1204,6 +1209,7 @@ pub fn run(cart: Option<PathBuf>, mut roots: Vec<PathBuf>, script: Option<String
             {
                 p.draining = true;
                 p.end = Some("window_close");
+                p.ending.get_or_insert_with(Instant::now);
             } else {
                 return Ok(false);
             }
@@ -1281,10 +1287,15 @@ pub fn run(cart: Option<PathBuf>, mut roots: Vec<PathBuf>, script: Option<String
             if reason != "game_exit" && p.end.is_none() {
                 p.end = Some(reason);
                 p.draining = true;
+                p.ending.get_or_insert_with(Instant::now);
             }
             // Finish any outstanding reply, then request only completion
-            // turns. A paused cartridge can have no outstanding request.
+            // turns.
             stop |= p.draining && p.pending.is_none() && p.stats.startup.is_none();
+            // A game asleep inside its frame, waiting for input or for a
+            // peer, has no reply to give: paused or not, it is not waited
+            // for. Stopping the session wakes it and tells it to close.
+            stop |= p.ending.is_some_and(|at| at.elapsed() > END_WAIT) && p.pending.is_some_and(|asked| asked.elapsed() > END_WAIT);
             let reason = p.end.unwrap_or(reason);
             let restart = reason == "restart";
             if stop {

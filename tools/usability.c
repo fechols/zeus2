@@ -27,6 +27,12 @@ static void quota(WebPromise p, void *unused) {
 }
 static void tick(double ms) {
     assert(!documentHidden());
+#ifdef TEST_ASLEEP
+    /* Asleep in its frame while paused: woken only to be told to close. */
+    InputTick input;
+    while (waitInputTick(&input)) {}
+    return;
+#endif
     Gamepad pads[GAMEPADS];
     navigatorGetGamepads(pads);
     if (pads[0].buttons[0].pressed) windowClose();
