@@ -282,8 +282,10 @@ fn audio(c: &mut Call<'_>, a: &[u64]) -> Result<u64> {
 }
 // The demux helper has its own WASM stack. No pointer crosses rank boundaries.
 fn demux(c: &mut Call<'_>, a: &[u64]) -> Result<u64> {
-    if !c.data.helper && a[0] == 0 {
-        if c.data.media_started {
+    if a[0] == 0 {
+        // Only a rank's main thread starts the reader: for any other the
+        // start is refused, and the SDK rejects the promise.
+        if c.data.helper || c.data.media_started {
             return Ok(0);
         }
         c.data.media_started = true;

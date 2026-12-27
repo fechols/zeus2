@@ -245,7 +245,23 @@ static void broken(WebPromise p, void *untiled) {
     CHECK(av1Status(p) && !av1TakeReader(p, NULL));
     if (untiled) CHECK(av1Status(p) == WC_TILES_REQUIRED);
 }
+#ifndef ZEUS_TURBO
+#include <pthread.h>
+/* Only a rank's main thread opens a reader. Any other is refused, and the
+ * game goes on. */
+static void *elsewhere(void *arg) {
+    WebPromise p = av1Open("clip.ivf");
+    webProcessEvents();
+    CHECK(p && webPromiseGetState(p) == WEB_REJECTED && av1Status(p));
+    webPromiseRelease(p);
+    return arg;
+}
+#endif
 int main(void) {
+#ifndef ZEUS_TURBO
+    pthread_t thread;
+    CHECK(!pthread_create(&thread, NULL, elsewhere, NULL) && !pthread_join(thread, NULL));
+#endif
     then(av1Open("untiled.ivf"), broken, &config);
     then(wcVideoDecoderIsConfigSupported(&(WCVideoDecoderConfig){.codec = "av01.0.04M.10"}), supported, NULL);
     then(wcVideoDecoderIsConfigSupported(&(WCVideoDecoderConfig){.codec = "avc1.64001f"}), supported, NULL);
