@@ -41,6 +41,7 @@ impl State {
             let _ = self.remove(shared, self.context_handle);
         }
         self.context = Some(Arc::new(context));
+        self.asleep = false;
         self.context_handle = self.insert(Object::Context)?;
         self.destination = self.insert(Object::Node(Node::new(Kind::Destination(capture))))?;
         self.listener = self.insert(Object::Listener(listener))?;

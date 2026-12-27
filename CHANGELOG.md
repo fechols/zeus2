@@ -4,6 +4,7 @@
 
 - Added opt-in asynchronous GPU uploads, surface configuration and Web Audio preparation. The standard WebGPU functions and existing cartridge imports stay available.
 - C++23 and Rust can await animation timestamps, decoded video frames, decoder capacity and audio source completion. Games can reset rumble and listen for sensor, pointer lock and audio state events.
+- Suspending an audio context before it first renders notifies its state listeners. The context starts and stops then, but reads as suspended before and after, so the change went unreported.
 - A starting game shows the console's mark over a loading bar and no words. The bar covers the whole launch: copying and verifying the cartridge, compiling the program, the GPU device, shaders, pipelines and the game's own loading. Each stage gets the share it took the last time that cartridge was launched. Games can report their own loading with `zeusLoadingProgress`.
 - Cartridge isolation now covers library inspection, live previews, play and the console's handling of worker replies.
   - A shader that passes a texture or sampler to a function is still checked against the pipeline's layout. A layout must also show each binding to the stage that uses it, and have room for the shader's immediates.

@@ -354,6 +354,9 @@ struct State {
     preparing: usize,
     impulses: HashMap<u64, Arc<()>>,
     watchers: HashMap<usize, [u64; 2]>,
+    /// The game suspended the context. One that reads as suspended without
+    /// that is new, and has not rendered yet.
+    asleep: bool,
     destination: u64,
     listener: u64,
     slots: Vec<Slot>,
@@ -407,6 +410,7 @@ impl Engine {
             return false;
         }
         let context = state.context.clone();
+        let asleep = state.asleep;
         if matches!(command, 0 | 3) {
             state.context.take();
             state.close(&self.shared);
@@ -424,8 +428,16 @@ impl Engine {
             2 => context.resume_sync(),
             _ => return false,
         }
-        if context.state() != before {
-            let state = lock(&self.state);
+        let after = context.state();
+        // A new context reads as suspended until it first renders. Suspended
+        // then, it starts and stops: a change, though it reads the same.
+        let started = command == 1 && !asleep && before == AudioContextState::Suspended;
+        let changed = after != before || (started && after == AudioContextState::Suspended);
+        let mut state = lock(&self.state);
+        if state.context_handle == handle {
+            state.asleep = after == AudioContextState::Suspended;
+        }
+        if changed {
             if state.context_handle == handle {
                 let mut events = lock(&self.shared.events);
                 for (&owner, &args) in &state.watchers {
@@ -727,8 +739,16 @@ impl State {
                 self.close(shared);
                 0
             }
-            F::AudioContextSuspend => self.context(this)?.suspend_sync().pass(),
-            F::AudioContextResume => self.context(this)?.resume_sync().pass(),
+            F::AudioContextSuspend => {
+                self.context(this)?.suspend_sync();
+                self.asleep = true;
+                0
+            }
+            F::AudioContextResume => {
+                self.context(this)?.resume_sync();
+                self.asleep = false;
+                0
+            }
             F::AudioContextGetBaseLatency => self.context(this)?.base_latency().to_bits(),
             F::BaseAudioContextGetDestination => self.context(this).map(|_| self.destination)?,
             F::BaseAudioContextGetListener => self.context(this).map(|_| self.listener)?,

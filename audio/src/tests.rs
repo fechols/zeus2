@@ -838,3 +838,17 @@ fn state_notifications_follow_actual_transitions_and_source_waits_share_onended(
     assert_eq!(events.iter().filter(|v| v.1 == [7, 9]).count(), 1);
     assert_eq!(events.len(), 4);
 }
+
+#[test]
+fn suspending_a_context_that_has_not_rendered_yet_is_a_transition() {
+    // No wait for the first render: the context still reads as suspended.
+    for commands in [&[1, 2, 0][..], &[1, 1, 2, 2, 0], &[2, 1, 0]] {
+        let rig = Rig::new();
+        let (e, c) = (&rig.engine, rig.context);
+        assert!(e.watch_state(0, c, 42, 4));
+        for &command in commands {
+            assert!(e.control(c as u32, command));
+        }
+        assert_eq!(e.shared.events.lock().unwrap().len(), 3, "{commands:?}");
+    }
+}
