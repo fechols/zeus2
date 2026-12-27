@@ -621,3 +621,461 @@ fn defined_memory_and_tables_share_the_host_allowance() -> Result<()> {
     assert_eq!(budget.left(), 4);
     Ok(())
 }
+
+/// Float comparisons that decide a branch or a `select`, float lanes of
+/// vectors, float constants and sign operations, and `br_table` through
+/// a table: each against what Rust computes.
+#[test]
+fn float_branches_selects_lanes_and_jump_tables() -> Result<()> {
+    let ops = ["eq", "ne", "lt", "gt", "le", "ge"];
+    let constants = [0.0f64, -0.0, 1.0, 0.5, -2.0, 31.0, 0.125, 0.1, 1e10, -1.9375];
+    let tables = [1usize, 3, 4, 5, 300];
+    let mut wat = String::from("(module (memory 1)\n");
+    wat += r#"(data (i32.const 16) "\01\02\03\04\05\06\07\08\09\0a\0b\0c\0d\0e\0f\10")"#;
+    for ty in ["f32", "f64"] {
+        for op in ops {
+            wat += &format!(
+                r#"(func (export "{ty}{op}") (param {ty} {ty}) (result i32)
+                  block local.get 0 local.get 1 {ty}.{op} br_if 0 i32.const 0 return end i32.const 1)
+                (func (export "{ty}{op}n") (param {ty} {ty}) (result i32)
+                  block local.get 0 local.get 1 {ty}.{op} i32.eqz br_if 0 i32.const 0 return end
+                  i32.const 1)
+                (func (export "{ty}{op}l") (param {ty} {ty} i32) (result i32) (local i32)
+                  loop
+                    block local.get 0 local.get 1 {ty}.{op} br_if 0
+                      local.get 3 i32.const 1 i32.add local.set 3 end
+                    block local.get 1 {ty}.const 1 {ty}.{op} i32.eqz br_if 0
+                      local.get 3 i32.const 100 i32.add local.set 3 end
+                    local.get 2 i32.const 1 i32.sub local.tee 2 br_if 0 end
+                  local.get 3)
+                (func (export "{ty}{op}s") (param {ty} {ty} {ty} {ty}) (result {ty})
+                  local.get 2 local.get 3 local.get 0 local.get 1 {ty}.{op} select)
+                (func (export "{ty}{op}z") (param {ty} {ty} {ty}) (result {ty})
+                  local.get 2 {ty}.const 0 local.get 0 local.get 1 {ty}.{op} select)
+                (func (export "{ty}{op}c") (param {ty} {ty} {ty}) (result {ty})
+                  local.get 2 {ty}.const 3 local.get 0 local.get 1 {ty}.{op} select)
+                (func (export "{ty}{op}sl") (param {ty} {ty} {ty} i32) (result {ty}) (local {ty} {ty})
+                  loop
+                    local.get 2 {ty}.const 0 local.get 0 local.get 1 {ty}.{op} select local.set 4
+                    local.get 4 local.get 2 local.get 1 local.get 0 {ty}.{op} select local.set 5
+                    local.get 3 i32.const 1 i32.sub local.tee 3 br_if 0 end
+                  local.get 4 local.get 5 {ty}.add)
+                "#
+            );
+        }
+        for (i, c) in constants.iter().enumerate() {
+            wat += &format!(
+                r#"(func (export "{ty}k{i}") (param {ty}) (result {ty}) local.get 0 {ty}.const {c:?} {ty}.add)
+                (func (export "{ty}r{i}") (result {ty}) {ty}.const {c:?})
+                "#
+            );
+        }
+        wat += &format!(
+            r#"(func (export "{ty}abs") (param {ty}) (result {ty}) local.get 0 {ty}.abs)
+            (func (export "{ty}neg") (param {ty}) (result {ty}) local.get 0 {ty}.neg)
+            (func (export "{ty}cs") (param {ty} {ty}) (result {ty}) local.get 0 local.get 1 {ty}.copysign)
+            (func (export "{ty}absl") (param {ty} i32) (result {ty}) (local {ty})
+              loop local.get 0 {ty}.neg {ty}.abs local.get 2 {ty}.add {ty}.neg local.set 2
+                local.get 1 i32.const 1 i32.sub local.tee 1 br_if 0 end local.get 2)
+            "#
+        );
+    }
+    for l in 0..4 {
+        wat += &format!(
+            r#"(func (export "x{l}") (param v128) (result f32) local.get 0 f32x4.extract_lane {l})
+            (func (export "xl{l}") (param v128 i32) (result f32) (local f32)
+              loop local.get 0 f32x4.extract_lane {l} local.get 2 f32.add local.set 2
+                local.get 1 i32.const 1 i32.sub local.tee 1 br_if 0 end local.get 2)
+            (func (export "xa{l}") (param v128 v128) (result f32)
+              local.get 0 local.get 1 f32x4.add f32x4.extract_lane {l}
+              local.get 0 f32x4.extract_lane {l} f32.sub)
+            (func (export "r{l}") (param v128 f32) (result v128)
+              local.get 0 local.get 1 f32x4.replace_lane {l})
+            (func (export "rk{l}") (param v128) (result v128)
+              local.get 0 f32.const 2.5 f32x4.replace_lane {l})
+            (func (export "rm{l}") (param v128 f32) (result v128)
+              local.get 0 local.get 1 local.get 1 f32.mul f32x4.replace_lane {l})
+            "#
+        );
+    }
+    for l in 0..2 {
+        wat += &format!(
+            r#"(func (export "y{l}") (param v128) (result f64) local.get 0 f64x2.extract_lane {l})
+            (func (export "ya{l}") (param v128 v128) (result f64)
+              local.get 0 local.get 1 f64x2.add f64x2.extract_lane {l}
+              local.get 0 f64x2.extract_lane {l} f64.sub)
+            (func (export "q{l}") (param v128 f64) (result v128)
+              local.get 0 local.get 1 f64x2.replace_lane {l})
+            (func (export "qm{l}") (param v128 f64) (result v128)
+              local.get 0 local.get 1 local.get 1 f64.mul f64x2.replace_lane {l})
+            "#
+        );
+    }
+    wat += r#"(func (export "sp") (param f32) (result v128) local.get 0 f32x4.splat)
+        (func (export "spm") (param f32) (result v128) local.get 0 local.get 0 f32.add f32x4.splat)
+        (func (export "dp") (param f64) (result v128) local.get 0 f64x2.splat)
+        (func (export "dpm") (param f64) (result v128) local.get 0 local.get 0 f64.add f64x2.splat)
+        (func (export "st8") (param i32 i32) (result i32)
+          local.get 0 i32.const 1 i32.add local.get 1 i32.store8
+          local.get 0 i32.const 1 i32.add i32.load8_u
+          local.get 0 i32.load8_u i32.const 8 i32.shl i32.or)
+        (func (export "st8p") (param i32 i32) (result i32)
+          local.get 0 local.get 1 i32.store8 local.get 0 i32.load8_u)
+        (func (export "st8l") (param i32 i32 i32) (result i32)
+          loop local.get 0 local.get 2 i32.add local.get 1 local.get 2 i32.add i32.store8
+            local.get 2 i32.const 1 i32.sub local.tee 2 br_if 0 end
+          local.get 0 i32.load offset=1)
+        (func (export "f32p") (param f32 f32 i32) (result f32)
+          local.get 0 local.get 1 local.get 2 select)
+        (func (export "f32pc") (param f32 i32) (result f32)
+          local.get 0 f32.const 3 local.get 1 select f32.const 0 local.get 0 local.get 1 select f32.add)
+        (func (export "f32pl") (param f32 f32 i32 i32) (result f32) (local f32)
+          loop
+            local.get 0 local.get 1 f32.add local.get 4 local.get 3 local.get 2 i32.and select local.set 4
+            local.get 4 local.get 1 local.get 3 i32.const 1 i32.and select local.set 0
+            local.get 3 i32.const 1 i32.sub local.tee 3 br_if 0 end
+          local.get 0 local.get 4 f32.add)
+        (func (export "f64p") (param f64 f64 i32) (result f64)
+          local.get 0 local.get 1 local.get 2 select)
+        (func (export "f64pc") (param f64 i32) (result f64)
+          local.get 0 f64.const 3 local.get 1 select f64.const 0 local.get 0 local.get 1 select f64.add)
+        (func (export "f64pl") (param f64 f64 i32 i32) (result f64) (local f64)
+          loop
+            local.get 0 local.get 1 f64.add local.get 4 local.get 3 local.get 2 i32.and select local.set 4
+            local.get 4 local.get 1 local.get 3 i32.const 1 i32.and select local.set 0
+            local.get 3 i32.const 1 i32.sub local.tee 3 br_if 0 end
+          local.get 0 local.get 4 f64.add)
+        (func (export "f32w") (param f32 f32 i32) (result f32)
+          loop local.get 0 local.get 1 local.get 0 local.get 1 f32.add local.tee 0
+            f32.mul f32.sub local.set 1
+            local.get 2 i32.const 1 i32.sub local.tee 2 br_if 0 end
+          local.get 0 local.get 1 f32.add)
+        (func (export "f64w") (param f64 f64 i32) (result f64)
+          loop local.get 0 local.get 1 local.get 0 local.get 1 f64.add local.tee 0
+            f64.mul f64.sub local.set 1
+            local.get 2 i32.const 1 i32.sub local.tee 2 br_if 0 end
+          local.get 0 local.get 1 f64.add)
+        (func (export "i32w") (param i32 i32 i32) (result i32)
+          loop local.get 0 local.get 1 local.get 0 local.get 1 i32.add local.tee 0
+            i32.mul i32.sub local.set 1
+            local.get 2 i32.const 1 i32.sub local.tee 2 br_if 0 end
+          local.get 0 local.get 1 i32.add)
+        (func (export "i64w") (param i64 i64 i32) (result i64)
+          loop local.get 0 local.get 1 local.get 0 local.get 1 i64.add local.tee 0
+            i64.mul i64.sub local.set 1
+            local.get 2 i32.const 1 i32.sub local.tee 2 br_if 0 end
+          local.get 0 local.get 1 i64.add)
+        (func (export "f32u") (param f32 f32 i32) (result f32)
+          local.get 0 local.get 1 local.get 0 local.get 1 f32.add local.tee 0
+            f32.mul f32.sub local.set 1
+          local.get 0 local.get 1 f32.add)
+        (func (export "i64u") (param i64 i64 i32) (result i64)
+          local.get 0 local.get 1 local.get 0 local.get 1 i64.add local.tee 0
+            i64.mul i64.sub local.set 1
+          local.get 0 local.get 1 i64.add)
+        (func (export "vw") (param v128 v128 i32) (result v128)
+          loop local.get 0 local.get 1 local.get 0 local.get 1 f32x4.add local.tee 0
+            f32x4.mul f32x4.sub local.set 1
+            local.get 2 i32.const 1 i32.sub local.tee 2 br_if 0 end
+          local.get 0 local.get 1 f32x4.add)
+        (func (export "z32") (param i32) (result v128) local.get 0 v128.load32_zero)
+        (func (export "z64") (param i32) (result v128) local.get 0 v128.load64_zero offset=4)
+        "#;
+    for n in tables {
+        let blocks = |result: &str| {
+            (0..n).rev().fold(String::new(), |s, i| s + &format!("block $b{i} {result} "))
+        };
+        let names = (0..n).fold(String::new(), |s, i| s + &format!("$b{i} "));
+        let plain = (0..n).fold(String::new(), |s, i| s + &format!("end i32.const {} return ", 1000 + i));
+        let added =
+            (0..n).fold(String::new(), |s, i| s + &format!("end i32.const {} i32.add return ", 1000 + i));
+        wat += &format!(
+            r#"(func (export "t{n}") (param i32) (result i32)
+              block $d {} local.get 0 br_table {names} $d {plain} end i32.const -1)
+            (func (export "a{n}") (param i32) (result i32)
+              block $d (result i32) {} i32.const 99 i32.const 7 local.get 0 br_table {names} $d
+              {added} end i32.const 5000 i32.add)
+            "#,
+            blocks(""),
+            blocks("(result i32)"),
+        );
+    }
+    wat += ")";
+    let mut i = instance(&wat)?;
+    let holds = |op: &str, a: f64, b: f64| match op {
+        "eq" => a == b,
+        "ne" => a != b,
+        "lt" => a < b,
+        "gt" => a > b,
+        "le" => a <= b,
+        _ => a >= b,
+    };
+    let values = [1., 2., -0., 0., f64::NAN, f64::INFINITY, -3.5];
+    for op in ops {
+        for a in values {
+            for b in values {
+                let yes = holds(op, a, b);
+                let looped = 5 * (!yes as i32 + 100 * holds(op, b, 1.) as i32);
+                let first = if yes { 7. } else { 0. };
+                let both = first + if holds(op, b, a) { first } else { 7. };
+                let (x, y) = (a as f32, b as f32);
+                let at = format!("{op} of {a} and {b}");
+                assert_eq!(i.call::<_, i32>(&format!("f64{op}"), (a, b))?, yes as i32, "{at}");
+                assert_eq!(i.call::<_, i32>(&format!("f32{op}"), (x, y))?, yes as i32, "{at}");
+                assert_eq!(i.call::<_, i32>(&format!("f64{op}n"), (a, b))?, !yes as i32, "{at}");
+                assert_eq!(i.call::<_, i32>(&format!("f32{op}n"), (x, y))?, !yes as i32, "{at}");
+                assert_eq!(i.call::<_, i32>(&format!("f64{op}l"), (a, b, 5))?, looped, "{at}");
+                assert_eq!(i.call::<_, i32>(&format!("f32{op}l"), (x, y, 5))?, looped, "{at}");
+                assert_eq!(
+                    i.call::<_, f64>(&format!("f64{op}s"), (a, b, 7f64, 9f64))?,
+                    if yes { 7. } else { 9. },
+                    "{at}"
+                );
+                assert_eq!(
+                    i.call::<_, f32>(&format!("f32{op}s"), (x, y, 7f32, 9f32))?,
+                    if yes { 7. } else { 9. },
+                    "{at}"
+                );
+                assert_eq!(i.call::<_, f64>(&format!("f64{op}z"), (a, b, 7f64))?, if yes { 7. } else { 0. }, "{at}");
+                assert_eq!(i.call::<_, f32>(&format!("f32{op}z"), (x, y, 7f32))?, if yes { 7. } else { 0. }, "{at}");
+                assert_eq!(i.call::<_, f64>(&format!("f64{op}c"), (a, b, 7f64))?, if yes { 7. } else { 3. }, "{at}");
+                assert_eq!(i.call::<_, f32>(&format!("f32{op}c"), (x, y, 7f32))?, if yes { 7. } else { 3. }, "{at}");
+                assert_eq!(i.call::<_, f64>(&format!("f64{op}sl"), (a, b, 7f64, 3))?, both, "{at}");
+                assert_eq!(i.call::<_, f32>(&format!("f32{op}sl"), (x, y, 7f32, 3))?, both as f32, "{at}");
+            }
+        }
+    }
+    for (n, c) in constants.into_iter().enumerate() {
+        assert_eq!(i.call::<_, f64>(&format!("f64r{n}"), ())?.to_bits(), c.to_bits());
+        assert_eq!(i.call::<_, f32>(&format!("f32r{n}"), ())?.to_bits(), (c as f32).to_bits());
+        assert_eq!(i.call::<_, f64>(&format!("f64k{n}"), 1.25f64)?, 1.25 + c);
+        assert_eq!(i.call::<_, f32>(&format!("f32k{n}"), 1.25f32)?, 1.25 + c as f32);
+    }
+    let odd = f64::from_bits(0xfff8_0000_0000_1234);
+    let odd32 = f32::from_bits(0xffc0_1234);
+    for a in values.into_iter().chain([odd]) {
+        assert_eq!(i.call::<_, f64>("f64abs", a)?.to_bits(), a.abs().to_bits());
+        assert_eq!(i.call::<_, f64>("f64neg", a)?.to_bits(), (-a).to_bits());
+        for b in values.into_iter().chain([odd]) {
+            assert_eq!(i.call::<_, f64>("f64cs", (a, b))?.to_bits(), a.copysign(b).to_bits());
+        }
+    }
+    for a in values.into_iter().map(|v| v as f32).chain([odd32]) {
+        assert_eq!(i.call::<_, f32>("f32abs", a)?.to_bits(), a.abs().to_bits());
+        assert_eq!(i.call::<_, f32>("f32neg", a)?.to_bits(), (-a).to_bits());
+        for b in values.into_iter().map(|v| v as f32).chain([odd32]) {
+            assert_eq!(i.call::<_, f32>("f32cs", (a, b))?.to_bits(), a.copysign(b).to_bits());
+        }
+    }
+    assert_eq!(i.call::<_, f64>("f64absl", (-3.5f64, 3))?, -3.5);
+    assert_eq!(i.call::<_, f32>("f32absl", (2f32, 4))?, 0.);
+    let lanes = [1.5f32, -2.25, 1e10, f32::from_bits(0x7fc0_0042)];
+    let vector = lanes.iter().rev().fold(0u128, |v, l| v << 32 | l.to_bits() as u128);
+    let doubles = [-7.125f64, f64::from_bits(0x7ff8_0000_0000_0099)];
+    let wide = (doubles[1].to_bits() as u128) << 64 | doubles[0].to_bits() as u128;
+    let ones = [1f32; 4].iter().fold(0u128, |v, l| v << 32 | l.to_bits() as u128);
+    let halves = (0.5f64.to_bits() as u128) << 64 | 0.5f64.to_bits() as u128;
+    for (l, lane) in lanes.into_iter().enumerate() {
+        let put = |v: f32| vector & !(0xffff_ffffu128 << (32 * l)) | (v.to_bits() as u128) << (32 * l);
+        assert_eq!(i.call::<_, f32>(&format!("x{l}"), vector)?.to_bits(), lane.to_bits());
+        if l < 3 {
+            assert_eq!(i.call::<_, f32>(&format!("xl{l}"), (vector, 2))?, lane + lane);
+            assert_eq!(i.call::<_, f32>(&format!("xa{l}"), (vector, ones))?, (lane + 1.) - lane);
+        }
+        assert_eq!(i.call::<_, u128>(&format!("r{l}"), (vector, 6.5f32))?, put(6.5));
+        assert_eq!(i.call::<_, u128>(&format!("rk{l}"), vector)?, put(2.5));
+        assert_eq!(i.call::<_, u128>(&format!("rm{l}"), (vector, 3f32))?, put(9.));
+    }
+    for (l, lane) in doubles.into_iter().enumerate() {
+        let put = |v: f64| {
+            if l == 0 {
+                wide >> 64 << 64 | v.to_bits() as u128
+            } else {
+                wide & u64::MAX as u128 | (v.to_bits() as u128) << 64
+            }
+        };
+        assert_eq!(i.call::<_, f64>(&format!("y{l}"), wide)?.to_bits(), lane.to_bits());
+        if l == 0 {
+            assert_eq!(i.call::<_, f64>(&format!("ya{l}"), (wide, halves))?, (lane + 0.5) - lane);
+        }
+        assert_eq!(i.call::<_, u128>(&format!("q{l}"), (wide, 6.5f64))?, put(6.5));
+        assert_eq!(i.call::<_, u128>(&format!("qm{l}"), (wide, 3f64))?, put(9.));
+    }
+    let four = |v: f32| (0..4).fold(0u128, |a, _| a << 32 | v.to_bits() as u128);
+    let two = |v: f64| (v.to_bits() as u128) << 64 | v.to_bits() as u128;
+    assert_eq!(i.call::<_, u128>("sp", 1.5f32)?, four(1.5));
+    assert_eq!(i.call::<_, u128>("spm", 1.5f32)?, four(3.));
+    assert_eq!(i.call::<_, u128>("dp", -1.5f64)?, two(-1.5));
+    assert_eq!(i.call::<_, u128>("dpm", -1.5f64)?, two(-3.));
+    // A local that is set while its old value still waits to be used.
+    let mut model = (1.5f64, 0.25f64);
+    let mut whole = (7i64, 3i64);
+    for _ in 0..3 {
+        let old = model.0;
+        model.0 += model.1;
+        model.1 = old - model.1 * model.0;
+        let old = whole.0;
+        whole.0 += whole.1;
+        whole.1 = old - whole.1 * whole.0;
+    }
+    assert_eq!(i.call::<_, f64>("f64w", (1.5f64, 0.25f64, 3))?, model.0 + model.1);
+    // A float `select` on an integer condition.
+    for cond in [0, 1, -1, 256] {
+        let pick = |a: f64, b: f64| if cond != 0 { a } else { b };
+        assert_eq!(i.call::<_, f64>("f64p", (1.5f64, -2f64, cond))?, pick(1.5, -2.));
+        assert_eq!(i.call::<_, f32>("f32p", (1.5f32, -2f32, cond))?, pick(1.5, -2.) as f32);
+        assert_eq!(i.call::<_, f64>("f64pc", (1.5f64, cond))?, pick(1.5, 3.) + pick(0., 1.5));
+        assert_eq!(i.call::<_, f32>("f32pc", (1.5f32, cond))?, (pick(1.5, 3.) + pick(0., 1.5)) as f32);
+        let (mut a, b, mut kept) = (1.5f64, 0.25f64, 0f64);
+        for n in (1..=5).rev() {
+            kept = if n & cond != 0 { a + b } else { kept };
+            a = if n & 1 != 0 { kept } else { b };
+        }
+        assert_eq!(i.call::<_, f64>("f64pl", (1.5f64, 0.25f64, cond, 5))?, a + kept);
+        assert_eq!(i.call::<_, f32>("f32pl", (1.5f32, 0.25f32, cond, 5))?, (a + kept) as f32);
+    }
+    assert_eq!(i.call::<_, f32>("f32w", (1.5f32, 0.25f32, 3))?, (model.0 + model.1) as f32);
+    assert_eq!(i.call::<_, i64>("i64w", (7i64, 3i64, 3))?, whole.0 + whole.1);
+    assert_eq!(i.call::<_, i32>("i32w", (7, 3, 3))?, (whole.0 + whole.1) as i32);
+    assert_eq!(i.call::<_, f32>("f32u", (1.5f32, 0.25f32, 0))?, 1.75 + (1.5 - 0.25 * 1.75));
+    assert_eq!(i.call::<_, i64>("i64u", (7i64, 3i64, 0))?, 10 + (7 - 3 * 10));
+    assert_eq!(i.call::<_, u128>("vw", (four(1.5), four(0.25), 3))?, four((model.0 + model.1) as f32));
+    // (A byte stored at an address just computed, from the frame.)
+    assert_eq!(i.call::<_, i32>("st8", (200, 0x5a))?, 0x5a);
+    assert_eq!(i.call::<_, i32>("st8p", (400, 0x77))?, 0x77);
+    assert_eq!(i.call::<_, i32>("st8l", (300, 0x10, 4))?, 0x1413_1211);
+    assert_eq!(i.call::<_, u128>("z32", 17)?, 0x0504_0302);
+    assert_eq!(i.call::<_, u128>("z64", 13)?, 0x0908_0706_0504_0302);
+    for n in tables {
+        for index in [0, 1, 2, 3, 4, 5, 150, 298, 299, 300, 301, 1 << 20, -1, i32::MIN] {
+            let hit = (index as u32 as usize) < n;
+            assert_eq!(
+                i.call::<_, i32>(&format!("t{n}"), index)?,
+                if hit { 1000 + index } else { -1 },
+                "table of {n} at {index}"
+            );
+            assert_eq!(
+                i.call::<_, i32>(&format!("a{n}"), index)?,
+                7 + if hit { 1000 + index } else { 5000 },
+                "table of {n} with a value at {index}"
+            );
+        }
+    }
+    Ok(())
+}
+
+/// On Windows a function keeps rsi and its float locals' registers
+/// (xmm6 and up) for its caller, and says where in records the system
+/// reads to walk the stack: a walk from a host call under two such
+/// functions gets back to this test's own callers, and floats held
+/// across calls, a caught panic among them, come back as they were.
+#[cfg(windows)]
+#[test]
+fn a_stack_walk_passes_functions_that_save_float_registers() -> Result<()> {
+    use std::sync::{Arc, Mutex};
+    use windows_sys::Win32::System::Diagnostics::Debug::{
+        CONTEXT, RtlCaptureContext, RtlLookupFunctionEntry, RtlVirtualUnwind,
+    };
+    // Each frame's address, as the system's unwinder finds them from the
+    // records of each function. (`RtlCaptureStackBackTrace` does not read
+    // those of generated code.)
+    #[inline(never)]
+    fn walk() -> Vec<usize> {
+        let mut frames = Vec::new();
+        // SAFETY: the context is this thread's own, and a frame with no
+        // record is taken for a leaf, whose return address is on top of
+        // the stack: a wrong step only reads further up this stack.
+        unsafe {
+            // (The system saves vector registers into it with aligned
+            // stores, which the type's own alignment does not promise.)
+            #[repr(align(16))]
+            struct Aligned(CONTEXT);
+            let mut aligned: Aligned = std::mem::zeroed();
+            let context = &mut aligned.0;
+            RtlCaptureContext(context);
+            while context.Rip != 0 && frames.len() < 62 {
+                frames.push(context.Rip as usize);
+                let mut base = 0;
+                let entry = RtlLookupFunctionEntry(context.Rip, &mut base, std::ptr::null_mut());
+                if entry.is_null() {
+                    context.Rip = *(context.Rsp as *const u64);
+                    context.Rsp += 8
+                } else {
+                    let (mut data, mut frame) = (std::ptr::null_mut(), 0);
+                    RtlVirtualUnwind(
+                        0,
+                        base,
+                        context.Rip,
+                        entry,
+                        context,
+                        &mut data,
+                        &mut frame,
+                        std::ptr::null_mut(),
+                    );
+                }
+            }
+        }
+        frames
+    }
+    let wasm = wat::parse_str(
+        r#"(module
+      (import "env" "walk" (func $walk))
+      (func $inner (param f64 f32 i32) (result f64) (local f64 f32 f64 f64 v128)
+        loop
+          local.get 0 local.get 3 f64.add local.set 3
+          local.get 1 local.get 4 f32.add local.set 4
+          local.get 3 local.get 5 f64.mul local.get 0 f64.add local.set 5
+          local.get 5 local.get 6 f64.sub local.set 6
+          local.get 7 local.get 4 f32x4.splat f32x4.add local.set 7
+          call $walk
+          local.get 2 i32.const 1 i32.sub local.tee 2 br_if 0 end
+        local.get 3 local.get 4 f64.promote_f32 f64.add local.get 5 f64.add local.get 6 f64.add
+        local.get 7 f32x4.extract_lane 3 f64.promote_f32 f64.add)
+      (func (export "outer") (param f64 f64 i32) (result f64) (local f64 f64)
+        loop
+          local.get 0 local.get 3 f64.add local.set 3
+          local.get 1 local.get 4 f64.add local.set 4
+          local.get 3 f32.const 0.5 i32.const 2 call $inner local.get 4 f64.add local.set 4
+          local.get 2 i32.const 1 i32.sub local.tee 2 br_if 0 end
+        local.get 3 local.get 4 f64.add local.get 0 f64.add local.get 1 f64.add))"#,
+    )?;
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let host = seen.clone();
+    let mut l = Linker::<()>::new();
+    l.func_wrap("env", "walk", move |_, (): ()| {
+        host.lock().unwrap().push(walk());
+        let caught = std::panic::catch_unwind(|| std::panic::resume_unwind(Box::new(1)));
+        assert!(caught.is_err());
+        Ok(())
+    });
+    let mut i = l.instantiate(&engine().compile(&wasm)?, ())?;
+    let here = walk();
+    let got = i.call::<_, f64>("outer", (1.5f64, 0.25f64, 3))?;
+    let inner = |x: f64| {
+        let (mut a, mut b, mut c, mut d, mut v) = (0f64, 0f32, 0f64, 0f64, 0f32);
+        for _ in 0..2 {
+            a += x;
+            b += 0.5;
+            c = a * c + x;
+            d = c - d;
+            v += b;
+        }
+        a + b as f64 + c + d + v as f64
+    };
+    let (mut a, mut b) = (0f64, 0f64);
+    for _ in 0..3 {
+        a += 1.5;
+        b += 0.25;
+        b += inner(a);
+    }
+    assert_eq!(got, a + b + 1.5 + 0.25);
+    // (`here` is this walk's own frame, then this test's, then its callers'.)
+    let callers = &here[2..];
+    assert!(callers.len() >= 2, "{here:x?}");
+    let seen = seen.lock().unwrap();
+    assert_eq!(seen.len(), 6);
+    for frames in seen.iter() {
+        assert!(frames.ends_with(callers), "{frames:x?} does not end with {callers:x?}");
+    }
+    Ok(())
+}

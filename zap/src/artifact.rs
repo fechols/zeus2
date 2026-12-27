@@ -118,14 +118,21 @@ impl Module {
     /// Linux native frame metadata for sampled stacks. Like the Windows
     /// unwind table, check Code::begin's exact register saves. Each pair
     /// adds 16 bytes above the 32-byte frame including the return address.
+    /// On AArch64 the pairs of d8..d15 follow those of x21..x28.
     #[cfg(target_os = "linux")]
     pub fn saved_pairs(&self, index: u32) -> Option<usize> {
         let bytes = self.native_code().get(self.code_range(index)?)?;
+        let mut floats = None;
         for n in 0..=8 {
             let word = u32::from_le_bytes(bytes.get(n * 4..n * 4 + 4)?.try_into().ok()?);
             if cfg!(target_arch = "aarch64") {
                 if word == 0xa9be53f3 { return Some(n); }
-                if word != 0xa9bf5bf5 + n as u32 * 0x802 { break; }
+                if floats.is_none() && word == 0x6dbf27e8 { floats = Some(n) }
+                let expected = match floats {
+                    Some(first) => 0x6dbf27e8 + (n - first) as u32 * 0x802,
+                    None => 0xa9bf5bf5 + n as u32 * 0x802,
+                };
+                if word != expected || n - floats.unwrap_or(0) >= 4 { break; }
             } else {
                 if bytes[n*4..].starts_with(&[0x53,0x55,0x48,0x83,0xec,8]) { return Some(n); }
                 if word != 0x55415441 + n as u32 * 0x02000200 { break; }

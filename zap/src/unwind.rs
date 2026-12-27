@@ -1,32 +1,42 @@
 //! Windows x64 unwind records for Code::begin. Each function pushes
-//! zero, one or two pairs from r12..r15, then rbx, rbp and 40 bytes
-//! for shadow space and the caller's module offset.
-const STRIDE: usize = 20;
-pub const SIZE: usize = 3 * STRIDE;
+//! zero, one or two pairs from r12..r15, then rbx, rbp and rsi, and takes
+//! 48 bytes for shadow space and the caller's module offset. One that
+//! keeps float locals in xmm6 and up takes 16 more for each, and saves
+//! them above the first 48.
+const STRIDE: usize = 64;
+/// A function saves at most xmm6..xmm15.
+const XMMS: usize = 10;
+pub const SIZE: usize = 3 * (XMMS + 1) * STRIDE;
 
+/// One record for each count of pairs and of XMM registers, in that order.
 pub fn templates() -> [u8; SIZE] {
     let mut bytes = [0; SIZE];
-    for (pairs, info) in bytes.chunks_mut(STRIDE).enumerate() {
+    for (n, info) in bytes.chunks_mut(STRIDE).enumerate() {
+        let (pairs, xmms) = (n / (XMMS + 1), (n % (XMMS + 1)) as u8);
         let pushes = 2 * pairs as u8;
-        let end = 2 * pushes + 6;
-        // UNWIND_INFO version 1, no handlers, no frame register. The
-        // instructions are recorded in reverse order by ending offset.
-        info[..10].copy_from_slice(&[
-            1,
-            end,
-            3 + pushes,
-            0,
-            end,
-            0x42,
-            end - 4,
-            0x50,
-            end - 5,
-            0x30,
-        ]);
-        for (i, r) in (0..pushes).rev().enumerate() {
-            info[10 + 2 * i] = 2 * (r + 1);
-            info[11 + 2 * i] = (12 + r) << 4;
+        // Where the push of rsi ends, then `sub rsp` (four bytes, or seven
+        // with a 32-bit size), then each nine-byte movaps.
+        let pushed = 2 * pushes + 3;
+        let taken = pushed + if xmms == 0 { 4 } else { 7 };
+        // The instructions in reverse order, each by the offset it ends at.
+        let mut codes = Vec::new();
+        for i in (0..xmms).rev() {
+            // UWOP_SAVE_XMM128, and the offset from rsp in units of 16.
+            codes.extend([taken + 9 * (i + 1), 0x08 | (6 + i) << 4, 3 + i, 0])
         }
+        if xmms == 0 {
+            codes.extend([taken, 0x52])
+        } else {
+            // UWOP_ALLOC_LARGE, and the size in units of 8.
+            codes.extend([taken, 0x01, 6 + 2 * xmms, 0])
+        }
+        codes.extend([pushed, 0x60, pushed - 1, 0x50, pushed - 2, 0x30]);
+        for r in (0..pushes).rev() {
+            codes.extend([2 * (r + 1), (12 + r) << 4])
+        }
+        // UNWIND_INFO version 1, no handlers, no frame register.
+        info[..4].copy_from_slice(&[1, taken + 9 * xmms, (codes.len() / 2) as u8, 0]);
+        info[4..4 + codes.len()].copy_from_slice(&codes);
     }
     bytes
 }
@@ -36,7 +46,7 @@ pub use windows::Table;
 
 #[cfg(all(windows, target_arch = "x86_64"))]
 mod windows {
-    use super::STRIDE;
+    use super::{STRIDE, XMMS};
     use anyhow::{Result, ensure};
     use windows_sys::Win32::System::Diagnostics::Debug::{
         IMAGE_RUNTIME_FUNCTION_ENTRY as Entry, RtlAddFunctionTable, RtlDeleteFunctionTable,
@@ -59,16 +69,27 @@ mod windows {
                 } else {
                     0
                 };
-                ensure!(
-                    bytes[pairs * 4..].starts_with(&[0x53, 0x55, 0x48, 0x83, 0xec, 40]),
-                    "unknown x64 prologue"
-                );
+                let rest = &bytes[pairs * 4..];
+                let xmms = if rest.starts_with(&[0x53, 0x55, 0x56, 0x48, 0x83, 0xec, 48]) {
+                    0
+                } else {
+                    // sub rsp,48+16n with a 32-bit size: n registers saved.
+                    let size = rest
+                        .strip_prefix(&[0x53, 0x55, 0x56, 0x48, 0x81, 0xec])
+                        .and_then(|b| b.first_chunk::<4>())
+                        .map_or(0, |b| u32::from_le_bytes(*b) as usize);
+                    ensure!(
+                        (64..=48 + 16 * XMMS).contains(&size) && size.is_multiple_of(16),
+                        "unknown x64 prologue"
+                    );
+                    (size - 48) / 16
+                };
                 let mut e = Entry {
                     BeginAddress: start,
                     EndAddress: end,
                     ..Default::default()
                 };
-                e.Anonymous.UnwindInfoAddress = (base + pairs * STRIDE) as u32;
+                e.Anonymous.UnwindInfoAddress = (base + (pairs * (XMMS + 1) + xmms) * STRIDE) as u32;
                 entries.push(e);
             }
             // SAFETY: the sorted table and the mapped templates stay at

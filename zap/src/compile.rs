@@ -20,6 +20,8 @@ pub(crate) struct Batch {
 struct Block {
     base: u32,
     args: u32,
+    /// Bit `i` is set if argument `i` is a v128 (see `vectors`).
+    vectors: u64,
     target: Label,
     end: Label,
     otherwise: Option<Label>,
@@ -34,6 +36,8 @@ struct Translator<'a> {
     blocks: Vec<Block>,
     // Delayed constants and local reads, ordered by virtual stack slot.
     pending: Vec<(u32, Arg)>,
+    // Whether each local of the function at hand is a v128.
+    vector_locals: Vec<bool>,
     validation: FuncValidatorAllocations,
     reader: OperatorsReaderAllocations,
 }
@@ -65,6 +69,7 @@ impl Batch {
             lines: vec![],
             blocks: vec![],
             pending: vec![],
+            vector_locals: vec![],
             validation: Default::default(),
             reader: Default::default(),
         };
@@ -95,15 +100,125 @@ impl Translator<'_> {
             self.c.vstore(0, s);
             self.pending.pop();
         }
-        for (s, src) in self.pending.drain(..) {
-            if let Arg::Fp(r) = src {
-                self.c.vstore(r, s)
-            } else if let Arg::Slot(i) = src {
-                self.c.copy(i, s)
-            } else {
-                self.c.load(0, src);
-                self.c.store(s)
+        let last = self.pending.len().wrapping_sub(1);
+        let x64 = self.c.target != Target::Aarch64Linux;
+        for (n, (s, src)) in self.pending.drain(..).enumerate() {
+            match src {
+                Arg::Fp(r) => {
+                    self.c.vstore(r, s);
+                    // (As `release` does.)
+                    if x64 && (2..6).contains(&r) && self.c.vectors[r as usize - 2] == s {
+                        self.c.vectors[r as usize - 2] = u32::MAX
+                    }
+                }
+                // (Only a local's slot is ever pending.)
+                Arg::Slot(i) => self.c.copy(i, s, self.vector_locals.get(i as usize).is_none_or(|&v| v)),
+                Arg::Reg(r) if n != last => self.c.save(r, s),
+                // The last one goes through the result register, where
+                // the branch that often follows looks for its condition.
+                _ => {
+                    self.c.load(0, src);
+                    self.c.store(s)
+                }
             }
+        }
+    }
+    /// The value waiting at `p` of `pending` reads a local that is about
+    /// to change: it is copied to a scratch register, where it waits as a
+    /// result does. False if no register is free for it.
+    fn detach(&mut self, p: usize, float: bool) -> bool {
+        let (slot, src) = self.pending[p];
+        if float {
+            let reg = if self.c.target == Target::Aarch64Linux {
+                // (The register that a result made at this depth gets:
+                // see `vector_destination`.)
+                if p >= 8 || self.config.debug || self.config.metered {
+                    return false;
+                }
+                24 + p as u8
+            } else {
+                let Some(reg) = self.xmm() else { return false };
+                reg
+            };
+            match src {
+                // (A scalar in the frame is read as wide as it was written.)
+                Arg::Slot(i) if !self.vector_locals.get(i as usize).is_none_or(|&v| v) => {
+                    self.c.fload(reg, src)
+                }
+                _ => self.c.vload(reg, src),
+            }
+            self.claim(reg, slot);
+            self.pending[p] = (slot, Arg::Fp(reg))
+        } else {
+            let Some(reg) = self.destination(None) else { return false };
+            self.c.cache(reg, src);
+            self.pending[p] = (slot, Arg::Reg(reg))
+        }
+        true
+    }
+    /// A result that was in one of x64's scratch vector registers has been
+    /// used or written to its slot: the register is free.
+    fn release(&mut self, r: u8, slot: u32) {
+        if self.c.target != Target::Aarch64Linux
+            && (2..6).contains(&r)
+            && self.c.vectors[r as usize - 2] == slot
+        {
+            self.c.vectors[r as usize - 2] = u32::MAX
+        }
+    }
+    /// A free vector register for a result on x64: one of XMM2..5 that
+    /// holds no local. `Code::vectors` says which slot each one's value
+    /// belongs to, so a lowering that needs the register saves it there.
+    fn xmm(&self) -> Option<u8> {
+        if self.c.target == Target::Aarch64Linux
+            || self.config.debug
+            || self.config.metered
+            || self.pending.len() > 12
+        {
+            return None;
+        }
+        (0..4).find(|&i| self.c.vectors[i] == u32::MAX).map(|i| i as u8 + 2)
+    }
+    /// The register an integer result goes to in place of its slot: that
+    /// of the local the next instruction sets, given as `assigned`, unless
+    /// a value still to be used is in it, or else a free scratch register.
+    fn destination(&self, assigned: Option<u8>) -> Option<u8> {
+        if self.config.debug || self.config.metered || self.pending.len() > 12 {
+            return None;
+        }
+        let used = self.pending.iter().fold(0u32, |m, &(_, a)| match a {
+            Arg::Reg(r) => m | 1 << r,
+            _ => m,
+        });
+        if let Some(r) = assigned
+            && used >> r & 1 == 0
+        {
+            return Some(r);
+        }
+        self.c.temps().find(|r| used >> r & 1 == 0)
+    }
+    /// After an instruction that was offered `dest` for its result.
+    fn kept(&mut self, slot: u32, dest: Option<u8>) {
+        if self.c.placed()
+            && let Some(r) = dest
+        {
+            self.pending.push((slot, Arg::Reg(r)))
+        }
+    }
+    /// After a float result that `Code::numeric` was offered `dest` for.
+    fn float_kept(&mut self, slot: u32, dest: Option<u8>) {
+        if self.c.fdest.take().is_none()
+            && let Some(r) = dest
+        {
+            self.claim(r, slot);
+            self.pending.push((slot, Arg::Fp(r)))
+        }
+    }
+    /// A result goes to vector register `r`: if that is one of x64's
+    /// scratch ones, it holds the value of `slot` from here on.
+    fn claim(&mut self, r: u8, slot: u32) {
+        if self.c.target != Target::Aarch64Linux && (2..6).contains(&r) {
+            self.c.vectors[r as usize - 2] = slot
         }
     }
     fn operand(&mut self, slot: u32, top: bool) -> Arg {
@@ -111,6 +226,9 @@ impl Translator<'_> {
             && i == slot
         {
             self.pending.pop();
+            if let Arg::Fp(r) = v {
+                self.release(r, slot)
+            }
             return v;
         }
         if top && self.c.top == Some(slot) {
@@ -129,9 +247,26 @@ impl Translator<'_> {
             0
         }
     }
+    /// As `vector_destination`, for a float: the register of the local
+    /// that the next instruction sets, if a call keeps that register and
+    /// no value still to be used is in it. On x64 otherwise a free scratch
+    /// register, or the copy scratch register for a local in the frame.
+    fn float_destination(&self, assignment: bool, assigned: Option<u8>) -> u8 {
+        match assigned {
+            Some(r) if !self.pending.iter().any(|&(_, a)| matches!(a, Arg::Fp(x) if x == r)) => r,
+            _ if self.c.target == Target::Aarch64Linux => self.vector_destination(assignment),
+            _ if assignment => 0,
+            _ => self.xmm().unwrap_or(0),
+        }
+    }
     fn vector_result(&mut self, s: u32, assignment: bool, reg: u8) {
         if assignment || reg != 0 {
+            self.claim(reg, s);
             self.pending.push((s, Arg::Fp(reg)))
+        } else if let Some(r) = self.xmm() {
+            self.c.vload(r, Arg::Fp(0));
+            self.c.vectors[r as usize - 2] = s;
+            self.pending.push((s, Arg::Fp(r)))
         } else {
             self.c.vstore(0, s)
         }
@@ -148,7 +283,7 @@ impl Translator<'_> {
     fn branch(&mut self, d: u32, sp: u32) {
         let b = self.block(d);
         for i in 0..b.args {
-            self.c.copy(sp - b.args + i, b.base + i)
+            self.c.copy(sp - b.args + i, b.base + i, i >= 64 || b.vectors >> i & 1 != 0)
         }
         self.c.jump(b.target)
     }
@@ -168,6 +303,9 @@ impl Translator<'_> {
         reader.set_features(crate::artifact::features());
         v.read_locals(&mut reader)?;
         let locals = v.len_locals();
+        self.vector_locals.clear();
+        self.vector_locals
+            .extend((0..locals).map(|i| v.get_local_type(i) == Some(wasmparser::ValType::V128)));
         let mut peak = locals.max(sig.results().len() as u32);
         let params = sig.params().len() as u32;
         let mut ops = OperatorsReader::new_with_allocs(reader, take(&mut self.reader));
@@ -176,20 +314,29 @@ impl Translator<'_> {
         let arm = self.c.target == Target::Aarch64Linux;
         let mut gprs = [u32::MAX; 8];
         let registers = &mut gprs[..if arm { 8 } else { 4 }];
+        let win = self.c.target == Target::X64Windows;
         let mut vectors = [u32::MAX; 12];
+        // The float locals for registers that a call keeps: d8..d15 on
+        // AArch64, and on Windows xmm6..xmm15, which also take a v128.
+        let mut floats = [u32::MAX; 10];
+        let kept = if arm { 8 } else if win { 10 } else { 0 };
         // This cheap hint only decides whether saving callee-saved registers
         // is worthwhile. A coincidental byte pattern is harmless.
         if !instrument && locals > 0 && data.len() >= 24 && data.windows(2).any(|b| b == [3, 0x40])
         {
             // Count likely one-byte local indices. This is only a priority
             // estimate; every index used for codegen comes from the validator.
-            let mut heat = [0u32; 64];
-            for pair in data.windows(2) {
-                if (0x20..=0x22).contains(&pair[0]) && pair[1] < 64 {
-                    heat[pair[1] as usize] += 1
+            let mut heat = [0u32; 256];
+            for at in data.windows(3) {
+                if (0x20..=0x22).contains(&at[0]) {
+                    if at[1] < 128 {
+                        heat[at[1] as usize] += 1
+                    } else if at[2] < 2 {
+                        heat[(at[1] & 127) as usize | (at[2] as usize) << 7] += 1
+                    }
                 }
             }
-            for i in 0..locals.min(64) {
+            for i in 0..locals.min(256) {
                 if !matches!(
                     v.get_local_type(i),
                     Some(wasmparser::ValType::I32 | wasmparser::ValType::I64)
@@ -210,27 +357,75 @@ impl Translator<'_> {
                     }
                 }
             }
-            if data.len() <= 1024 {
-                for (dst, i) in vectors.iter_mut().take(if arm { 12 } else { 4 }).zip(
-                    (0..locals.min(64)).filter(|&i| {
-                        matches!(
-                            v.get_local_type(i),
-                            Some(
-                                wasmparser::ValType::V128
-                                    | wasmparser::ValType::F32
-                                    | wasmparser::ValType::F64
-                            )
+            if kept != 0 {
+                // The same choice by use, for floats read or written more
+                // than once: a call leaves these registers as they are, so
+                // the function's size and its calls do not count against them.
+                for i in 0..locals.min(256) {
+                    if heat[i as usize] < 2
+                        || !match v.get_local_type(i) {
+                            Some(wasmparser::ValType::F32 | wasmparser::ValType::F64) => true,
+                            Some(wasmparser::ValType::V128) => win,
+                            _ => false,
+                        }
+                    {
+                        continue;
+                    }
+                    let mut candidate = i;
+                    for reg in floats.iter_mut().take(kept) {
+                        if *reg == u32::MAX {
+                            *reg = candidate;
+                            break;
+                        }
+                        if heat[candidate as usize] > heat[*reg as usize] {
+                            std::mem::swap(&mut candidate, reg)
+                        }
+                    }
+                }
+            }
+            // The registers that a call does not keep, for vectors and
+            // the floats left over: each is saved before every call and
+            // loaded after it, so a local gets one only if its uses
+            // outnumber that, counted by how deep in loops they are.
+            let wanted = |i: u32| {
+                heat[i as usize] >= 2
+                    && !floats.contains(&i)
+                    && matches!(
+                        v.get_local_type(i),
+                        Some(
+                            wasmparser::ValType::V128
+                                | wasmparser::ValType::F32
+                                | wasmparser::ValType::F64
                         )
-                    }),
-                ) {
-                    *dst = i
+                    )
+            };
+            // (The count is another pass over the function: about a
+            // twentieth more compile time for AArch64 on a PC, and none
+            // that shows on a Pi 5.)
+            if !win && (0..locals.min(256)).any(wanted) {
+                let (uses, calls) = weigh(&body)?;
+                for i in (0..locals.min(256)).filter(|&i| wanted(i)) {
+                    if uses[i as usize] <= 2 * calls {
+                        continue;
+                    }
+                    let mut candidate = i;
+                    for reg in vectors.iter_mut().take(if arm { 12 } else { 4 }) {
+                        if *reg == u32::MAX {
+                            *reg = candidate;
+                            break;
+                        }
+                        if uses[candidate as usize] > uses[*reg as usize] {
+                            std::mem::swap(&mut candidate, reg)
+                        }
+                    }
                 }
             }
         }
         self.c.cached = registers.iter().take_while(|&&r| r != u32::MAX).count();
+        self.c.floats = floats.iter().take_while(|&&r| r != u32::MAX).count();
         // One cache line for the likely locals. 0..8 are integer registers,
         // 8 and above encode vector registers. Other locals stay in the frame.
-        let mut locations = [u8::MAX; 64];
+        let mut locations = [u8::MAX; 256];
         for (r, &i) in registers.iter().enumerate().take(self.c.cached) {
             locations[i as usize] = r as u8;
         }
@@ -240,6 +435,11 @@ impl Translator<'_> {
             .take_while(|&(_, &i)| i != u32::MAX)
         {
             locations[i as usize] = 8 + Code::vector_register(r);
+        }
+        // (The first of the registers that a call keeps.)
+        let first_kept = if arm { 8 } else { 6 };
+        for (r, &i) in floats.iter().enumerate().take(self.c.floats) {
+            locations[i as usize] = 8 + first_kept + r as u8;
         }
         let local = |i: u32| match locations.get(i as usize).copied() {
             None | Some(u8::MAX) => Arg::Slot(i),
@@ -272,13 +472,15 @@ impl Translator<'_> {
         self.blocks.push(crate::compile::Block {
             base: locals,
             args: sig.results().len() as u32,
+            vectors: vectors_of(sig.results()),
             target: end,
             end,
             otherwise: None,
             handler: self.c.exit,
         });
         if locals > params {
-            if locals - params <= 3 {
+            // (A call to the runtime costs more than sixteen stores.)
+            if locals - params <= 16 {
                 self.c.clear_locals(params, locals)
             } else {
                 self.c.helper(ZERO, params, (locals - params) as u64, None)
@@ -298,9 +500,17 @@ impl Translator<'_> {
         }
         self.c.vectors = vectors;
         self.c.spill(false);
+        // (From the frame, where a parameter is and anything else is zero.)
+        for (r, &i) in floats.iter().enumerate().take(self.c.floats) {
+            if self.vector_locals[i as usize] {
+                self.c.vload(first_kept + r as u8, Arg::Slot(i))
+            } else {
+                self.c.fload(first_kept + r as u8, Arg::Slot(i))
+            }
+        }
         let mut skipped = 0u32;
         let mut fused = false;
-        let mut selected = false;
+        let mut selected = None;
         let mut shifted = None;
         let mut canonical = 0;
         while !ops.eof() {
@@ -412,6 +622,19 @@ impl Translator<'_> {
                 &data[(ops.original_position() - start) as usize..]
             };
             let assignment = matches!(next.first(), Some(0x21 | 0x22));
+            // The register of the local that the next instruction sets.
+            let set = set_local(next);
+            let (assigned, float_assigned) = match set.map(local) {
+                Some(Arg::Reg(r)) => (Some(r), None),
+                Some(Arg::Fp(r)) if r >= first_kept => (None, Some(r)),
+                _ => (None, None),
+            };
+            // Whether this instruction leaves an integer: one can wait in
+            // an integer register for its use.
+            let integer = matches!(
+                v.get_operand_type(0),
+                Some(Some(wasmparser::ValType::I32 | wasmparser::ValType::I64))
+            );
             let fail = self.block(0).handler;
             match op {
                 LocalGet { local_index } => {
@@ -424,30 +647,50 @@ impl Translator<'_> {
                     // (And any long run of operands not yet written: each
                     // assignment looks through them all, which a function
                     // of 200,000 of them made fifty seconds of compiling.)
-                    if self.pending.len() > 64 || self.pending.iter().any(|&(i, x)| {
-                        i != before - 1
-                            && match (x, dst) {
-                                (Arg::Slot(i), Arg::Slot(j)) => i == j,
-                                (Arg::Reg(i), Arg::Reg(j)) | (Arg::Fp(i), Arg::Fp(j)) => i == j,
-                                _ => false,
-                            }
-                    }) {
+                    // (An alias moves to a scratch register of its own if
+                    // one is free, and the other values stay as they are.)
+                    if self.pending.len() > 64 {
                         self.flush()
+                    } else {
+                        let float = !matches!(
+                            v.get_local_type(local_index),
+                            Some(wasmparser::ValType::I32 | wasmparser::ValType::I64)
+                        );
+                        let mut p = 0;
+                        while p < self.pending.len() {
+                            let (i, x) = self.pending[p];
+                            let alias = i != before - 1
+                                && match (x, dst) {
+                                    (Arg::Slot(i), Arg::Slot(j)) => i == j,
+                                    (Arg::Reg(i), Arg::Reg(j)) | (Arg::Fp(i), Arg::Fp(j)) => i == j,
+                                    _ => false,
+                                };
+                            if alias && !self.detach(p, float) {
+                                self.flush();
+                                break;
+                            }
+                            p += 1
+                        }
                     }
                     let vector = v.get_local_type(local_index) == Some(wasmparser::ValType::V128);
                     let src = self.operand(before - 1, !vector);
                     match dst {
                         Arg::Reg(r) => self.c.cache(r, src),
-                        Arg::Fp(r) => self.c.vload(r, src),
+                        Arg::Fp(r) if vector => self.c.vload(r, src),
+                        Arg::Fp(r) => self.c.fload(r, src),
                         _ if vector => match src {
-                            Arg::Slot(i) => self.c.copy(i, local_index),
+                            Arg::Slot(i) => self.c.copy(i, local_index, true),
                             Arg::Fp(r) => self.c.vstore(r, local_index),
                             _ => bail!("bad vector operand"),
                         },
-                        _ => {
-                            self.c.load(0, src);
-                            self.c.store(local_index)
-                        }
+                        _ => match src {
+                            // (A float goes from its register as it is.)
+                            Arg::Fp(r) => self.c.fstore(r, local_index),
+                            _ => {
+                                self.c.load(0, src);
+                                self.c.store(local_index)
+                            }
+                        },
                     }
                     if code == 0x22 {
                         self.pending.push((before - 1, dst))
@@ -480,8 +723,9 @@ impl Translator<'_> {
                     self.operand(before - 1, false);
                     continue;
                 }
-                Select if take(&mut selected) => {
-                    self.vector_result(after - 1, assignment, 0);
+                Select if selected.is_some() => {
+                    let dst = selected.take().unwrap_or(0);
+                    self.vector_result(after - 1, assignment, dst);
                     continue;
                 }
                 _ if matches!(code, 0x28..=0x3e)
@@ -507,8 +751,15 @@ impl Translator<'_> {
                         let dst = self.vector_destination(assignment);
                         self.c.memory(k, memory, off, s, address, Arg::Fp(dst));
                         self.simd_result(s, assignment, dst, next)
+                    } else if matches!(k, 0x2a | 0x2b) {
+                        let dst = self.float_destination(assignment, float_assigned);
+                        self.c.memory(k, memory, off, s, address, Arg::Fp(dst));
+                        self.vector_result(s, assignment, dst)
                     } else {
-                        self.c.memory(k, memory, off, s, address, value)
+                        let dest = if !write && integer { self.destination(assigned) } else { None };
+                        self.c.dest = dest;
+                        self.c.memory(k, memory, off, s, address, value);
+                        self.kept(s, dest)
                     }
                     continue;
                 }
@@ -519,8 +770,11 @@ impl Translator<'_> {
                         unreachable!()
                     };
                     let a = self.operand(before - 2, true);
+                    let dest = self.destination(assigned);
                     self.c.unsigned_div(code, a, d);
+                    self.c.dest = dest;
                     self.c.store(after - 1);
+                    self.kept(after - 1, dest);
                     continue;
                 }
                 Select | TypedSelect { .. }
@@ -529,7 +783,44 @@ impl Translator<'_> {
                     let cond = self.operand(before - 1, false);
                     let b = self.operand(before - 2, false);
                     let a = self.operand(before - 3, false);
+                    // On AArch64 a float stays in the vector registers.
+                    // (The validator is past the `select`: the top of
+                    // its stack is the result.)
+                    if arm
+                        && matches!(
+                            v.get_operand_type(0),
+                            Some(Some(wasmparser::ValType::F32 | wasmparser::ValType::F64))
+                        )
+                    {
+                        let dst = self.float_destination(assignment, float_assigned);
+                        self.c.fp_pick(a, b, cond, dst);
+                        self.vector_result(after - 1, assignment, dst);
+                        continue;
+                    }
+                    let dest = if integer { self.destination(assigned) } else { None };
+                    self.c.dest = dest;
                     self.c.select_scalar(after - 1, a, b, cond);
+                    self.kept(after - 1, dest);
+                    continue;
+                }
+                // A float comparison that only decides a branch: the
+                // branch reads the comparison's flags, and no 0 or 1 is
+                // made. (An `i32.eqz` between them turns it around.)
+                _ if (0x5b..=0x66).contains(&code)
+                    && let Some((negate, d)) = match next {
+                        [0x0d, d, ..] => Some((false, *d)),
+                        [0x45, 0x0d, d, ..] => Some((true, *d)),
+                        _ => None,
+                    }
+                    && d < 128
+                    && (d as usize) < self.blocks.len()
+                    && self.block(d as u32).args == 0 =>
+                {
+                    let b = self.operand(before - 1, false);
+                    let a = self.operand(before - 2, false);
+                    self.c
+                        .fp_branch(code, a, b, negate, self.block(d as u32).target);
+                    fused = true;
                     continue;
                 }
                 _ if matches!(code,0x92..=0x95|0xa0..=0xa3|0x5d..=0x60|0x63..=0x66) => {
@@ -544,16 +835,28 @@ impl Translator<'_> {
                             } else {
                                 wasmparser::ValType::F64
                             }))
-                        && !matches!(self.pending.last(),Some((i,Arg::Imm(_))) if *i==before-3)
+                        && !matches!(self.pending.last(),Some((i,Arg::Imm(n))) if *i==before-3 && *n != 0 && !arm)
                     {
                         let no = self.operand(before - 3, false);
                         let yes = self.operand(before - 4, false);
-                        self.c.fp_select(code, a, b, yes, no);
-                        selected = true;
+                        // To the register of the local that the `select`
+                        // is assigned to, if there is one.
+                        let rest = &next[1..];
+                        let to = match set_local(rest).map(local) {
+                            Some(Arg::Fp(r)) if r >= first_kept => Some(r),
+                            _ => None,
+                        };
+                        let dst =
+                            self.float_destination(matches!(rest.first(), Some(0x21 | 0x22)), to);
+                        self.c.fp_select(code, a, b, yes, no, dst);
+                        selected = Some(dst);
                     } else if code < 0x67 {
-                        self.c.fp_compare(after - 1, code, a, b)
+                        let dest = self.destination(assigned);
+                        self.c.dest = dest;
+                        self.c.fp_compare(after - 1, code, a, b);
+                        self.kept(after - 1, dest)
                     } else {
-                        let dst = self.vector_destination(assignment);
+                        let dst = self.float_destination(assignment, float_assigned);
                         self.c.fp_math(code, a, b, dst);
                         let chain = if code < 0xa0 {
                             next.first() == Some(&0x43) && matches!(next.get(5), Some(0x92..=0x95))
@@ -568,7 +871,10 @@ impl Translator<'_> {
                 }
                 _ if matches!(code, 0xa7 | 0xac | 0xad | 0xbc | 0xbe) => {
                     let a = self.operand(before - 1, true);
+                    let dest = if integer { self.destination(assigned) } else { None };
+                    self.c.dest = dest;
                     self.c.convert(after - 1, code, a);
+                    self.kept(after - 1, dest);
                     continue;
                 }
                 _ => {}
@@ -605,17 +911,13 @@ impl Translator<'_> {
                 {
                     self.pending.push((after - 1, Arg::Imm(val)));
                 } else {
+                    // (A local in the frame is set from the result register.)
+                    let dst = if assignment && assigned.is_none() && self.pending.is_empty() {
+                        None
+                    } else {
+                        self.destination(assigned)
+                    };
                     if arm {
-                        let dst = if assignment
-                            && self.pending.is_empty()
-                            && let Some(&i) = next.get(1)
-                            && i < 128
-                            && let Arg::Reg(r) = local(i as u32)
-                        {
-                            Some(r)
-                        } else {
-                            None
-                        };
                         if let Some(bits) = shifted.take() {
                             self.c.arm_alu(code, b, a, bits, dst)
                         } else {
@@ -626,7 +928,19 @@ impl Translator<'_> {
                             continue;
                         }
                     } else {
-                        self.c.alu(code, a, b)
+                        if let Some(r) = dst
+                            && self.c.alu_to(code, a, b, r)
+                        {
+                            self.pending.push((after - 1, Arg::Reg(r)));
+                            continue;
+                        }
+                        self.c.alu(code, a, b);
+                        if dst.is_some() {
+                            self.c.dest = dst;
+                            self.c.store(after - 1);
+                            self.kept(after - 1, dst);
+                            continue;
+                        }
                     }
                     if assignment && self.pending.is_empty() {
                         self.c.top = Some(after - 1)
@@ -646,8 +960,10 @@ impl Translator<'_> {
                     self.operand(before - 1, false)
                 };
                 let a = self.operand(after - 1, true);
+                // (Values still pending are above the target block's base:
+                // the branch taken leaves them behind, and the `br_if`
+                // writes them out on the path that falls through.)
                 if matches!(code, 0x45 | 0x50)
-                    && self.pending.is_empty()
                     && let [0x45, 0x0d, d, ..] = next
                     && *d < 128
                     && (*d as usize) < self.blocks.len()
@@ -658,7 +974,7 @@ impl Translator<'_> {
                     fused = true;
                     continue;
                 }
-                if !instrument && bytes.get(1) == Some(&0x0d) && self.pending.is_empty() {
+                if !instrument && bytes.get(1) == Some(&0x0d) {
                     // Keep the flags live across the decoder's next step.
                     if let Some(d) = bytes.get(2)
                         && *d < 128
@@ -670,8 +986,11 @@ impl Translator<'_> {
                         continue;
                     }
                 }
+                let dest = self.destination(assigned);
+                self.c.dest = dest;
                 self.c.cmp(code, a, b, None);
                 self.c.store(after - 1);
+                self.kept(after - 1, dest);
                 continue;
             }
             if (0x5b..=0xc4).contains(&code) || (code == 0xfc && uleb(&mut &bytes[1..]) < 8) {
@@ -687,7 +1006,24 @@ impl Translator<'_> {
                     Arg::Imm(0)
                 };
                 let a = self.operand(s, true);
+                // A float result waits in a vector register as other
+                // float results do, and an integer in an integer one.
+                let (dest, float) = if integer {
+                    (self.destination(assigned), None)
+                } else if assignment {
+                    // (The copy scratch register, for the local.set next,
+                    // unless that sets a register.)
+                    (None, Some(float_assigned.map_or(0, |r| self.float_destination(true, Some(r)))))
+                } else if arm {
+                    (None, Some(self.vector_destination(false)).filter(|&r| r != 0))
+                } else {
+                    (None, self.xmm())
+                };
+                self.c.dest = dest;
+                self.c.fdest = float;
                 self.c.numeric(k, a, b, s);
+                self.kept(s, dest);
+                self.float_kept(s, float);
                 continue;
             }
             if code == 0xfd {
@@ -753,12 +1089,16 @@ impl Translator<'_> {
                         (0, if (21..=34).contains(&id) { tail[0] } else { 0 })
                     };
                     let dst = self.vector_destination(assignment);
+                    // (A lane or a mask taken out as an integer.)
+                    let dest = if integer && !store { self.destination(assigned) } else { None };
+                    self.c.dest = dest;
                     if self
                         .c
                         .simd(id, [a, b, c], s, lane, offset, dst)
                     {
                         self.simd_result(s, assignment, dst, next)
                     }
+                    self.kept(s, dest);
                     continue;
                 }
             }
@@ -766,22 +1106,28 @@ impl Translator<'_> {
             match op {
                 Nop => {}
                 Unreachable => self.c.ret(TRAP),
-                GlobalGet { global_index } => self.c.global(false, global_index, before),
-                GlobalSet { global_index } => self.c.global(true, global_index, before - 1),
+                GlobalGet { global_index } | GlobalSet { global_index } => {
+                    let set = matches!(op, GlobalSet { .. });
+                    let vector = self.m.vector_globals.get(global_index as usize).is_none_or(|&v| v);
+                    self.c.global(set, global_index, if set { before - 1 } else { before }, vector)
+                }
                 Block { .. } | Loop { .. } | If { .. } | TryTable { .. } => {
                     let frame = v.get_control_frame(0).unwrap();
-                    let (args, results) = match frame.block_type {
-                        BlockType::Empty => (0, 0),
-                        BlockType::Type(_) => (0, 1),
+                    let enter = matches!(op, Loop { .. });
+                    let (args, results, vectors) = match frame.block_type {
+                        BlockType::Empty => (0, 0, 0),
+                        BlockType::Type(t) => (0, 1, if enter { 0 } else { vectors_of(&[t]) }),
                         BlockType::FuncType(i) => {
                             let t = &self.m.types[i as usize];
-                            (t.params().len() as u32, t.results().len() as u32)
+                            let vectors = vectors_of(if enter { t.params() } else { t.results() });
+                            (t.params().len() as u32, t.results().len() as u32, vectors)
                         }
                     };
                     let end = self.c.label();
                     let mut block = crate::compile::Block {
                         base: locals + frame.height as u32,
                         args: results,
+                        vectors,
                         target: end,
                         end,
                         otherwise: None,
@@ -849,7 +1195,7 @@ impl Translator<'_> {
                                 break;
                             }
                             if sig.results()[i as usize] == wasmparser::ValType::V128 {
-                                self.c.copy(locals + i, i)
+                                self.c.copy(locals + i, i, true)
                             } else {
                                 self.c.load(0, Arg::Slot(locals + i));
                                 self.c.store(i)
@@ -881,8 +1227,15 @@ impl Translator<'_> {
                 BrTable { targets } => {
                     self.c.load(0, Arg::Slot(before - 1));
                     let mut copies = Vec::new();
-                    for (i, d) in targets.targets().enumerate() {
+                    // More than a few targets go through a table of them:
+                    // one jump, however many there are.
+                    let table = targets.len() >= 4;
+                    let mut labels = Vec::with_capacity(if table { targets.len() as usize + 1 } else { 0 });
+                    for (i, d) in targets.targets().chain([Ok(targets.default())]).enumerate() {
                         let d = d?;
+                        if !table && i as u32 == targets.len() {
+                            break;
+                        }
                         let b = self.block(d);
                         let label = if b.args == 0 || b.base + b.args == before - 1 {
                             b.target
@@ -891,9 +1244,17 @@ impl Translator<'_> {
                             copies.push((l, d));
                             l
                         };
-                        self.c.case(i as u32, label);
+                        if table {
+                            labels.push(label)
+                        } else {
+                            self.c.case(i as u32, label)
+                        }
                     }
-                    self.branch(targets.default(), before - 1);
+                    if table {
+                        self.c.switch(&labels)
+                    } else {
+                        self.branch(targets.default(), before - 1)
+                    }
                     for (l, d) in copies {
                         self.c.bind(l);
                         self.branch(d, before - 1);
@@ -950,7 +1311,7 @@ impl Translator<'_> {
                     let l = self.c.label();
                     self.c.load(0, Arg::Slot(before - 1));
                     self.c.test(true, l);
-                    self.c.copy(before - 2, before - 3);
+                    self.c.copy(before - 2, before - 3, true);
                     self.c.bind(l)
                 }
 
@@ -1004,6 +1365,12 @@ impl Translator<'_> {
         self.validation = v.into_allocations();
         self.c.finish(peak)
     }
+}
+
+/// Which of a block's first 64 arguments are v128: `Translator::branch`
+/// moves any past them as if they were.
+fn vectors_of(types: &[wasmparser::ValType]) -> u64 {
+    types.iter().take(64).enumerate().fold(0, |m, (i, t)| m | u64::from(*t == wasmparser::ValType::V128) << i)
 }
 
 // Only skip one-byte local reads, which emit no code. Unknown or padded
@@ -1103,4 +1470,103 @@ fn fold(op: u8, a: u64, b: u64) -> Option<u64> {
         _ => return None,
     };
     Some(if op < 0x7c { r as u32 as u64 } else { r })
+}
+
+/// The local that the instruction at the head of `next` sets, if it is a
+/// `local.set` or `local.tee` of one of the first 256.
+fn set_local(next: &[u8]) -> Option<u32> {
+    match next {
+        [0x21 | 0x22, i @ 0..=127, ..] => Some(*i as u32),
+        [0x21 | 0x22, i @ 128..=255, j @ 0..=1, ..] => Some((*i & 127) as u32 | (*j as u32) << 7),
+        _ => None,
+    }
+}
+
+/// How often a function reads or writes each of its first 256 locals and
+/// how often it calls, both counted eight times over for each loop they
+/// are in: what decides which locals are worth a register that every
+/// call costs a save and a load.
+fn weigh(body: &FunctionBody<'_>) -> Result<([u64; 256], u64)> {
+    let mut count = Weigh {
+        uses: [0; 256],
+        calls: 0,
+        loops: Vec::new(),
+        weight: 1,
+    };
+    let mut reader = body.get_operators_reader()?;
+    while !reader.eof() {
+        reader.visit_operator(&mut count)?
+    }
+    Ok((count.uses, count.calls))
+}
+
+/// The count of `weigh`, as a visitor: the parser then builds no value
+/// for any of the instructions that it passes over.
+struct Weigh {
+    uses: [u64; 256],
+    calls: u64,
+    /// Whether each open block is a loop, and the weight inside them all.
+    loops: Vec<bool>,
+    weight: u64,
+}
+
+impl Weigh {
+    fn local(&mut self, i: u32) {
+        if let Some(n) = self.uses.get_mut(i as usize) {
+            *n += self.weight
+        }
+    }
+    fn open(&mut self, a_loop: bool) {
+        self.loops.push(a_loop);
+        // (Four deep is as hot as this estimate gets.)
+        if a_loop && self.weight < 4096 {
+            self.weight *= 8
+        }
+    }
+    fn close(&mut self) {
+        if self.loops.pop() == Some(true) {
+            self.weight = 1 << (3 * self.loops.iter().filter(|&&l| l).count().min(4))
+        }
+    }
+}
+
+macro_rules! weigh {
+    ($(@$proposal:ident $op:ident $({ $($arg:ident: $argty:ty),* })? => $visit:ident ($($ann:tt)*))*) => {
+        $(fn $visit(&mut self $($(,$arg: $argty)*)?) {
+            weigh!(@count self $op $($($arg)*)?)
+        })*
+    };
+    (@count $s:ident LocalGet $i:ident) => { $s.local($i) };
+    (@count $s:ident LocalSet $i:ident) => { $s.local($i) };
+    (@count $s:ident LocalTee $i:ident) => { $s.local($i) };
+    (@count $s:ident Loop $b:ident) => {{ let _ = $b; $s.open(true) }};
+    (@count $s:ident Block $b:ident) => {{ let _ = $b; $s.open(false) }};
+    (@count $s:ident If $b:ident) => {{ let _ = $b; $s.open(false) }};
+    (@count $s:ident Try $b:ident) => {{ let _ = $b; $s.open(false) }};
+    (@count $s:ident TryTable $b:ident) => {{ let _ = $b; $s.open(false) }};
+    (@count $s:ident End) => { $s.close() };
+    (@count $s:ident Call $($a:ident)*) => {{ $(let _ = $a;)* $s.calls += $s.weight }};
+    (@count $s:ident CallIndirect $($a:ident)*) => {{ $(let _ = $a;)* $s.calls += $s.weight }};
+    (@count $s:ident ReturnCall $($a:ident)*) => {{ $(let _ = $a;)* $s.calls += $s.weight }};
+    (@count $s:ident ReturnCallIndirect $($a:ident)*) => {{ $(let _ = $a;)* $s.calls += $s.weight }};
+    (@count $s:ident MemoryGrow $($a:ident)*) => {{ $(let _ = $a;)* $s.calls += $s.weight }};
+    (@count $s:ident MemoryCopy $($a:ident)*) => {{ $(let _ = $a;)* $s.calls += $s.weight }};
+    (@count $s:ident MemoryFill $($a:ident)*) => {{ $(let _ = $a;)* $s.calls += $s.weight }};
+    (@count $s:ident MemoryInit $($a:ident)*) => {{ $(let _ = $a;)* $s.calls += $s.weight }};
+    (@count $s:ident Throw $($a:ident)*) => {{ $(let _ = $a;)* $s.calls += $s.weight }};
+    (@count $s:ident $op:ident $($a:ident)*) => {{ $(let _ = $a;)* }};
+}
+
+impl<'a> wasmparser::VisitOperator<'a> for Weigh {
+    type Output = ();
+    fn simd_visitor(
+        &mut self,
+    ) -> Option<&mut dyn wasmparser::VisitSimdOperator<'a, Output = Self::Output>> {
+        Some(self)
+    }
+    wasmparser::for_each_visit_operator!(weigh);
+}
+
+impl<'a> wasmparser::VisitSimdOperator<'a> for Weigh {
+    wasmparser::for_each_visit_simd_operator!(weigh);
 }

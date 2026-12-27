@@ -1,5 +1,10 @@
 //! SSE2 baseline. Feature checks are compile-time choices in the emitter.
-//! XMM2..5 can hold cached locals. Save only temporaries a sequence needs.
+//! XMM2..5 can hold cached locals and results waiting for their use. Put
+//! `scratch` around the ones a sequence needs, after its operands are in
+//! XMM0 and XMM1. XMM6..15 hold locals on Windows and are the caller's on
+//! Linux: no sequence writes them but as the register given for a result.
+//! Of the integer registers a sequence may write rax, rcx, rdx and r8
+//! (see the head of `code.rs`).
 use super::*;
 
 impl Code {
@@ -447,9 +452,11 @@ impl Code {
             0x52 if self.cpu.avx512vl => {
                 // Ternary truth table (a & c) | (b & !c). Use an unscaled
                 // disp32 for EVEX memory operands, even for small frames.
-                self.x(&[0x62, 0xf3, 0x75, 0x08, 0x25]);
+                // (The second byte's bit 5, cleared, reaches xmm8 and above.)
+                let high = matches!(c, Arg::Fp(r) if r >= 8);
+                self.x(&[0x62, if high { 0xd3 } else { 0xf3 }, 0x75, 0x08, 0x25]);
                 match c {
-                    Arg::Fp(r) => self.x(&[0xc0 | r]),
+                    Arg::Fp(r) => self.x(&[0xc0 | (r & 7)]),
                     Arg::Slot(i) => {
                         self.x(&[0x83]);
                         self.w(i * 16)

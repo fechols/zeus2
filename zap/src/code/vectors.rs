@@ -1,5 +1,7 @@
 //! Wasm SIMD. Keep the original lane widths at the memory boundary and
 //! normalize relaxed opcodes to Zeus's deterministic choices before lowering.
+//! Other values wait in registers while these run: the head of `code.rs`
+//! lists the few a lowering may write.
 use super::*;
 mod neon;
 mod sse;
@@ -67,6 +69,28 @@ impl Code {
             x => x,
         };
         self.top = None;
+        if matches!(id, 31 | 33) {
+            // A float lane taken out stays a float, in a vector register.
+            let wide = id == 33;
+            let lane = lane & if wide { 1 } else { 3 };
+            if self.arm() {
+                let src = self.fp_src(a, 0);
+                let imm = if wide { (lane as u32) << 4 | 8 } else { (lane as u32) << 3 | 4 };
+                self.w(0x5e000400 | (imm << 16) | (src << 5) | dst as u32) // mov s<dst>,v<src>.s[lane]
+            } else if lane == 0 {
+                self.vload(dst, a)
+            } else {
+                let a = if matches!(a, Arg::Slot(_) | Arg::Fp(_)) {
+                    a
+                } else {
+                    self.vload(0, a);
+                    Arg::Fp(0)
+                };
+                self.xmm_op(0x66, 0x70, dst, a); // pshufd
+                self.x(&[if wide { 0xee } else { lane }])
+            }
+            return true;
+        }
         let scalar = matches!(
             id,
             21 | 22
@@ -87,7 +111,9 @@ impl Code {
                 | 0xc4
         );
         if matches!(id,1..=10|84..=93) {
-            self.vector_memory(id, a, b, s, lane, offset);
+            if self.vector_memory(id, a, b, s, lane, offset, dst) {
+                return true;
+            }
             if matches!(id, 88..=91) {
                 return false;
             }
@@ -103,6 +129,24 @@ impl Code {
                 self.extract(size, lane, id == 21 || id == 24);
                 if !self.arm() {
                     self.x(&[0x48, 0x89, 0xc8]); // mov rax,rcx
+                }
+            } else if id == 32 && (self.arm() || self.cpu.sse41) || id == 34 {
+                // A float put in comes from where floats are.
+                let wide = id == 34;
+                let lane = lane & if wide { 1 } else { 3 };
+                let from = self.scalar_src(b, 1);
+                if self.arm() {
+                    let imm = if wide { (lane as u32) << 4 | 8 } else { (lane as u32) << 3 | 4 };
+                    self.w(0x6e000400 | (imm << 16) | (from << 5)) // ins v0.s[lane],v<from>.s[0]
+                } else {
+                    self.vload(1, Arg::Fp(from as u8));
+                    if !wide {
+                        self.x(&[0x66, 15, 0x3a, 0x21, 0xc1, lane << 4]) // insertps xmm0,xmm1
+                    } else if lane == 0 {
+                        self.x(&[0xf2, 15, 0x10, 0xc1]) // movsd xmm0,xmm1
+                    } else {
+                        self.x(&[15, 0x16, 0xc1]) // movlhps xmm0,xmm1
+                    }
                 }
             } else {
                 self.load(if self.arm() { 0 } else { 1 }, b);
@@ -137,6 +181,7 @@ impl Code {
         }
     }
 
+    /// True if the result is already in `dst`, and not in v0/xmm0.
     #[allow(clippy::too_many_arguments)]
     fn vector_memory(
         &mut self,
@@ -146,7 +191,8 @@ impl Code {
         s: u32,
         lane: u8,
         offset: u64,
-    ) {
+        dst: u8,
+    ) -> bool {
         let size = match id {
             1..=6 | 93 => 3,
             7..=10 => id - 7,
@@ -159,7 +205,7 @@ impl Code {
         // that came any other way would be loaded over the address.
         assert!(!matches!(id, 84..=91) || matches!(b, Arg::Slot(_) | Arg::Fp(_)), "a vector operand is in a slot or a vector register");
         let Some(guard) = self.exact_address(offset, 1 << size, a, true, !store) else {
-            return;
+            return false;
         };
         if matches!(id, 84..=91) {
             self.vload(0, b)
@@ -168,10 +214,24 @@ impl Code {
             self.extract(size, lane, false)
         }
         self.memory_site(guard);
+        if matches!(id, 92 | 93) {
+            // Straight into the vector register, which the load clears
+            // above what it reads.
+            if self.arm() {
+                // ldr s<dst>/d<dst>,[x10]
+                self.w(if id == 92 { 0xbd400140 } else { 0xfd400140 } | dst as u32);
+                return true;
+            } else if id == 92 {
+                self.x(&[0x66, 15, 0x6e, 0x00]) // movd xmm0,[rax]
+            } else {
+                self.x(&[0xf3, 15, 0x7e, 0x00]) // movq xmm0,[rax]
+            }
+            return false;
+        }
         if self.arm() {
             if matches!(id, 7..=10) {
                 self.w(0x4d40c140 /* ld1r {v0.16b},[x10] */|(size<<10));
-                return;
+                return false;
             }
             let op = if store {
                 0x39000149 /* strb w9,[x10] */
@@ -216,6 +276,7 @@ impl Code {
             }
             _ => {}
         }
+        false
     }
     // Input/output is x9 or rcx, leaving the host pointer intact.
     fn extract(&mut self, size: u32, lane: u8, signed: bool) {

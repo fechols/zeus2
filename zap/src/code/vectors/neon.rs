@@ -1,3 +1,7 @@
+//! AdvSIMD. A sequence may write v0, v1, v6, v7 and the register given
+//! for its result, and of the integer registers x9 to x13 and x16 (see
+//! the head of `code.rs`). Every other vector register can hold a local
+//! or a result waiting for its use.
 use super::*;
 
 impl Code {

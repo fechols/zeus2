@@ -13,6 +13,8 @@ pub(crate) struct Meta {
     pub memory: Option<MemoryType>,
     pub memory_name: Option<(String, String)>,
     pub globals: Vec<u128>,
+    /// Which of them are v128, moved whole.
+    pub vector_globals: Vec<bool>,
     pub tables: Vec<(TableType, u32)>,
     pub elements: Vec<ElementSegment>,
     pub data: Vec<(Option<u64>, Vec<u8>)>,
@@ -113,8 +115,10 @@ impl Meta {
             }
             Payload::GlobalSection(r) => {
                 for g in r {
-                    let value = self.expr(g?.init_expr)?;
+                    let g = g?;
+                    let value = self.expr(g.init_expr)?;
                     self.globals.push(value);
+                    self.vector_globals.push(g.ty.content_type == ValType::V128);
                 }
             }
             Payload::ExportSection(r) => {

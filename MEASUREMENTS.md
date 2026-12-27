@@ -1,5 +1,178 @@
 # Zeus 2 release measurements
 
+## Speed of the code Zap generates
+
+December 27, 2026. Working tree on top of `8bf3904`, compared with that commit. Ten CPU-bound kernels in [zap/bench/kernels](zap/bench/kernels/src/lib.rs) are built once for wasm32 with `+simd128` and once for the host, and [the runner](zap/examples/bench.rs) times both and requires equal checksums. Each figure is the best of five calls in one process. The host build on x86-64 uses `x86-64-v2`, so both sides have 128-bit SIMD.
+
+```sh
+cargo run -p zap --release --example bench
+```
+
+**Chopper 2's physics step takes half the time on the Pi 5 and on Windows, and the kernels' geometric mean went from 3.6 to 2.1 times the host compiler's time on the Pi and from 3.8 to 2.1 on Windows.** Compile speed did not change and the native code is 13% smaller on x64 and 30% smaller on AArch64. Zap is still a single-pass compiler that takes one function at a time.
+
+- **Results stay in registers.** An integer or float result waits in a scratch register for the instruction that uses it, and is written to its frame slot only at a call or a block boundary. Before, every result was written to its slot and most were read back. The registers are r9 to r11 and the unused ones of XMM2 to XMM5 on x64, and x3 to x7, x14, x15 and v24 to v31 on AArch64. A result that the next instruction assigns to a register local is computed in that register.
+- **Float locals on AArch64.** Up to eight float locals that a function with a loop uses more than once live in d8 to d15, which a call preserves. Before, float locals had registers only in functions of 1 KiB or less.
+- **Stores on AArch64.** A store of more than one byte relies on the guard pages as loads do, after reading its last byte so that nothing is written if any of it is out of bounds. Before, each took an explicit bounds check of ten instructions.
+- **Width of slot reads.** A scalar was written to its frame slot with an 8-byte store and read back with a 16-byte load by float operations, slot copies and `global.get`/`global.set`. A load wider than the store before it cannot be forwarded and waits for the store to retire. Scalars are now read and copied as 8 bytes, and only `v128` as 16.
+- **Operands in place.** x64 arithmetic and comparisons take a register, a slot or a constant as their second operand directly. Float loads and stores go between memory and a float register without passing through an integer register.
+- **Smaller fixes.** A compare fuses with the `br_if` after it when other values are still waiting. Up to 16 locals are zeroed inline at function entry. An AArch64 forward conditional branch within 1 MiB is one instruction.
+
+### Chopper 2
+
+Chopper 2 at `597a615`, built against the current SDK. The physics cartridge times its own Rapier steps and exits; the figures are its three reported means in microseconds, and each row is the range over three runs. Both players were built from the same tree but for `zap/`.
+
+| Machine | Rapier scene | Before µs | After µs |
+| --- | --- | ---: | ---: |
+| Pi 5 | first | 57 to 58 | 29 to 33 |
+| Pi 5 | second | 55 to 57 | 28 |
+| Pi 5 | third, 600 samples | 117 to 118 | 62 |
+| Windows x64 | first | 27 to 28 | 14 |
+| Windows x64 | second | 26 | 14 |
+| Windows x64 | third, 600 samples | 66 to 69 | 30 to 33 |
+
+- **Whole game, Windows.** 600 fixed-step frames of the full cartridge headless: median frame time went from 11.4 to 11.6 ms to 7.8 to 9.5 ms, and a flight solve from 302 to 197 µs. The whole game was not timed on the Pi.
+- **World generation.** "Ready" took 2.2 to 2.6 s on both machines before and after, so it is not limited by the generated code.
+- **Same results.** The integration cartridge (`--ranks 1`, 61 fixed-step frames, scripted input) printed identical aircraft samples and rendered an identical final image before and after, on each machine. The physics cartridge's own checks passed on both. The full cartridge's final image differs from run to run with either player, so it was not compared.
+
+### Pi 5 kernels
+
+Physical 2 GB Raspberry Pi 5, idle, no throttling. The runner and the native kernels were built on the Pi with `-Ctarget-cpu=cortex-a76`. Repeat runs agreed within 1% for every kernel but `sieve` and `sort`, which varied by up to 3%.
+
+| Kernel | What it stresses | Before ms | After ms | Change | After ÷ native |
+| --- | --- | ---: | ---: | ---: | ---: |
+| mix | integer values held across a loop | 195.3 | 64.6 | −67% | 1.23 |
+| sieve | byte loads and stores | 621.0 | 496.3 | −20% | 1.85 |
+| sort | branches, word loads and stores | 245.3 | 108.7 | −56% | 1.28 |
+| hash | hashing and scattered probes | 359.5 | 192.2 | −47% | 2.75 |
+| crc | table lookup per byte | 213.0 | 113.3 | −47% | 1.58 |
+| matmul | f64 arrays, SIMD | 283.2 | 244.5 | −14% | 1.47 |
+| nbody | f32, many live values | 878.7 | 510.2 | −42% | 4.52 |
+| saxpy | f32 arrays | 552.1 | 340.0 | −38% | 2.93 |
+| interp | one `switch` per bytecode | 718.7 | 428.2 | −40% | 3.40 |
+| calls | direct, recursive and indirect calls | 190.1 | 164.8 | −13% | 2.35 |
+| Geometric mean of the ratios | | 3.61 | 2.14 | | |
+
+### Windows x64 kernels
+
+Ryzen 9 5900XT. Timings on this machine vary by about 10% from one process to the next even with the measuring thread pinned, so each figure is the best of three processes.
+
+| Kernel | Before ms | After ms | Change | After ÷ native |
+| --- | ---: | ---: | ---: | ---: |
+| mix | 60.2 | 44.0 | −27% | 1.34 |
+| sieve | 193.4 | 160.6 | −17% | 1.81 |
+| sort | 74.2 | 47.3 | −36% | 1.09 |
+| hash | 106.9 | 83.8 | −22% | 1.99 |
+| crc | 55.5 | 52.0 | −6% | 1.27 |
+| matmul | 659.9 | 146.5 | −78% | 1.81 |
+| nbody | 1232.3 | 278.5 | −77% | 5.15 |
+| saxpy | 648.9 | 137.3 | −79% | 3.85 |
+| interp | 250.3 | 212.5 | −15% | 3.14 |
+| calls | 84.9 | 75.7 | −11% | 1.83 |
+| Geometric mean of the ratios | 3.78 | 2.06 | | |
+
+### Compile speed, code size and Stress
+
+Chopper 2's `main.wasm` (9,612 functions, 6,928,899 bytes of function bodies) compiled in 30.5 to 34.4 ms on 16 workers both before and after, 202 to 227 MB/s. Its x64 code went from 26,058,031 to 22,608,644 bytes and its AArch64 code from 27,960,052 to 19,576,220.
+
+Stress ran 240 fixed-step frames headless on Windows with the `checks` profile. The final image hash was identical before and after. Median frame time was 2.1 ms both times: this cartridge is not limited by guest code on this machine.
+
+### Second round: floats, jump tables and the memory base
+
+Later on December 27, 2026, on top of the changes above. "Before" in this part is the state after the first round unless a row says otherwise. Two float kernels in the shape of game code were added first: `vec` (a quaternion turn of 256 points with clamps, an absolute value and a square root) and `aabb` (box overlap tests that branch on float compares).
+
+**Chopper 2's physics step lost another 10% on the Pi 5 and 20% on Windows, and the kernels' geometric mean went from 2.1 to 1.7 times the host compiler's time on both machines.** On Windows the float kernels gained most: `nbody` takes a quarter of the time, `vec` a third and `saxpy` half. Compiling Chopper 2 takes 7% longer for x64 and 15% longer for AArch64 on the PC than at the last commit, and 2 to 5% longer on the Pi itself.
+
+- **Memory base in a register.** rsi on x64 and x8 on AArch64 hold the memory's address, which never changes. Before, every access loaded it from the instance. Windows saves rsi in the prologue and the unwind records describe that; Linux and AArch64 reload it after each call. An access with no offset uses the index in the instruction's own address.
+- **Float locals on x64.** On Windows up to ten float and `v128` locals live in XMM6 to XMM15, which a call preserves, saved in the prologue and described in the unwind records. That leaves XMM2 to XMM5 to waiting results. Before, float locals had registers only in functions of 1 KiB or less.
+- **Vector and left-over float locals elsewhere.** On AArch64 and Linux x64 the registers that a call does not preserve go to locals whose uses outnumber twice the function's calls, each counted eight times over per enclosing loop. One more pass over the function counts them. This replaces the 1 KiB limit.
+- **Float compares.** A float compare fuses with the `br_if` after it, as integer compares do, also through an `i32.eqz`. With a `select` after it, the result goes straight to its register.
+- **Float lanes and constants.** `f32x4` and `f64x2` `extract_lane`, `replace_lane` and `splat`, and `v128.load32_zero` and `load64_zero`, stay in vector registers. `abs`, `neg` and `copysign` do on x64. A float zero is one instruction, as are the constants AArch64's `fmov` can encode. A float `select` on an integer condition is one `fcsel` on AArch64.
+- **`br_table`.** Four or more targets jump through a table of 32-bit offsets, after a clamp to the default entry with no branch. Fewer keep the compare chain.
+- **A local set while its old value waits.** Only that value is copied to a scratch register. Before, every waiting value was written to the frame.
+
+#### Chopper 2, second round
+
+Same cartridge and method as above, three runs each, players interleaved.
+
+| Machine | Rapier scene | Last commit µs | First round µs | Now µs |
+| --- | --- | ---: | ---: | ---: |
+| Pi 5 | first | 56 to 59 | 31 to 37 | 29 |
+| Pi 5 | second | 56 | 27 to 29 | 27 to 28 |
+| Pi 5 | third, 600 samples | 117 to 118 | 62 | 55 to 56 |
+| Windows x64 | first | 25 | 13 | 11 |
+| Windows x64 | second | 25 to 26 | 13 to 14 | 10 to 11 |
+| Windows x64 | third, 600 samples | 64 to 66 | 30 to 31 | 25 |
+
+- **Same results.** The physics cartridge's own checks passed on both machines. The integration cartridge printed identical aircraft samples on both machines against the last commit's player. Its final image was identical on Windows. On the Pi it was identical in 4 of 7 runs of the new player and in 3 of 4 runs of the first round's player, which produced one of the same differing images; the last commit's player gave the same image in all 5. The differing runs were the fastest ones, so the final image there depends on timing as well as on the code.
+- **Stress.** 240 fixed-step frames on Windows: identical final image, median frame 2.2 ms before and 2.0 ms now.
+- **Not timed:** the whole game, on either machine.
+
+#### Kernels, second round
+
+Pi 5 as above, two runs within 1%. The Pi had no `vec` or `aabb` figure before this round.
+
+| Kernel | Before ms | Now ms | Change | Now ÷ native |
+| --- | ---: | ---: | ---: | ---: |
+| mix | 64.6 | 64.7 | 0% | 1.32 |
+| sieve | 496.3 | 458.6 | −8% | 1.75 |
+| sort | 108.7 | 93.5 | −14% | 1.20 |
+| hash | 192.2 | 153.1 | −20% | 2.16 |
+| crc | 113.3 | 92.3 | −19% | 1.29 |
+| matmul | 244.5 | 199.2 | −19% | 1.22 |
+| nbody | 510.2 | 296.4 | −42% | 2.78 |
+| saxpy | 340.0 | 238.7 | −30% | 2.08 |
+| vec | | 731.6 | | 1.54 |
+| aabb | | 432.0 | | 1.74 |
+| interp | 428.2 | 215.3 | −50% | 1.48 |
+| calls | 164.8 | 166.6 | +1% | 2.36 |
+| Geometric mean of the ratios | 2.14 | 1.68 | | |
+
+Windows x64 as above, best of three processes. "Before" was measured at the start of this round with all twelve kernels.
+
+| Kernel | Before ms | Now ms | Change | Now ÷ native |
+| --- | ---: | ---: | ---: | ---: |
+| mix | 44.3 | 37.4 | −16% | 1.23 |
+| sieve | 173.2 | 126.5 | −27% | 1.85 |
+| sort | 47.4 | 43.6 | −8% | 1.03 |
+| hash | 83.7 | 65.8 | −21% | 1.58 |
+| crc | 51.5 | 45.8 | −11% | 1.15 |
+| matmul | 147.0 | 123.4 | −16% | 1.53 |
+| nbody | 284.9 | 73.7 | −74% | 1.37 |
+| saxpy | 143.3 | 73.7 | −49% | 1.89 |
+| vec | 1169.5 | 377.1 | −68% | 2.47 |
+| aabb | 218.8 | 133.5 | −39% | 1.51 |
+| interp | 222.9 | 282.0 | +27% | 4.06 |
+| calls | 77.5 | 77.9 | +1% | 1.89 |
+| Geometric mean of the ratios | 2.18 | 1.67 | | |
+
+- **`interp` on Windows is a layout effect.** Its loop is one indirect jump per bytecode, and the same instructions with a few bytes of padding before them ran in 245 to 342 ms. The jump table took it from 428 to 215 ms on the Pi.
+- **The counting pass** for the registers a call does not preserve took `nbody` from 350 to 297 ms and `vec` from 820 to 732 ms on the Pi. It made no difference to Chopper 2's physics step there.
+
+#### Compile speed and code size, second round
+
+Chopper 2's physics `main.wasm` (9,434 functions, 6,782,157 bytes of function bodies), 16 workers on the PC, eight runs each interleaved with the last commit's compiler.
+
+| Target | Last commit | Now | Code at last commit | Code now |
+| --- | ---: | ---: | ---: | ---: |
+| AArch64 | 31.4 to 34.8 ms | 34.8 to 39.3 ms | 27,656,800 bytes | 17,533,144 bytes |
+| Windows x64 | 33.2 to 34.7 ms | 35.1 to 38.2 ms | | 18,575,223 bytes |
+| Linux x64 | | 37.5 to 39.3 ms | | 20,409,601 bytes |
+
+- **The counting pass** is about 5% of the AArch64 time on the PC (34.6 ms median without it, 36.5 with).
+- **On the Pi 5** the player reported 127 ms to compile the cartridge at the last commit and 129 to 133 ms now, over four runs.
+
+#### Tried and dropped
+
+- **A constant pool for x64 float constants** (one load in place of a move through an integer register): no change in any kernel.
+- **Float `select` on an integer condition in vector registers on x64:** `vec` went from 370 to 390 ms. The integer form with `cmov` stays.
+
+### What is still slow
+
+- **`vec` on x64 (2.5 times native).** `min`, `max` and clamps with a constant take a compare, two masks and an or through XMM0 and XMM1, and a function with more than ten float locals keeps the rest in the frame.
+- **Float code on the Pi: `nbody` 2.8, `saxpy` 2.1.** Float values still pass through frame slots at block boundaries, and a loop's exit test and index arithmetic are not combined with the access.
+- **`hash` and `calls` (2.2 to 2.4 on the Pi).** Arguments and results of a call travel through the frame, and every call goes through the address table.
+- **`interp` on x64** depends on where the indirect jump lands, as above.
+
 ## Async GPU and Web Audio preparation
 
 December 27, 2026. Local builds based on `ae13021`. The same two cartridges ran on Windows x64 with an RTX 5080, Ubuntu 22.04 under WSL with Mesa llvmpipe, and a physical 2 GB Raspberry Pi 5 with V3D 7.1 and Wayland. The packed players measured 6,581,760, 6,210,664 and 5,619,536 bytes respectively. WSL used `ZEUS_SOFTWARE_GPU=1` and dummy SDL audio. Software Vulkan timings do not predict native Linux GPU performance.

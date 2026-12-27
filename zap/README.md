@@ -29,7 +29,7 @@ Create one `Engine::new(Default::default())?` and keep its worker pool alive. Ca
 
 ## Compilation and storage
 
-Functions are validated while lowering to machine instructions. The compiler reuses parser allocations, keeps frequently used locals in registers, folds integer constants and fuses some comparisons with their consumers. It emits scalar arithmetic, SIMD and atomic data operations inline, using the host CPU's available instructions. Bulk operations, allocation, thread waits, notifications and exceptions use dedicated runtime routines. Calls use an indexed array of resolved addresses, so large AArch64 images can call across the branch range without relinking whole modules.
+Functions are validated while lowering to machine instructions. The compiler reuses parser allocations, keeps frequently used locals in registers and the values between an instruction and its use in scratch registers, folds integer constants and fuses integer and float comparisons with the branch or `select` that follows. The memory's address stays in a register, and a `br_table` of four or more targets jumps through a table. It emits scalar arithmetic, SIMD and atomic data operations inline, using the host CPU's available instructions. Bulk operations, allocation, thread waits, notifications and exceptions use dedicated runtime routines. Calls use an indexed array of resolved addresses, so large AArch64 images can call across the branch range without relinking whole modules.
 
 Workers compile independent groups of functions. One writer copies the previous group into its final memory location in Wasm order while the next group compiles. Output is deterministic across worker counts. `Config::threads` defaults to the physical core count. `working_bytes` defaults to 192 MiB and guides batching and maximum function size. It is a scheduling budget. The input, native image, module metadata, individual large code expansions and runtime memory require additional space.
 
@@ -51,6 +51,8 @@ cargo test -p zap --locked --release
 cargo clippy -p zap --locked --release --all-targets -- -D warnings
 cargo test -p zeus-runtime --locked --release
 ```
+
+To measure the generated code, `cargo run -p zap --release --example bench` builds the kernels in [bench/kernels](bench/kernels/src/lib.rs) for wasm32 and for the host, times both and compares their checksums. It needs the `wasm32-wasip1-threads` target. The [example](examples/bench.rs) lists the options for compile-only runs, other machines, native code dumps and a count of a module's instructions.
 
 Tests exercise native execution, host imports, traps, threads, tables,
 exceptions, SIMD, cancellation and deterministic compilation. The game tests also

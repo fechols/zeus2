@@ -1,4 +1,6 @@
 //! Scalar numeric instructions. x9/rax is the integer result, v0/xmm0 the float result.
+//! Other values wait in registers while these run: the head of `code.rs`
+//! lists the few a lowering may write.
 use super::*;
 
 impl Code {
@@ -6,8 +8,8 @@ impl Code {
         self.top = None;
         match k {
             0x5b | 0x5c | 0x61 | 0x62 => {
-                self.vload(0, a);
-                self.vload(1, b);
+                self.fload(0, a);
+                self.fload(1, b);
                 let ne = k == 0x5c || k == 0x62;
                 if self.arm() {
                     self.w(if k >= 0x61 {
@@ -47,13 +49,12 @@ impl Code {
             0x8b..=0xa6 => {
                 let double = k >= 0x99;
                 let op = if double { k - 0x99 } else { k - 0x8b };
-                self.vload(0, a);
+                self.fload(0, a);
                 if op >= 11 {
-                    self.vload(1, b)
+                    self.fload(1, b)
                 }
                 match op {
                     0 | 1 | 13 => {
-                        let sign = if double { 1u64 << 63 } else { 1 << 31 };
                         if self.arm() && op != 13 {
                             let w = if op == 0 {
                                 0x1e20c000 /* fabs s0,s0 */
@@ -61,29 +62,43 @@ impl Code {
                                 0x1e214000 /* fneg s0,s0 */
                             };
                             self.w(w | ((double as u32) << 22))
-                        } else {
+                        } else if self.arm() {
                             self.load(0, Arg::Fp(0));
-                            if op == 13 {
-                                self.load(1, Arg::Fp(1));
-                                if self.arm() {
-                                    self.w(if double {
-                                        0xb340f92a /* bfxil x10,x9,#0,#63 */
-                                    } else {
-                                        0x3300792a /* bfxil w10,w9,#0,#31 */
-                                    });
-                                    self.w(0xaa0a03e9); // mov x9,x10
-                                } else {
-                                    self.xi(2, sign);
-                                    self.x(&[0x48, 0x31, 0xc1, 0x48, 0x21, 0xd1, 0x48, 0x31, 0xc8]); // xor rcx,rax;and rcx,rdx;xor rax,rcx
-                                }
-                            } else if double {
-                                self.x(&[0x48, 15, 0xba, if op == 0 { 0xf0 } else { 0xf8 }, 63]);
+                            self.load(1, Arg::Fp(1));
+                            self.w(if double {
+                                0xb340f92a /* bfxil x10,x9,#0,#63 */
                             } else {
-                                self.x(&[if op == 0 { 0x25 } else { 0x35 }]);
-                                self.w(if op == 0 { 0x7fffffff } else { 0x80000000 })
-                            }
+                                0x3300792a /* bfxil w10,w9,#0,#31 */
+                            });
+                            self.w(0xaa0a03e9); // mov x9,x10
                             self.store(s);
                             return;
+                        } else {
+                            // Where the value is, with a mask made in xmm1
+                            // by shifts: 0x72 shifts its 32-bit lanes and
+                            // 0x73 its 64-bit ones.
+                            let shift = if double { 0x73 } else { 0x72 };
+                            let bits = if double { 63 } else { 31 };
+                            match op {
+                                0 => self.x(&[
+                                    0x66, 15, 0x76, 0xc9, // pcmpeqd xmm1,xmm1
+                                    0x66, 15, shift, 0xd1, 1, // psrl xmm1,1
+                                    15, 0x54, 0xc1, // andps xmm0,xmm1
+                                ]),
+                                1 => self.x(&[
+                                    0x66, 15, 0x76, 0xc9, // pcmpeqd xmm1,xmm1
+                                    0x66, 15, shift, 0xf1, bits, // psll xmm1,31 or 63
+                                    15, 0x57, 0xc1, // xorps xmm0,xmm1
+                                ]),
+                                // The sign in which the two differ, alone,
+                                // flips the first one's where they do.
+                                _ => self.x(&[
+                                    15, 0x57, 0xc8, // xorps xmm1,xmm0
+                                    0x66, 15, shift, 0xd1, bits, // psrl xmm1,31 or 63
+                                    0x66, 15, shift, 0xf1, bits, // psll xmm1,31 or 63
+                                    15, 0x57, 0xc1, // xorps xmm0,xmm1
+                                ]),
+                            }
                         }
                     }
                     2..=5 => self.round(double, op - 2, false),
@@ -97,7 +112,7 @@ impl Code {
                     11 | 12 => self.minmax(double, op == 12, false),
                     _ => unreachable!(),
                 }
-                self.vstore(0, s);
+                self.float_result(s);
                 return;
             }
             0xa8..=0xab | 0xae..=0xb1 | 0xc5..=0xcc => {
@@ -109,11 +124,11 @@ impl Code {
                 } else {
                     k - 0xa8
                 };
-                self.vload(0, a);
+                self.fload(0, a);
                 self.truncate(t & 2 != 0, t >= 4, t & 1 != 0, sat);
             }
             0xb6 | 0xbb => {
-                self.vload(0, a);
+                self.fload(0, a);
                 if self.arm() {
                     self.w(if k == 0xbb {
                         0x1e22c000 /* fcvt d0,s0 */
@@ -123,7 +138,7 @@ impl Code {
                 } else {
                     self.x(&[if k == 0xbb { 0xf3 } else { 0xf2 }, 15, 0x5a, 0xc0]);
                 }
-                self.vstore(0, s);
+                self.float_result(s);
                 return;
             }
             0xb2..=0xba => {
@@ -168,7 +183,7 @@ impl Code {
                         self.x(&[15, 0x2a, 0xc0])
                     }
                 }
-                self.vstore(0, s);
+                self.float_result(s);
                 return;
             }
             0xbd | 0xbf => self.load(0, a),
@@ -420,7 +435,7 @@ impl Code {
         for r in 2..=last {
             let i = self.vectors[(r - 2) as usize];
             if i == u32::MAX {
-                break;
+                continue;
             }
             if save {
                 self.vstore(r, i)

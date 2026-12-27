@@ -1,4 +1,5 @@
 //! Instance state, checked funcref calls and sequentially consistent atomics.
+//! The head of `code.rs` lists the registers a lowering may write.
 use super::*;
 use crate::runtime::{TableView, Vm};
 use std::mem::offset_of;
