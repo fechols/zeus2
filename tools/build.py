@@ -172,7 +172,10 @@ def main():
             shutil.copy2(ROOT / "assets/opus-COPYING.txt", options.out)
         else:
             # The packer is of no use without what a game is compiled against.
-            shutil.copytree(ROOT / "sdk", options.out / "sdk", dirs_exist_ok=True)
+            shutil.copytree(ROOT / "sdk", options.out / "sdk", dirs_exist_ok=True,
+                            ignore=shutil.ignore_patterns("target", ".zeus", "libzeus.a"))
+            subprocess.run([sys.executable, ROOT / "tools/rust-sdk.py", "--out",
+                            options.out / "sdk/rust/sys"], check=True)
         # What is compiled in, with the licences it is given out under.
         listed = options.out / ("THIRD-PARTY-zeus-cart.txt" if options.cart else "THIRD-PARTY.txt")
         count, bare = notices.write(name, target, listed, ("cargo", "+" + NIGHTLY), upx=upx)

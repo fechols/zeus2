@@ -32,7 +32,7 @@ Zeus 2 is a **retro game console for Windows, Linux and Raspberry Pi 5**. Each g
 - Hardware-accelerated **2D and 3D graphics** with programmable shaders for lighting, shadows and visual effects
 - Compressed textures and GPU compute shaders
 - 360p, 540p, 720p, 1080p, 1440p and 2160p resolution settings
-- 30, 60 and 120 FPS limits, plus uncapped play
+- Display refresh or a 30, 60 or 120 FPS cap, with ordered presentation
 - Windowed, borderless, fullscreen and fullscreen windowed modes with a live frame-time display
 
 ## 🔊 High-quality audio
@@ -156,17 +156,17 @@ The launcher hides languages that lack a supported font and falls back to Englis
 
 ## Making a game
 
-Start with the [C and C++ SDK guide](sdk/README.md#the-smallest-game) or explore the [ten example cartridges](sdk/examples). Try [Flight](sdk/examples/flight) for independent controls and rendering, [Spin](sdk/examples/spin) for a first triangle, [Tone](sdk/examples/tone) for audio, [Orbit](sdk/examples/orbit) for 3D sound on headphones or [Stress](sdk/examples/stress) for a scene with 250 spinning cubes, shadows and multithreaded processing.
+Start with the [C, C++23 and Rust SDK guide](sdk/README.md#a-first-picture) or explore the [example cartridges](sdk/examples). Try [Flight](sdk/examples/flight) for independent controls and rendering, [Spin](sdk/examples/spin) for a first triangle, [Tone](sdk/examples/tone) for audio, [Orbit](sdk/examples/orbit) for 3D sound on headphones or [Stress](sdk/examples/stress) for a scene with 250 spinning cubes, shadows and multithreaded processing.
 
 A version 3 `.zcart` contains one WASM32 program, its assets and any shaders. The packer writes checked Zstd frames for the directory and every file. Zeus checks the entire cartridge before running the game, including files only accessed through `fetchRange`. Every game shader must match a declared SPIR-V 1.6 file byte for byte. The packer and sandboxed worker use the Khronos validator. SDL and wgpu retain their private shaders. See the [migration instructions](sdk/README.md#updating-an-existing-game) for older projects.
 
-Run `zeus-cart new mygame` for an animated starter. Use [developer saves](sdk/README.md#while-you-work) to carry progress across builds and [fixed frame timestamps](sdk/README.md#testing-with-no-window) to compare test runs.
+Run `zeus-cart new --lang rust mygame`, `zeus-cart new --lang cpp mygame` or `zeus-cart new mygame` for an animated starter. For Rust, install the `wasm32-wasip1-threads` target and run `zeus-cart dev mygame`. The packaged SDK includes the event loop and bindings. Use [developer saves](sdk/README.md#while-you-work) to carry progress across builds and [fixed frame timestamps](sdk/README.md#testing-with-no-window) to compare test runs.
 
 ## Building
 
 If you have the release source archive, extract it, enter `zeus2/` and skip the Git submodule command. The archive contains both submodules and the Cargo dependency sources. Install the same toolchain and build tools as for a checkout.
 
-Use a Git checkout with the two Khronos submodules (the third folder in `vendor`, [web-audio-api](vendor/web-audio-api/ZEUS-PATCHES.md), is an ordinary one), Python 3.10+, Rust with `rust-src`, CMake and a native C/C++ toolchain. Run these commands from the repository root. On Windows, use a Visual Studio developer PowerShell with the Windows SDK, clang-cl, Ninja and either dumpbin or llvm-readobj. On Linux, use GCC, binutils, pkg-config and the development files for SDL's platform backends. Substitute `python3` for `python` on Linux.
+Packaging the SDK with `--cart` also requires WASI SDK 35 to build its Wasm support archive. Use a Git checkout with the two Khronos submodules (the third folder in `vendor`, [web-audio-api](vendor/web-audio-api/ZEUS-PATCHES.md), is an ordinary one), Python 3.10+, Rust with `rust-src`, CMake and a native C/C++ toolchain. Run these commands from the repository root. On Windows, use a Visual Studio developer PowerShell with the Windows SDK, clang-cl, Ninja and either dumpbin or llvm-readobj. On Linux, use GCC, binutils, pkg-config and the development files for SDL's platform backends. Substitute `python3` for `python` on Linux.
 
 ```sh
 git submodule update --init vendor/spirv-tools vendor/spirv-headers
@@ -174,6 +174,8 @@ rustup toolchain install nightly-2026-11-09 --profile minimal --component rust-s
 python tools/build.py --out target/release
 python tools/build.py --cart --out target/release
 ```
+
+If an incremental build cannot link `Zeus_SDLCapture` or `Zeus_SDLCollect`, rebuild the cached SDL library. For example, on Windows run `cargo clean -p sdl3-sys --target-dir target/dist-s --target x86_64-pc-windows-msvc --release` for the default release build or `cargo clean -p sdl3-sys --profile checks` for the tests, then repeat the build.
 
 The first build produces the `zeus2` player. The second produces `zeus-cart`, the separate developer tool for packing and validating games. Both use **`-Os`** by default.
 
@@ -188,7 +190,7 @@ Native Pi builds automatically select Cortex-A76. For a Pi 5 cross-build on x64 
 
 The pinned nightly rebuilds the Rust standard library with the target CPU and optimization flags. [The build script](tools/build.py) uses one codegen unit, fat LTO, symbol stripping and panic unwinding. It checks direct imports, the embedded outline and the active player dependency tree. It enforces a **30,000,000-byte limit** on the Windows player.
 
-Run the workspace tests with Cargo. To build and play all ten examples, install the [SDK prerequisites](sdk/README.md#what-you-need) and run the example check in a POSIX shell such as Git Bash on Windows.
+Run the workspace tests with Cargo. To build and play all ten examples, install the [SDK prerequisites](sdk/README.md#what-you-need) and run the example check in a POSIX shell such as Git Bash on Windows. The language tests also need the Rust game target.
 
 ```sh
 cargo test --locked --profile checks --workspace --features zeus-cart/tool
@@ -196,6 +198,9 @@ python tools/check-upx.py
 sh tools/check-examples.sh
 sh tools/check-usability.sh
 python tools/check-video.py
+python tools/check-audio.py
+rustup target add wasm32-wasip1-threads
+python tools/check-languages.py
 ```
 
 The video check requires FFmpeg. It remuxes the bundled example into IVF and ordinary and fragmented MP4, runs ordinary and Turbo cartridges, checks seeking and single-tile rejection and compares texture readback with CPU copies. Add `--threads 1 4 --tiles 2x2` to measure decoding with libaom test clips. Run again with `--tiles 2x1` for comparison.
@@ -238,7 +243,7 @@ Run the benchmark on the target machine. For the Pi commands below, copy the can
 ```sh
 python3 benchmark.py --s zeus2-s --z zeus2-z --cart stress.zcart --output size.json --stage zeus2
 python3 benchmark.py --s zeus2-s --z zeus2-z --o2 zeus2-2 --cart stress.zcart --output compare.json
-python3 benchmark.py --s zeus2-s --z zeus2-z --o2 zeus2-2 --cart stress.zcart --seconds 6 --uncapped --output window.json
+python3 benchmark.py --s zeus2-s --z zeus2-z --o2 zeus2-2 --cart stress.zcart --seconds 6 --display-refresh --output window.json
 ```
 
 To compare two releases built with the same flags, substitute `--baseline path/to/previous-player` for `--z zeus2-z`.

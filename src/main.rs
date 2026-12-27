@@ -264,19 +264,20 @@ fn scripted_ticks(player: &sandbox::Session, sample: &mut InputTick, target: u64
 }
 
 /// In timed headless runs the clock keeps ticking even if a frame is late.
-fn timed_wait(player: &mut sandbox::Session, sample: &mut InputTick, start: Instant,
-    deadline: Instant, pending: bool) -> Result<()> {
+fn timed_wait(player: &mut sandbox::Session, sample: &mut InputTick, start: Instant, deadline: Instant) -> Result<()> {
     loop {
         let now = Instant::now();
-        if now >= deadline { return Ok(()) }
+        if now >= deadline {
+            return Ok(());
+        }
         let next = start + Duration::from_secs_f64(sample.sequence as f64 / INPUT_HZ as f64);
         let delay = deadline.min(next).saturating_duration_since(now);
-        if pending {
-            if player.wait(delay) { return Ok(()) }
-        } else {
-            std::thread::sleep(delay);
+        if player.wait(delay) {
+            return Ok(());
         }
-        if next >= deadline { return Ok(()) }
+        if next >= deadline {
+            return Ok(());
+        }
         scripted_ticks(player, sample, sample.sequence + 1, None)?;
     }
 }
@@ -310,13 +311,13 @@ fn headless(opts: Options, root: PathBuf, mut settings: library::Settings, repor
     let loading = Instant::now();
     let (mut frames, mut presented, mut samples, mut startup_ms) = (0, 0, 0, 0);
     let (mut first_image, mut picture) = (None, None);
+    let digest_frame = |pixels: std::sync::Arc<Vec<u8>>| std::thread::spawn(move || hex::encode(Sha256::digest(&*pixels)));
     let (mut timing, mut readback) = (Vec::new(), Vec::new());
     let (mut driver, mut undeclared, mut errors, mut peak) = (None, 0, 0, 0f32);
     let mut wanted = 0;
     let mut sample = InputTick::default();
-    // `--seconds N` plays that long at 60 frames a second in place of
-    // `--frames`: what a game that loads as it goes needs to be recorded.
-    let paced = opts.seconds.map(Duration::from_secs_f64);
+    // Both headless clocks run uncapped. Wall time bounds a timed run.
+    let duration_limit = opts.seconds.map(Duration::from_secs_f64);
     let mut charged = 0;
     let mut reason = "frames";
     let mut startup = None;
@@ -324,15 +325,26 @@ fn headless(opts: Options, root: PathBuf, mut settings: library::Settings, repor
     let play = (|| -> Result<()> {
         startup = Some(player.ready(Duration::from_secs(opts.timeout.unwrap_or(90)))?.context("startup timed out")?);
         let start = *start.insert(Instant::now());
-        for _ in 0..if paced.is_some() { u32::MAX } else { opts.frames } {
-            settings.account(&root, start.elapsed().as_secs(), &mut charged, false)?;
-            if settings.player().expired() {
-                reason = "time_limit";
+        let mut commands = input::Commands::default();
+        let (mut backlog, mut blocked, mut finished) = (0, false, false);
+        loop {
+            if duration_limit.is_none() && frames >= opts.frames {
+                finished = true
+            }
+            if finished && backlog == 0 {
                 break;
             }
-            if paced.is_some_and(|d| start.elapsed() >= d) && frames != 0 {
+            let pump = finished || blocked;
+            settings.account(&root, start.elapsed().as_secs(), &mut charged, false)?;
+            if !finished && settings.player().expired() {
+                reason = "time_limit";
+                finished = true;
+                continue;
+            }
+            if !finished && duration_limit.is_some_and(|d| start.elapsed() >= d) && frames != 0 {
                 reason = "seconds";
-                break;
+                finished = true;
+                continue;
             }
             let tick = Instant::now();
             let elapsed = match opts.fixed_step {
@@ -340,72 +352,89 @@ fn headless(opts: Options, root: PathBuf, mut settings: library::Settings, repor
                 None if frames == 0 => 0.,
                 None => start.elapsed().as_secs_f64() * 1000.,
             };
-            let target = if opts.fixed_step.is_some() || paced.is_some() {
+            let target = if opts.fixed_step.is_some() || duration_limit.is_some() {
                 ((elapsed * INPUT_HZ as f64 / 1000. + 1e-4).floor() as u64).saturating_add(1)
             } else {
                 2 * u64::from(frames) + 1
             };
-            let update = devices.as_mut().map(|d| d.frame(frames, wanted, elapsed));
-            scripted_ticks(&player, &mut sample, target, update)?;
-            player.send(&Frame { elapsed, sequence: sample.sequence, quit: false })?;
+            if !pump {
+                let update = devices.as_mut().map(|d| d.frame(frames, wanted, elapsed));
+                scripted_ticks(&player, &mut sample, target, update)?;
+            }
+            player.send(&Frame {
+                elapsed,
+                sequence: sample.sequence,
+                quit: false,
+                pump,
+                released: 0,
+                device_results: commands.collect(elapsed, false),
+            })?;
             let wait = Duration::from_secs(opts.timeout.unwrap_or(if frames == 0 { 90 } else { 30 }));
-            let out = if let Some(length) = paced {
+            let out = if let Some(length) = duration_limit.filter(|_| !pump) {
                 let deadline = (start + length).min(tick.checked_add(wait).unwrap_or(start + length));
-                timed_wait(&mut player, &mut sample, start, deadline, true)?;
+                timed_wait(&mut player, &mut sample, start, deadline)?;
                 let reply = player.receive(Duration::ZERO)?;
                 if reply.is_none() && start.elapsed() >= length {
                     reason = "seconds";
-                    break;
+                    finished = true;
+                    player.receive(wait.saturating_sub(tick.elapsed()))?
+                } else {
+                    reply
                 }
-                reply
             } else {
                 player.receive(wait)?
-            }.context("frame timed out")?;
-            frames += 1;
+            }
+            .context("frame timed out")?;
+            if !pump {
+                frames += 1;
+            }
+            backlog = out.pending_pictures;
+            blocked = out.blocked;
             undeclared = out.undeclared_pipelines;
             errors = out.errors;
             wanted = out.sensors;
             if !out.pipelines.is_empty() {
                 pipelines = out.pipelines
             }
-            if out.driver.is_some() { driver = out.driver; }
+            if out.driver.is_some() {
+                driver = out.driver;
+            }
             if !out.rgba.is_empty() {
+                ensure!(out.picture_sequence == presented as u64 + 1, "out of order frame");
+                let pixels = std::sync::Arc::new(out.rgba);
                 if presented == 0 {
                     startup_ms = loading.elapsed().as_millis();
-                    first_image = Some(hex::encode(Sha256::digest(&out.rgba)));
+                    first_image = Some(digest_frame(pixels.clone()));
                 } else {
                     timing.push(tick.elapsed().as_micros() as u64);
                     readback.push(out.readback_us);
                 }
                 presented += 1;
-                picture = Some((out.width, out.height, out.rgba));
+                picture = Some((out.width, out.height, pixels));
             }
             samples += out.audio.len() / 8;
             peak = out.audio.as_chunks::<4>().0.iter().map(|b| f32::from_le_bytes(*b).abs()).fold(peak, f32::max);
+            commands.lock(out.lock_id, true);
             for e in &out.effects {
+                commands.rumble(e, true, elapsed);
                 eprintln!("effect: pad {} for {} ms, strong {} weak {}", e.index, e.duration, e.strong, e.weak)
             }
             if out.done {
                 reason = "game_exit";
-                break;
-            }
-            if let Some(length) = paced {
-                let next = start + Duration::from_secs_f64(f64::from(frames) / 60.).min(length);
-                timed_wait(&mut player, &mut sample, start, next, false)?;
+                finished = true;
             }
         }
         Ok(())
     })();
     let elapsed = start.map_or(Duration::ZERO, |s| s.elapsed());
+    let final_image = picture.as_ref().filter(|_| presented > 1).map(|(_, _, pixels)| digest_frame(pixels.clone()));
     let log = player.log.clone();
     let (guest_exit, stop) = player.stop();
     let (log, log_cut) = log.lock().map(|l| l.clone()).unwrap_or_default();
     let save = settings.account(&root, elapsed.as_secs(), &mut charged, true);
-    let image = if presented <= 1 {
-        first_image.clone()
-    } else {
-        picture.as_ref().map(|(_, _, bytes)| hex::encode(Sha256::digest(bytes)))
-    };
+    let hashed = |job: std::thread::JoinHandle<String>| job.join().map_err(|_| anyhow::anyhow!("screenshot hash worker failed"));
+    let first_image = first_image.map(hashed).transpose()?;
+    let image = final_image.map(hashed).transpose()?.or_else(|| first_image.clone());
     timing.sort_unstable();
     readback.sort_unstable();
     *report = serde_json::json!({

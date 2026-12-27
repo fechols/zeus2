@@ -310,11 +310,6 @@ WGPUCommandEncoder wgpuDeviceCreateCommandEncoder(WGPUDevice device, WGPUCommand
     return (WGPUCommandEncoder)(uintptr_t)__wgpu_call(WGPU_CALL_DEVICE_CREATE_COMMAND_ENCODER, a, 2);
 }
 
-WGPUComputePipeline wgpuDeviceCreateComputePipeline(WGPUDevice device, WGPUComputePipelineDescriptor const * descriptor) {
-    uint64_t a[] = { (uint64_t)(uintptr_t)device, (uint64_t)(uintptr_t)descriptor };
-    return (WGPUComputePipeline)(uintptr_t)__wgpu_call(WGPU_CALL_DEVICE_CREATE_COMPUTE_PIPELINE, a, 2);
-}
-
 WGPUPipelineLayout wgpuDeviceCreatePipelineLayout(WGPUDevice device, WGPUPipelineLayoutDescriptor const * descriptor) {
     uint64_t a[] = { (uint64_t)(uintptr_t)device, (uint64_t)(uintptr_t)descriptor };
     return (WGPUPipelineLayout)(uintptr_t)__wgpu_call(WGPU_CALL_DEVICE_CREATE_PIPELINE_LAYOUT, a, 2);
@@ -328,11 +323,6 @@ WGPUQuerySet wgpuDeviceCreateQuerySet(WGPUDevice device, WGPUQuerySetDescriptor 
 WGPURenderBundleEncoder wgpuDeviceCreateRenderBundleEncoder(WGPUDevice device, WGPURenderBundleEncoderDescriptor const * descriptor) {
     uint64_t a[] = { (uint64_t)(uintptr_t)device, (uint64_t)(uintptr_t)descriptor };
     return (WGPURenderBundleEncoder)(uintptr_t)__wgpu_call(WGPU_CALL_DEVICE_CREATE_RENDER_BUNDLE_ENCODER, a, 2);
-}
-
-WGPURenderPipeline wgpuDeviceCreateRenderPipeline(WGPUDevice device, WGPURenderPipelineDescriptor const * descriptor) {
-    uint64_t a[] = { (uint64_t)(uintptr_t)device, (uint64_t)(uintptr_t)descriptor };
-    return (WGPURenderPipeline)(uintptr_t)__wgpu_call(WGPU_CALL_DEVICE_CREATE_RENDER_PIPELINE, a, 2);
 }
 
 WGPUSampler wgpuDeviceCreateSampler(WGPUDevice device, WGPUSamplerDescriptor const * descriptor) {

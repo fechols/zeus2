@@ -1,9 +1,9 @@
 //! What a cartridge imports. `web.*` is what the SDK's `web.h` builds the
 //! W3C interfaces on; the rest is the little of WASI the C library itself
 //! needs. Every function takes and returns raw 64-bit words.
-use crate::{Call, Closed, compression, fonts, ipc};
+use crate::{Call, Closed, ipc};
 use anyhow::{Result, anyhow, ensure};
-use std::sync::{Arc, Mutex, atomic::Ordering::*};
+use std::sync::atomic::Ordering::*;
 
 pub(crate) type Host = fn(&mut Call<'_>, &[u64]) -> Result<u64>;
 
@@ -19,28 +19,19 @@ pub(crate) fn import(ns: &str, name: &str) -> Option<Host> {
         ("web", "language") => language,
         // `window.innerWidth` and `innerHeight`: the picture the player chose.
         ("web", "inner") => |c, a| Ok(if a[0] == 0 { c.data.launch.width } else { c.data.launch.height } as u64),
-        ("web", "asset") => asset,
-        ("web", "fonts") => |c, a| give(c, &fonts::records(), a[0], a[1]),
-        ("web", "font") => font,
-        ("web", "estimate") => estimate,
-        ("web", "key_label") => key_label,
-        ("web", "compression") => compression,
-        ("web", "file_read") => file_read,
-        ("web", "file_write") => file_write,
-        ("web", "file_remove") => file_remove,
-        ("web", "file_mkdir") => |c, a| Ok(store(c, "mkdir", text(c, a[0], a[1])?, vec![])?.is_some() as u64),
-        ("web", "file_list") => file_list,
+        ("web.v2", "operation") => super::jobs::operation,
         ("web", "gamepads") => gamepads,
         ("web", "input_tick") => super::input::tick,
         ("web", "event") => event,
-        ("web", "effect") => effect,
-        ("web", "pointer_lock") => pointer_lock,
+        ("web.v2", "effect") => effect,
+        ("web.v2", "pointer_lock") => pointer_lock,
         ("web", "keyboard") => keyboard,
         ("web", "sensor") => sensor,
         ("web", "sensor_read") => sensor_read,
-        ("web", "wgpu") => wgpu,
-        ("web", "audio") => audio,
-        ("web", "codecs") => codecs,
+        ("web.v2", "wgpu") => wgpu,
+        ("web.v2", "audio") => audio,
+        ("web.v2", "codecs") => codecs,
+        ("web.v2", "demux") => demux,
         ("zeus", "rank") => |c, _| Ok(c.data.rank as u64),
         ("zeus", "ranks") => |c, _| Ok(c.data.team.as_ref().map_or(1, |t| t.bus.memories.len() as u64)),
         ("zeus", "frame_rank") => |c, a| Ok(c.data.team.as_ref().filter(|_| !c.data.helper)
@@ -99,7 +90,7 @@ fn bytes(c: &Call<'_>, at: u64, len: u64) -> Result<Vec<u8>> {
     c.memory.read(at, &mut v)?;
     Ok(v)
 }
-fn text(c: &Call<'_>, at: u64, len: u64) -> Result<String> {
+pub(super) fn text(c: &Call<'_>, at: u64, len: u64) -> Result<String> {
     ensure!(len <= 4096, "name too long");
     Ok(String::from_utf8(bytes(c, at, len)?)?)
 }
@@ -131,62 +122,8 @@ fn hidden(c: &mut Call<'_>, _: &[u64]) -> Result<u64> {
 fn language(c: &mut Call<'_>, a: &[u64]) -> Result<u64> {
     give(c, c.data.launch.locale.as_bytes(), a[0], a[1])
 }
-/// `fetch` of a file in the cartridge: (url, length, offset, to, room).
-/// Answers the file's size, or -1 if it has no such file.
-///
-/// A texture of the manifest is one picture for every GPU. `name?info` is
-/// its `TextureInfo` for this console, and `name?level=N&layer=M` that
-/// image as the blocks or pixels this console's GPU reads.
-fn asset(c: &mut Call<'_>, a: &[u64]) -> Result<u64> {
-    let url = text(c, a[0], a[1])?;
-    let (name, query) = url.split_once('?').unwrap_or((&url, ""));
-    let game = &c.data.game;
-    let Some(size) = game.file_len(name) else {
-        return Ok(u64::MAX);
-    };
-    if let Some(texture) = game.manifest.textures.get(name).filter(|_| !query.is_empty()) {
-        // A fetch asks twice, for the size and then the bytes.
-        let mut last = c.data.fetched.lock().unwrap();
-        if last.0 != url {
-            let data = &game.file(name)?;
-            let caps = c.data.compression;
-            let bytes = if query == "info" {
-                let i = texture.info(data, caps)?;
-                [format(&i.format), i.width, i.height, i.levels, i.layers, i.faces].iter().flat_map(|v| v.to_le_bytes()).collect()
-            } else {
-                let number = |key| query.split('&').find_map(|p| p.strip_prefix(key)?.parse().ok()).unwrap_or(0);
-                texture.image(data, caps, number("level="), number("layer="))?
-            };
-            *last = (url.clone(), bytes);
-        }
-        return ranged(c, &last.1, &a[2..5]);
-    }
-    let mut to = a[3];
-    game.read_range(name, a[2] as usize, a[4] as usize, |part| {
-        c.memory.write(to, part)?;
-        to += part.len() as u64;
-        Ok(())
-    })?;
-    Ok(size as u64)
-}
-/// At most `room` bytes of `data` from `offset` on: (offset, to, room).
-/// Answers the size of all of it.
-fn ranged(c: &Call<'_>, data: &[u8], a: &[u64]) -> Result<u64> {
-    let from = usize::try_from(a[0]).unwrap_or(usize::MAX).min(data.len());
-    give(c, &data[from..], a[1], a[2])?;
-    Ok(data.len() as u64)
-}
-/// `FontData.blob()`: (index, offset, to, room). The file's size, or -1.
-fn font(c: &mut Call<'_>, a: &[u64]) -> Result<u64> {
-    if a[0] == 0 { ranged(c, fonts::bytes(), &a[1..4]) } else { Ok(u64::MAX) }
-}
-/// `navigator.keyboard.getLayoutMap()`, one key of it: (code, to, room).
-fn key_label(c: &mut Call<'_>, a: &[u64]) -> Result<u64> {
-    let label = c.data.launch.layout.iter().find(|k| u64::from(k.0) == a[0]).map(|k| k.1.to_string()).unwrap_or_default();
-    give(c, label.as_bytes(), a[1], a[2])
-}
 /// The `WGPUTextureFormat` of a transcoder's format name.
-fn format(name: &str) -> u32 {
+pub(super) fn format(name: &str) -> u32 {
     let (name, srgb) = name.strip_suffix("-srgb").map_or((name, 0), |n| (n, 1));
     srgb + match name {
         "bc1-rgba-unorm" => 0x32,
@@ -201,100 +138,6 @@ fn format(name: &str) -> u32 {
         "astc-4x4-unorm" => 0x4a,
         "rgba16float" => 0x28,
         _ => 0x16,
-    }
-}
-
-/// `CompressionStream` and `DecompressionStream`: (what to do, the stream or
-/// a new one's format, an address, a size). What each answers is in web.c.
-fn compression(c: &mut Call<'_>, a: &[u64]) -> Result<u64> {
-    let (op, at, size) = (a[0], a[2], a[3]);
-    let mut list = c.data.streams.lock().unwrap();
-    if op < 2 {
-        let free = list.iter().position(Option::is_none).or((list.len() < compression::STREAMS).then_some(list.len()));
-        let (Some(i), Some(stream)) = (free, compression::Stream::new(a[1] as u32, op == 1)) else {
-            return Ok(0);
-        };
-        if i == list.len() {
-            list.push(None)
-        }
-        list[i] = Some(Arc::new(Mutex::new(stream)));
-        return Ok(i as u64 + 1);
-    }
-    let slot = list.get_mut((a[1] as usize).wrapping_sub(1));
-    let stream = if op == 5 { slot.and_then(Option::take) } else { slot.and_then(|s| s.clone()) };
-    drop(list);
-    // Each stream has a lock of its own: several CPUs may each work one.
-    let Some(stream) = stream else {
-        return Ok(if op == 4 { u64::MAX } else { 0 });
-    };
-    let mut stream = stream.lock().unwrap();
-    let result = match op {
-        2 => {
-            let room = stream.room() as u64;
-            stream.write(&bytes(c, at, size.min(room))?) as u64
-        }
-        3 => {
-            stream.close();
-            0
-        }
-        4 => match stream.read(size.min(compression::LIMIT as u64) as usize) {
-            Some(data) => give(c, &data, at, size)?,
-            None => u64::MAX,
-        },
-        _ => 0,
-    };
-    if let Some(message) = stream.integrity_error() {
-        anyhow::bail!("{message}");
-    }
-    Ok(result)
-}
-
-/// A save file is the broker's: it owns the paths and the quota.
-fn store(c: &Call<'_>, op: &str, path: String, bytes: Vec<u8>) -> Result<Option<Vec<u8>>> {
-    let mut guard = c.data.broker.lock().unwrap();
-    let (tx, rx) = &mut *guard;
-    ipc::write(tx, &ipc::Request { op: op.into(), path, bytes })?;
-    let reply: ipc::Reply = ipc::read(rx, ipc::QUOTA + 4096)?;
-    match reply {
-        ipc::Reply::Data(b) => Ok(Some(b.into_vec())),
-        ipc::Reply::Refused => Ok(None),
-        ipc::Reply::Damaged(message) => Err(anyhow!(message)),
-    }
-}
-/// `navigator.storage.estimate()`: usage and quota, 8 bytes each.
-fn estimate(c: &mut Call<'_>, a: &[u64]) -> Result<u64> {
-    let mut reply = store(c, "estimate", String::new(), vec![])?.unwrap_or_default();
-    reply.resize(8, 0);
-    reply.extend((ipc::QUOTA as u64).to_le_bytes());
-    c.memory.write(a[0], &reply)?;
-    Ok(0)
-}
-/// Origin Private File System: read (path, length, to, room). The file's
-/// size, or -1.
-fn file_read(c: &mut Call<'_>, a: &[u64]) -> Result<u64> {
-    match store(c, "read", text(c, a[0], a[1])?, vec![])? {
-        Some(data) => give(c, &data, a[2], a[3]),
-        None => Ok(u64::MAX),
-    }
-}
-/// `createWritable`, `write` and `close` in one: (path, length, from, size).
-fn file_write(c: &mut Call<'_>, a: &[u64]) -> Result<u64> {
-    if a[3] > ipc::QUOTA as u64 {
-        return Ok(0);
-    }
-    let data = bytes(c, a[2], a[3])?;
-    Ok(store(c, "write", text(c, a[0], a[1])?, data)?.is_some() as u64)
-}
-/// `removeEntry`: (path, length, recursive).
-fn file_remove(c: &mut Call<'_>, a: &[u64]) -> Result<u64> {
-    let op = if a.get(2).is_some_and(|&r| r != 0) { "recursive" } else { "remove" };
-    Ok(store(c, op, text(c, a[0], a[1])?, vec![])?.is_some() as u64)
-}
-/// A folder's `keys()`: (path, length, to, room). Their size, or -1.
-fn file_list(c: &mut Call<'_>, a: &[u64]) -> Result<u64> {
-    match store(c, "list", text(c, a[0], a[1])?, vec![])? {
-        Some(names) => give(c, &names, a[2], a[3]),
-        None => Ok(u64::MAX),
     }
 }
 
@@ -318,8 +161,13 @@ fn event(c: &mut Call<'_>, a: &[u64]) -> Result<u64> {
 fn effect(c: &mut Call<'_>, a: &[u64]) -> Result<u64> {
     let f = |i: usize| f64::from_bits(a[i]).clamp(0., 1.) as f32;
     let mut list = c.data.effects.lock().unwrap();
-    if list.len() < 32 {
+    if list.len() >= 32 {
+        return Ok(0);
+    }
+    let id = c.data.jobs.device(c.data.rank, c.data.running);
+    if c.data.running && id != 0 {
         list.push(ipc::Effect {
+            id,
             index: a[0] as u32,
             duration: a[1] as u32,
             strong: f(2),
@@ -328,12 +176,16 @@ fn effect(c: &mut Call<'_>, a: &[u64]) -> Result<u64> {
             right: f(5),
         })
     }
-    Ok(0)
+    Ok(id as u64)
 }
 /// `requestPointerLock` and `exitPointerLock`.
 fn pointer_lock(c: &mut Call<'_>, a: &[u64]) -> Result<u64> {
-    c.data.pointer_lock.store(a[0] != 0, Relaxed);
-    Ok(0)
+    let mut lock = c.data.pointer_lock.lock().unwrap();
+    c.data.jobs.acknowledge(lock.1, ipc::DeviceResult::Refused);
+    let request = a[0] != 0;
+    let id = if request { c.data.jobs.device(c.data.rank, c.data.running) } else { 0 };
+    *lock = (request && c.data.running && id != 0, id);
+    Ok(id as u64)
 }
 /// `Sensor.start()` and `stop()`: (type, on).
 fn sensor(c: &mut Call<'_>, a: &[u64]) -> Result<u64> {
@@ -386,6 +238,13 @@ fn wgpu(c: &mut Call<'_>, a: &[u64]) -> Result<u64> {
         c.memory.read(a[1] + 8 * i as u64, &mut b)?;
         *w = u64::from_le_bytes(b)
     }
+    if a[0] == zeus_gpu::zeus::EVENTS as u64 && words[2] != 0 {
+        std::thread::yield_now();
+        words[2] = 0;
+        if words[1] == 0 {
+            return Ok(0);
+        }
+    }
     Ok(c.data.gpu.lock().unwrap().call(&Guest(c.memory, c.data.rank), a[0] as u32, &words[..n]))
 }
 /// Every `webaudio.h` function, likewise. A worklet's thread waits in here,
@@ -399,29 +258,89 @@ fn audio(c: &mut Call<'_>, a: &[u64]) -> Result<u64> {
         *w = u64::from_le_bytes(b)
     }
     let op = a[0] as u32;
-    if c.data.team.is_some() && op == zeus_audio::WORKLET_WAIT
-        && (!c.data.helper || c.data.worklet != words[0]) { return Ok(0) }
+    if zeus_audio::Engine::is_decode(op) {
+        let rank = c.data.rank;
+        return Ok(c.data.jobs.buffer(rank, words[1] as u32).map_or(0, |data| c.data.audio.decode_shared(rank, words[0], data)));
+    }
+    if zeus_audio::Engine::is_control(op) {
+        return Ok(0);
+    }
+    if let Some(release) = c.data.audio.release_kind(op, words[0]) {
+        if release {
+            c.data.jobs.release_context(c.data.shared.clone(), words[0] as u32)?;
+        }
+        return Ok(0);
+    }
+    if c.data.team.is_some() && op == zeus_audio::WORKLET_WAIT && (!c.data.helper || c.data.worklet != words[0]) {
+        return Ok(0);
+    }
     let result = c.data.audio.call(&Guest(c.memory, c.data.rank), op, &words[..n]);
     if c.data.team.is_some() && !c.data.helper && op == zeus_audio::CREATE_WORKLET {
         c.data.worklet = result;
     }
     Ok(result)
 }
+// The demux helper has its own WASM stack. No pointer crosses rank boundaries.
+fn demux(c: &mut Call<'_>, a: &[u64]) -> Result<u64> {
+    if !c.data.helper && a[0] == 0 {
+        if c.data.media_started {
+            return Ok(0);
+        }
+        c.data.media_started = true;
+        c.data.worklet = u64::MAX;
+        return Ok(1);
+    }
+    ensure!(c.data.helper && c.data.worklet == u64::MAX, "demux requires the reader thread");
+    let name = text(c, a[0], a[1])?;
+    let Some(len) = c.data.game.file_len(&name) else { return Ok(u64::MAX) };
+    if a[3] == 0 {
+        return Ok(len as u64);
+    }
+    let mut count = 0;
+    c.data.game.read_range(&name, a[2] as usize, a[4] as usize, |b| {
+        c.memory.write(a[3] + count, b)?;
+        count += b.len() as u64;
+        Ok(())
+    })?;
+    Ok(count)
+}
 fn codecs(c: &mut Call<'_>, a: &[u64]) -> Result<u64> {
     // The SDK event loop and its callback tables belong to the rank's main thread.
-    if c.data.helper || a[2] > 8 { return Ok((-1i64) as u64) }
+    if (c.data.helper && !(c.data.worklet == u64::MAX && matches!(a[0], 1 | 15))) || a[2] > 8 {
+        return Ok((-1i64) as u64);
+    }
     let mut words = [0u64; 8];
     let args = &mut words[..a[2] as usize];
     for (i, word) in args.iter_mut().enumerate() {
         let mut bytes = [0; 8];
-        if c.memory.read(a[1] + 8 * i as u64, &mut bytes).is_err() { return Ok((-1i64) as u64) }
+        if c.memory.read(a[1] + 8 * i as u64, &mut bytes).is_err() {
+            return Ok((-1i64) as u64);
+        }
         *word = u64::from_le_bytes(bytes);
     }
     let guest = Guest(c.memory, c.data.rank);
-    Ok(c.data.video.call(&guest, a[0] as u32, args, |queue, to, rgba, pixels| {
-        c.data.gpu.lock().unwrap().upload_video(&guest, queue, to, rgba,
-            pixels.width, pixels.height, &pixels.bytes)
-    }))
+    if matches!(a[0], 13 | 14) {
+        use super::jobs::Value;
+        let owner = c.data.rank;
+        let Some(copy) = c.data.video.copy_job(owner, words[0] as u32, words[1] as u32) else { return Ok(0) };
+        let target = if a[0] == 14 {
+            let Ok(dest) = c.data.gpu.lock().unwrap().video_destination(&guest, words[2], words[3], words[1] == 4) else {
+                return Ok(0);
+            };
+            Some(dest)
+        } else {
+            None
+        };
+        return Ok(c.data.jobs.submit(&c.data.shared, owner, super::jobs::Worker::Media, move |_, _| {
+            let Some(pixels) = copy() else { return Ok(Value::Error(3)) };
+            if let Some(upload) = target {
+                Ok(if upload(pixels.width, pixels.height, &pixels.bytes).is_ok() { Value::Number(1) } else { Value::Error(3) })
+            } else {
+                Ok(Value::Data(pixels.bytes))
+            }
+        }));
+    }
+    Ok(c.data.video.call(&guest, a[0] as u32, &words[..a[2] as usize], |_, _, _, _| false))
 }
 impl zeus_video::Memory for Guest<'_> {
     fn owner(&self) -> usize { self.1 }

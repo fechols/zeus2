@@ -3,6 +3,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <web.h>
+#include "promise.h"
 
 #define WEB(name) __attribute__((import_module("web"), import_name(#name)))
 WEB(now) double web_now(void);
@@ -11,30 +12,18 @@ WEB(close) _Noreturn void web_close(void);
 WEB(hidden) int web_hidden(void);
 WEB(inner) int web_inner(int height);
 WEB(language) size_t web_language(char *to, size_t room);
-WEB(asset) int64_t web_asset(const char *name, size_t length, uint64_t offset, void *to, size_t room);
-WEB(fonts) size_t web_fonts(FontData *to, size_t room);
-WEB(font) int64_t web_font(size_t index, uint64_t offset, void *to, size_t room);
-WEB(estimate) void web_estimate(StorageEstimate *to);
-WEB(key_label) size_t web_key_label(uint32_t code, char *to, size_t room);
-/* 0 and 1: a new stream that compresses or decompresses `stream`, a format.
- * 2: write. 3: close. 4: read. 5: cancel. */
-WEB(compression) int64_t web_compression(uint32_t op, uint32_t stream, const void *at, size_t size);
-WEB(file_read) int64_t web_file_read(const char *path, size_t length, void *to, size_t room);
-WEB(file_write) int web_file_write(const char *path, size_t length, const void *data, size_t size);
-WEB(file_remove) int web_file_remove(const char *path, size_t length, int recursive);
-WEB(file_mkdir) int web_file_mkdir(const char *path, size_t length);
-WEB(file_list) int64_t web_file_list(const char *path, size_t length, char *to, size_t room);
+#define WEB2(name) __attribute__((import_module("web.v2"), import_name(#name)))
 WEB(input_tick) int web_input_tick(InputTick *tick, int wait);
 WEB(gamepads) size_t web_gamepads(Gamepad *to, size_t room);
 WEB(event) int web_event(Event *to);
-WEB(effect) void web_effect(int32_t pad, uint32_t ms, double strong, double weak, double left, double right);
-WEB(pointer_lock) void web_pointer_lock(int on);
+WEB2(effect) uint32_t web_effect(int32_t pad, uint32_t ms, double strong, double weak, double left, double right);
+WEB2(pointer_lock) uint32_t web_pointer_lock(int on);
 WEB(keyboard) void web_keyboard(int on);
 WEB(sensor) void web_sensor(uint32_t type, int on);
 WEB(sensor_read) int web_sensor_read(uint32_t type, SensorReading *to);
 
 double performanceNow(void) { return web_now(); }
-void windowClose(void) { web_close(); }
+void windowClose(void) { if (!__web_defer_close()) web_close(); }
 bool documentHidden(void) { return web_hidden(); }
 int32_t windowInnerWidth(void) { return web_inner(0); }
 int32_t windowInnerHeight(void) { return web_inner(1); }
@@ -45,105 +34,111 @@ size_t navigatorLanguage(char *to, size_t room) {
     return n;
 }
 
-void *fetchArrayBuffer(const char *url, size_t *byteLength) {
-    const size_t name = strlen(url);
-    const int64_t size = web_asset(url, name, 0, NULL, 0);
-    void *data = size < 0 || (uint64_t)size > SIZE_MAX ? NULL : malloc(size ? (size_t)size : 1);
-    if (data) web_asset(url, name, 0, data, (size_t)size);
-    if (byteLength) *byteLength = data ? (size_t)size : 0;
-    return data;
+extern uint32_t __web_stream(unsigned, unsigned);
+WebPromise fetchArrayBuffer(const char *url) {
+    return __web_submit(10, 0, url, 0, 0);
+}
+WebPromise fetchByteLength(const char *url) {
+    return __web_submit(11, 0, url, 0, 0);
+}
+WebPromise fetchRange(const char *url, uint64_t offset, size_t room) {
+    return __web_submit(12, 0, url, offset, room);
+}
+WebPromise queryLocalFonts(void) {
+    return __web_submit(13, 0, NULL, 0, 0);
+}
+WebPromise fontDataBlob(size_t index) {
+    return __web_submit(14, index, NULL, 0, 0);
+}
+WebPromise keyboardLayoutMapGet(uint32_t code) {
+    return __web_submit(15, code, NULL, 0, 0);
+}
+WebPromise getFile(const char *path) {
+    return __web_submit(20, 0, path, 0, 0);
+}
+WebPromise createWritable(const char *path, WebBuffer b) {
+    return __web_submit(21, b, path, 0, 0);
+}
+WebPromise removeEntry(const char *path, bool recursive) {
+    return __web_submit(22, 0, path, 0, recursive);
+}
+WebPromise getDirectoryHandle(const char *path) {
+    return __web_submit(23, 0, path, 0, 0);
+}
+WebPromise directoryKeys(const char *path) {
+    return __web_submit(24, 0, path, 0, 0);
+}
+WebPromise storageEstimate(void) {
+    return __web_submit(25, 0, NULL, 0, 0);
+}
+StorageEstimate webPromiseGetEstimate(WebPromise p) {
+    return (StorageEstimate){webPromiseGetNumber(p), 64ull << 20};
+}
+CompressionStream compressionStream(CompressionFormat f) {
+    return __web_stream(30, f);
+}
+DecompressionStream decompressionStream(CompressionFormat f) {
+    return __web_stream(31, f);
+}
+WebPromise streamWrite(uint32_t s, WebBuffer b) {
+    return __web_submit(32, b, NULL, 0, s);
+}
+WebPromise streamClose(uint32_t s) {
+    return __web_submit(33, 0, NULL, 0, s);
+}
+WebPromise streamRead(uint32_t s, size_t n) {
+    return __web_submit(34, 0, NULL, n, s);
+}
+WebPromise streamCancel(uint32_t s) {
+    return __web_submit(35, 0, NULL, 0, s);
+}
+WebPromise compressArrayBuffer(CompressionFormat f, WebBuffer b) {
+    return __web_submit(36, b, NULL, 0, f);
+}
+WebPromise decompressArrayBuffer(CompressionFormat f, WebBuffer b) {
+    return __web_submit(37, b, NULL, 0, f);
 }
 
-int64_t fetchByteLength(const char *url) { return web_asset(url, strlen(url), 0, NULL, 0); }
-int64_t fetchRange(const char *url, uint64_t offset, void *to, size_t room) {
-    const int64_t size = web_asset(url, strlen(url), offset, to, room);
-    if (size < 0) return -1;
-    const uint64_t left = offset < (uint64_t)size ? (uint64_t)size - offset : 0;
-    return (int64_t)(left < room ? left : room);
+bool readInputTick(InputTick *tick) {
+    return web_input_tick(tick, 0);
 }
-
-CompressionStream compressionStream(CompressionFormat format) { return (uint32_t)web_compression(0, format, NULL, 0); }
-DecompressionStream decompressionStream(CompressionFormat format) { return (uint32_t)web_compression(1, format, NULL, 0); }
-size_t streamWrite(uint32_t stream, const void *chunk, size_t size) { return (size_t)web_compression(2, stream, chunk, size); }
-void streamClose(uint32_t stream) { web_compression(3, stream, NULL, 0); }
-int64_t streamRead(uint32_t stream, void *to, size_t room) { return web_compression(4, stream, to, room); }
-void streamCancel(uint32_t stream) { web_compression(5, stream, NULL, 0); }
-/* Write it all and read it all, a turn of each at a time. */
-static void *through(uint32_t stream, const uint8_t *data, size_t size, size_t *byteLength) {
-    uint8_t *to = NULL;
-    size_t length = 0, room = 0, sent = 0;
-    int64_t n = stream ? 0 : -1;
-    for (bool closed = false; n >= 0 && !closed;) {
-        if (sent < size) sent += streamWrite(stream, data + sent, size - sent);
-        else streamClose(stream), closed = true;
-        do {
-            if (room - length < 65536) {
-                const size_t larger = room ? room * 2 : size + 65536;
-                uint8_t *more = realloc(to, larger);
-                if (!more) {
-                    n = -1;
-                    break;
-                }
-                to = more, room = larger;
-            }
-            if ((n = streamRead(stream, to + length, room - length)) > 0) length += (size_t)n;
-        } while (n > 0);
-    }
-    streamCancel(stream);
-    if (n < 0) free(to), to = NULL, length = 0;
-    if (byteLength) *byteLength = length;
-    return to;
+bool waitInputTick(InputTick *tick) {
+    return web_input_tick(tick, 1);
 }
-void *compressArrayBuffer(CompressionFormat format, const void *data, size_t size, size_t *byteLength) {
-    return through(compressionStream(format), data, size, byteLength);
-}
-void *decompressArrayBuffer(CompressionFormat format, const void *data, size_t size, size_t *byteLength) {
-    return through(decompressionStream(format), data, size, byteLength);
-}
-
-int64_t getFile(const char *path, void *to, size_t room) { return web_file_read(path, strlen(path), to, room); }
-bool createWritable(const char *path, const void *data, size_t size) {
-    return web_file_write(path, strlen(path), data, size);
-}
-bool removeEntry(const char *path, bool recursive) { return web_file_remove(path, strlen(path), recursive); }
-bool getDirectoryHandle(const char *path) { return web_file_mkdir(path, strlen(path)); }
-int64_t directoryKeys(const char *path, char *to, size_t room) { return web_file_list(path, strlen(path), to, room); }
-StorageEstimate storageEstimate(void) {
-    StorageEstimate e = { 0, 0 };
-    web_estimate(&e);
-    return e;
-}
-
-size_t queryLocalFonts(FontData *fonts, size_t room) { return web_fonts(fonts, room * sizeof *fonts) / sizeof *fonts; }
-int64_t fontDataBlob(size_t index, uint64_t offset, void *to, size_t room) { return web_font(index, offset, to, room); }
-size_t keyboardLayoutMapGet(uint32_t code, char *to, size_t room) {
-    const size_t n = web_key_label(code, to, room ? room - 1 : 0);
-    if (room) to[n < room ? n : room - 1] = 0;
-    return n;
-}
-
-bool readInputTick(InputTick *tick) { return web_input_tick(tick, 0); }
-bool waitInputTick(InputTick *tick) { return web_input_tick(tick, 1); }
 void navigatorGetGamepads(Gamepad pads[GAMEPADS]) {
     memset(pads, 0, GAMEPADS * sizeof *pads);
     web_gamepads(pads, GAMEPADS * sizeof *pads);
 }
-void gamepadPlayEffect(int32_t index, GamepadHapticEffectType type, const GamepadEffectParameters *p) {
+WebPromise gamepadPlayEffect(int32_t index, GamepadHapticEffectType type, const GamepadEffectParameters *p) {
+    if (!p || index < 0 || index >= GAMEPADS || type > GAMEPAD_EFFECT_TRIGGER_RUMBLE)
+        return __web_rejected(WEB_INVALID);
     const bool triggers = type == GAMEPAD_EFFECT_TRIGGER_RUMBLE;
     /* What is no count of milliseconds (negative, not a number) is none. */
     const double ms = p->duration > 0 ? p->duration : 0;
-    web_effect(index, ms < 4294967295.0 ? (uint32_t)ms : UINT32_MAX, triggers ? 0 : p->strongMagnitude, triggers ? 0 : p->weakMagnitude,
-               triggers ? p->leftTrigger : 0, triggers ? p->rightTrigger : 0);
+    uint32_t id =
+        web_effect(index, ms < 4294967295.0 ? (uint32_t)ms : UINT32_MAX, triggers ? 0 : p->strongMagnitude,
+                   triggers ? 0 : p->weakMagnitude, triggers ? p->leftTrigger : 0, triggers ? p->rightTrigger : 0);
+    return __web_ticket(id);
 }
-void sensorStart(SensorType type) { web_sensor(type, 1); }
-void sensorStop(SensorType type) { web_sensor(type, 0); }
-bool sensorRead(SensorType type, SensorReading *reading) { return web_sensor_read(type, reading); }
+void sensorStart(SensorType type) {
+    web_sensor(type, 1);
+}
+void sensorStop(SensorType type) {
+    web_sensor(type, 0);
+}
+bool sensorRead(SensorType type, SensorReading *reading) {
+    return web_sensor_read(type, reading);
+}
 
 static DOMRect keyboard;
-void virtualKeyboardShow(void) { web_keyboard(1); }
-void virtualKeyboardHide(void) { web_keyboard(0); }
+void virtualKeyboardShow(void) {
+    web_keyboard(1);
+}
+void virtualKeyboardHide(void) {
+    web_keyboard(0);
+}
 DOMRect virtualKeyboardBoundingRect(void) { return keyboard; }
-void requestPointerLock(void) { web_pointer_lock(1); }
+WebPromise requestPointerLock(void) { return __web_ticket(web_pointer_lock(1)); }
 void exitPointerLock(void) { web_pointer_lock(0); }
 
 enum { LISTENERS = 4, FRAMES = 16 };
@@ -183,15 +178,43 @@ void cancelAnimationFrame(uint32_t id) {
 /* Installed by webcodecs.c only when a decoder exists. Keeping the
  * dependency in that direction lets wasm-ld discard unused imports. */
 void (*__wc_dispatch)(void);
-/* Web Audio completions belong to the submitting thread of this rank. */
-_Thread_local void (*__wa_dispatch)(void);
+void (*__wa_dispatch)(void);
+extern int __web_gpu_active(void) __attribute__((weak));
+extern int __web_tasks_active(void) __attribute__((weak));
+extern void webStartup(void) __attribute__((weak));
+static int starting;
+void webReady(int status) {
+    starting = status ? -1 : 0;
+}
+__attribute__((export_name("__web_start"))) int __web_start(void) {
+    if (webStartup) {
+        starting = 1;
+        webStartup();
+    }
+    return starting;
+}
+__attribute__((export_name("__web_pump"))) int __web_pump(void) {
+    webProcessEvents();
+    return starting;
+}
+__attribute__((export_name("__web_pending"))) int __web_pending(void) {
+    for (WebPromise p = __web_first; p; p = p->next)
+        if (!p->passive || p->ready)
+            return 1;
+    return (__web_tasks_active && __web_tasks_active()) || (__web_gpu_active && __web_gpu_active());
+}
 
 /* A Turbo main with no listeners or animation callbacks can retire. */
 __attribute__((export_name("__web_active"))) int __web_active(void) {
-    if (__wc_dispatch || __wa_dispatch) return 1;
-    for (int i = 0; i < FRAMES; i++) if (frames[i].callback) return 1;
+    if (__web_first || __wc_dispatch || __wa_dispatch || __web_pending())
+        return 1;
+    for (int i = 0; i < FRAMES; i++)
+        if (frames[i].callback)
+            return 1;
     for (int i = 0; i < EVENT_TYPES; i++)
-        for (int j = 0; j < LISTENERS; j++) if (listeners[i][j]) return 1;
+        for (int j = 0; j < LISTENERS; j++)
+            if (listeners[i][j])
+                return 1;
     return 0;
 }
 
@@ -206,9 +229,8 @@ __attribute__((export_name("__web_frame"))) void __web_frame(double milliseconds
                 if (listeners[event.type][i]) listeners[event.type][i](&event);
     }
     /* Pause and pagehide dispatch their events without advancing the game. */
+    webProcessEvents();
     if (documentHidden()) return;
-    if (__wa_dispatch) __wa_dispatch();
-    if (__wc_dispatch) __wc_dispatch();
     /* A callback asks for the frame after this one, not this one again. */
     for (int i = 0; i < FRAMES; i++) {
         now[i] = frames[i];

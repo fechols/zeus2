@@ -113,6 +113,18 @@ struct Test {
     pages: Pages,
 }
 impl Test {
+    // Closing cancels immediately. The worker returns its stack and codec
+    // allocations on exit, after any in-flight decoder callback unwinds.
+    fn refunded(&self, expected: usize) {
+        let start = std::time::Instant::now();
+        loop {
+            let pages = self.pages.0.load(std::sync::atomic::Ordering::Acquire);
+            if pages == expected { return }
+            assert!(start.elapsed().as_secs() < 5, "{pages} of {expected} pages returned");
+            std::thread::yield_now();
+        }
+    }
+
     fn new(pages: usize) -> Self {
         let pages = Pages::new(pages);
         Self {
@@ -232,7 +244,7 @@ fn real_frames_copy_clone_upload_and_outlive_the_decoder() {
             assert_eq!(result, 0);
         }
         assert_eq!(t.call(12, &[clone]), 0);
-        assert_eq!(t.pages.0.load(std::sync::atomic::Ordering::Acquire), 16384);
+        t.refunded(16384);
     }
 }
 
@@ -255,7 +267,7 @@ fn four_k_and_memory_limit() {
             t.call(12, &[f]);
         }
         t.call(8, &[d]);
-        assert_eq!(t.pages.0.load(std::sync::atomic::Ordering::Acquire), pages);
+        t.refunded(pages);
     }
 }
 
@@ -301,5 +313,5 @@ fn cancellation_backpressure_and_failure() {
     for d in decoders {
         assert_eq!(t.call(8, &[d]), 0);
     }
-    assert_eq!(t.pages.0.load(std::sync::atomic::Ordering::Acquire), 16384);
+    t.refunded(16384);
 }

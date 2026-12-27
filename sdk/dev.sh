@@ -18,6 +18,7 @@ for tool in zeus-cart zeus2; do
     [ -x "$bin/$tool" ] || { echo "Missing $bin/$tool. Build the player and zeus-cart as described in README.md." >&2; exit 1; }
 done
 [ -f "$project/game/manifest.json" ] || { echo "Missing $project/game/manifest.json" >&2; exit 1; }
+if [ -f "$project/Cargo.toml" ]; then exec "$bin/zeus-cart" dev "$project" -- "$@"; fi
 for main in "$project"/main.c "$project"/main.cpp "$project"/main.cc "$project"/main.cxx; do
     [ ! -f "$main" ] || break
 done

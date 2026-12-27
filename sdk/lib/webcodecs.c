@@ -4,20 +4,17 @@
 #include <string.h>
 
 _Static_assert(sizeof(WCVideoFrameInfo) == 64, "web.codecs frame descriptor");
-__attribute__((import_module("web"), import_name("codecs")))
+__attribute__((import_module("web.v2"), import_name("codecs")))
 extern int64_t codecs(uint32_t op, const uint64_t *words, size_t count);
 #define ID(x) ((uintptr_t)(x))
 #define CALL(op, ...) codecs(op, (const uint64_t[]){__VA_ARGS__}, \
                              sizeof((const uint64_t[]){__VA_ARGS__}) / sizeof(uint64_t))
 
-typedef struct {
-    WCStatusCallback callback;
-    void *userdata;
-} Completion;
+#include "promise.h"
 typedef struct {
     WCVideoDecoder handle;
     WCVideoDecoderInit init;
-    Completion pending[16];
+    WebPromise pending[16];
     unsigned count;
 } Decoder;
 static Decoder slots[4];
@@ -40,8 +37,7 @@ static void cancel(Decoder *s, bool close) {
             if (slots[i].handle) __wc_dispatch = dispatch;
     }
     for (unsigned i = 0; i < old.count; i++) {
-        Completion c = old.pending[i];
-        c.callback(WC_ABORTED, c.userdata);
+        __web_resolve(old.pending[i],WEB_ABORTED,0,NULL);
     }
 }
 
@@ -60,9 +56,9 @@ static void dispatch(void) {
                 break;
             case 2:
                 if (s->count) {
-                    Completion c = s->pending[0];
+                    WebPromise c = s->pending[0];
                     memmove(s->pending, s->pending + 1, --s->count * sizeof(c));
-                    c.callback(WC_OK, c.userdata);
+                    __web_resolve(c,WEB_OK,1,NULL);
                 }
                 break;
             case 3:
@@ -99,8 +95,13 @@ static int64_t config(uint32_t op, WCVideoDecoder d, const WCVideoDecoderConfig 
     return CALL(op, ID(d), ID(c->codec), strlen(c->codec), c->codedWidth,
                 c->codedHeight, c->rotation, flags, color);
 }
-bool wcVideoDecoderIsConfigSupported(const WCVideoDecoderConfig *c) {
+bool __wc_supported(const WCVideoDecoderConfig *c) {
     return config(1, NULL, c) == 1;
+}
+WebPromise wcVideoDecoderIsConfigSupported(const WCVideoDecoderConfig *c) {
+    WebPromise p=__web_new(NULL);
+    if (p) __web_resolve(p,WEB_OK,__wc_supported(c),NULL);
+    return p;
 }
 WCStatus wcVideoDecoderConfigure(WCVideoDecoder d, const WCVideoDecoderConfig *c) {
     return -config(2, d, c);
@@ -118,14 +119,13 @@ WCStatus wcVideoDecoderDecode(WCVideoDecoder d, const WCEncodedVideoChunk *chunk
     return -CALL(5, ID(d), chunk->type, chunk->timestamp, chunk->duration,
                  ID(chunk->data), chunk->byteLength);
 }
-WCStatus wcVideoDecoderFlush(WCVideoDecoder d, WCStatusCallback callback, void *userdata) {
-    Decoder *s = lookup(d);
-    if (!s) return WC_INVALID_STATE;
-    if (!callback) return WC_INVALID;
-    if (s->count == 16) return WC_BUSY;
-    WCStatus status = -CALL(6, ID(d));
-    if (!status) s->pending[s->count++] = (Completion){callback, userdata};
-    return status;
+WebPromise wcVideoDecoderFlush(WCVideoDecoder d) {
+    WebPromise p=__web_new(NULL);
+    if (!p) return NULL;
+    Decoder *s=lookup(d);
+    if (!s || s->count==16 || CALL(6,ID(d))) __web_resolve(p,WEB_INVALID,0,NULL);
+    else s->pending[s->count++]=p;
+    return p;
 }
 WCStatus wcVideoDecoderReset(WCVideoDecoder d) {
     Decoder *s = lookup(d);
@@ -172,24 +172,25 @@ size_t wcVideoFrameAllocationSize(WCVideoFrame f, WCVideoPixelFormat format) {
     WCVideoFrameInfo info;
     return wcVideoFrameGetInfo(f, &info) ? 0 : layoutFor(&info, format, NULL);
 }
-WCStatus wcVideoFrameCopyTo(WCVideoFrame f, void *dst, size_t size, WCVideoPixelFormat format,
-                            WCPlaneLayout layout[3]) {
+WCStatus wcVideoFrameLayout(WCVideoFrame f, WCVideoPixelFormat format, WCPlaneLayout layout[3]) {
     WCVideoFrameInfo info;
-    WCStatus status = wcVideoFrameGetInfo(f, &info);
-    if (status) return status;
-    size_t need = layoutFor(&info, format, layout);
-    if (!need) return WC_NOT_SUPPORTED;
-    if (!dst || size < need) return WC_INVALID;
-    return -CALL(13, ID(f), format == WC_RGBA ? 4 : 0, ID(dst), size);
+    if (!layout || wcVideoFrameGetInfo(f, &info))
+        return WC_INVALID;
+    return layoutFor(&info, format, layout) ? WC_OK : WC_NOT_SUPPORTED;
 }
-WCStatus wcVideoFrameCopyToTexture(WCVideoFrame f, WGPUQueue queue,
-                                   const WGPUTexelCopyTextureInfo *destination) {
-    return -CALL(14, ID(f), 4, ID(queue), ID(destination));
+WebPromise wcVideoFrameCopyTo(WCVideoFrame f, WCVideoPixelFormat format) {
+    if (!wcVideoFrameAllocationSize(f, format))
+        return __web_rejected(WEB_INVALID);
+    return __web_ticket(CALL(13, ID(f), format == WC_RGBA ? 4 : 0));
 }
-WCStatus wcVideoFrameCopyPlaneToTexture(WCVideoFrame f, uint32_t plane, WGPUQueue queue,
-                                        const WGPUTexelCopyTextureInfo *destination) {
-    if (plane > 2) return WC_INVALID;
-    return -CALL(14, ID(f), 1 + plane, ID(queue), ID(destination));
+WebPromise wcVideoFrameCopyToTexture(WCVideoFrame f, WGPUQueue queue, const WGPUTexelCopyTextureInfo *destination) {
+    return __web_ticket(CALL(14, ID(f), 4, ID(queue), ID(destination)));
+}
+WebPromise wcVideoFrameCopyPlaneToTexture(WCVideoFrame f, uint32_t plane, WGPUQueue queue,
+                                          const WGPUTexelCopyTextureInfo *destination) {
+    if (plane > 2)
+        return __web_rejected(WEB_INVALID);
+    return __web_ticket(CALL(14, ID(f), 1 + plane, ID(queue), ID(destination)));
 }
 
 WCStatus __wc_probe(const void *data, size_t size, uint32_t info[6]) {

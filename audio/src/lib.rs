@@ -317,7 +317,7 @@ fn buffer_bytes(buffer: &AudioBuffer) -> u64 {
 #[derive(Default)]
 struct State {
     /// The context, from the cartridge making one until it closes it.
-    context: Option<AudioContext>,
+    context: Option<Arc<AudioContext>>,
     /// The context's handle, kept (as a closed context) after it closes.
     context_handle: u64,
     destination: u64,
@@ -365,9 +365,54 @@ impl Engine {
         Ok(Engine { state, decoder, shared: Arc::new(shared) })
     }
 
-    /// One function of `webaudio.h`. Any thread may call, and several at
-    /// once. Returns what the function returns; 0 for a function that
-    /// returns nothing and for a call refused.
+    /// Execute context changes on the audio control worker, outside the mixer and game loop.
+    pub fn control(&self, handle: u32, command: u32) -> bool {
+        let mut state = lock(&self.state);
+        let handle = u64::from(handle);
+        if state.context_handle != handle || handle == 0 {return false}
+        let context = state.context.clone();
+        if matches!(command, 0 | 3) {
+            state.context.take();
+            state.close(&self.shared);
+            if command == 3 {
+                state.context_handle = 0;
+                let _ = state.remove(&self.shared, handle);
+            }
+        }
+        drop(state);
+        let Some(context) = context else { return command == 3 };
+        match command {
+            0 | 3 => context.close_sync(),
+            1 => context.suspend_sync(),
+            2 => context.resume_sync(),
+            _ => return false,
+        }
+        true
+    }
+
+    /// Releasing a context may need to stop the mixer. Serialize it with
+    /// explicit control operations. Handles invalidated by close are inert.
+    pub fn release_kind(&self, op: u32, handle: u64) -> Option<bool> {
+        if !matches!(F::of(op),Some(F::Release)) {return None}
+        let state=lock(&self.state);
+        if state.index(handle).is_err() {return Some(false)}
+        (state.context_handle==handle).then_some(true)
+    }
+
+    pub fn is_decode(op: u32) -> bool {
+        matches!(F::of(op), Some(F::BaseAudioContextDecodeAudioDataAsync))
+    }
+    pub fn decode_shared(&self, owner: usize, context: u64, bytes: Arc<dyn AsRef<[u8]> + Send + Sync>) -> u64 {
+        let mut state = lock(&self.state);
+        if state.context(context).is_err() { return 0 }
+        state.decodes.push(&self.decoder, owner, worker::Encoded(bytes)).unwrap_or(0)
+    }
+
+    pub fn is_control(op: u32) -> bool {
+        matches!(F::of(op), Some(F::AudioContextClose | F::AudioContextSuspend | F::AudioContextResume))
+    }
+
+    /// Call a Web Audio function for this cartridge.
     pub fn call(&self, memory: &dyn Memory, function: u32, args: &[u64]) -> u64 {
         let done = catch_unwind(AssertUnwindSafe(|| {
             let f = F::of(function).ok_or("no such function")?;
@@ -486,7 +531,10 @@ impl State {
 
     /// The context, if the handle is its and it is not closed.
     fn context(&self, handle: u64) -> R<&AudioContext> {
-        self.context.as_ref().filter(|_| handle == self.context_handle).ok_or_else(|| format!("{handle:#x} is no open AudioContext"))
+        self.context
+            .as_deref()
+            .filter(|_| handle == self.context_handle)
+            .ok_or_else(|| format!("{handle:#x} is no open AudioContext"))
     }
 
     fn node(&mut self, handle: u64) -> R<&mut Node> {
@@ -627,7 +675,7 @@ impl State {
                 if self.context_handle != 0 {
                     let _ = self.remove(shared, self.context_handle);
                 }
-                self.context = Some(context);
+                self.context = Some(Arc::new(context));
                 self.context_handle = self.insert(Object::Context)?;
                 self.destination = self.insert(Object::Node(Box::new(Node { kind: Kind::Destination(capture), started: false, port: None })))?;
                 self.listener = self.insert(Object::Listener(listener))?;
@@ -659,12 +707,6 @@ impl State {
                     return Err(format!("more than {BUFFER_LIMIT} bytes of samples in an AudioBuffer"));
                 }
                 self.insert_buffer(AudioBuffer::from(vec![vec![0.0; length]; channels], rate))?
-            }
-            F::BaseAudioContextDecodeAudioData => {
-                let data = guest.bytes(a.u(1)?, a.n(2)?)?;
-                self.context(this)?;
-                let channels = decode::decode(data, SAMPLE_RATE, BUFFER_LIMIT).map_err(|e| format!("EncodingError: {e}"))?;
-                self.insert_buffer(AudioBuffer::from(channels, SAMPLE_RATE))?
             }
             F::BaseAudioContextCreatePeriodicWave => {
                 let count = a.count(3)?;

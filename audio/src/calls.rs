@@ -75,7 +75,7 @@ impl F {
 /// Written by hand in `sdk/lib/webaudio.c`, not as stubs.
 #[cfg(test)]
 pub const BY_HAND: &[&str] = &["AudioScheduledSourceNodeSetOnEnded", "AudioWorkletNodeCreate", "WorkletWait", "Events",
-    "BaseAudioContextDecodeAudioDataAsync", "DecodeResult"];
+    "BaseAudioContextDecodeAudioDataAsync", "DecodeResult", "AudioContextSuspend", "AudioContextResume", "AudioContextClose"];
 
 calls! {
     // ---- The library's own (no function of the header)
@@ -106,7 +106,6 @@ calls! {
     BaseAudioContextGetCurrentTime(context: Context) -> F64;
     BaseAudioContextGetState(context: Context) -> State;
     BaseAudioContextCreateBuffer(context: Context, numberOfChannels: U32, length: U32, sampleRate: F32) -> Buffer;
-    BaseAudioContextDecodeAudioData(context: Context, audioData: BytesIn, byteLength: Size) -> Buffer;
     BaseAudioContextCreatePeriodicWave(context: Context, real: FloatsIn, imag: FloatsIn, count: Size, disableNormalization: Bool) -> Wave;
     BaseAudioContextCreateAnalyser(context: Context) -> Node;
     BaseAudioContextCreateBiquadFilter(context: Context) -> Node;

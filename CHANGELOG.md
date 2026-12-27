@@ -1,5 +1,12 @@
 # Changes
 
+## Unreleased
+
+- Rust joins C and C++ as a game language. The packaged SDK includes Cargo bindings, project creation and hot reload.
+- Rebuild games against the new async ABI. C uses `WebPromise`, C++23 adds owning handles and coroutine futures, and Rust uses `Future` and `Arc`. WebGPU keeps `WGPUFuture` and requires async pipeline creation.
+- Asset, storage, compression, audio and video work can overlap gameplay. Checkpoints commit in order and the console drains final saves during shutdown.
+- Windowed games use display-synchronized FIFO. Display refresh replaces No limit. Headless runs drain asynchronous GPU copies in order.
+
 ## 0.1.0
 
 The first release: an offline console for Windows, Linux and Raspberry Pi 5 that plays version 3 `.zcart` cartridges (WASM32, SPIR-V 1.6, WebGPU, Web Audio), each in a process of its own.

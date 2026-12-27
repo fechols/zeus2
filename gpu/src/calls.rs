@@ -174,10 +174,8 @@ impl Calls for Engine {
                 // The surface's memory is the cartridge's too; what it had
                 // is given back first.
                 let old = std::mem::take(&mut self.surface_held);
-                self.give(old);
-                self.surface.unconfigure();
-                let mut held = self.surface.bytes(config.width, config.height);
-                self.hold(held)?;
+                let released = self.surface.unconfigure(old);
+                self.give(released);
                 // Pictures the console can open, where it asked and the GPU can.
                 // The shared image is made by Vulkan itself, which checks
                 // nothing wgpu would: only a size the console opens and the
@@ -186,7 +184,13 @@ impl Calls for Engine {
                 let sharable = (1..=crate::share::LARGEST).contains(&config.width)
                     && (1..=crate::share::LARGEST).contains(&config.height)
                     && view_formats.iter().all(|f| f.remove_srgb_suffix() == wgpu::TextureFormat::Rgba8Unorm);
-                if self.surface.share && sharable && format == wgpu::TextureFormat::Rgba8Unorm && crate::share::USAGE.contains(usage) {
+                let shared = self.surface.share
+                    && sharable
+                    && format == wgpu::TextureFormat::Rgba8Unorm
+                    && crate::share::USAGE.contains(usage);
+                let mut held = crate::screen::Surface::bytes(config.width, config.height, shared);
+                self.hold(held)?;
+                if shared {
                     match self.surface.configure_shared(&self.device, &self.queue, (config.width, config.height), &view_formats) {
                         Ok(()) => {
                             self.surface_held = held;
@@ -196,7 +200,7 @@ impl Calls for Engine {
                             eprintln!("zeus2: the surface's pictures are copied, not shared: {e}");
                             self.surface.share = false;
                             self.give(held);
-                            held = self.surface.bytes(config.width, config.height);
+                            held = crate::screen::Surface::bytes(config.width, config.height, false);
                             self.hold(held)?;
                         }
                     }
@@ -221,15 +225,16 @@ impl Calls for Engine {
             }
             call::SURFACE_UNCONFIGURE => {
                 self.surface(a(0)?)?;
-                self.surface.unconfigure();
                 let old = std::mem::take(&mut self.surface_held);
-                self.give(old);
+                let released = self.surface.unconfigure(old);
+                self.give(released);
                 Ok(0)
             }
             call::SURFACE_GET_CURRENT_TEXTURE => {
                 self.surface(a(0)?)?;
                 let mut out: abi::SurfaceTexture = g.get(a(1)?)?;
                 let (texture, status) = match self.surface.texture.clone() {
+                    _ if self.surface.blocked() => (0, enums::surface_get_current_texture_status::TIMEOUT),
                     Some(texture) => (self.insert(Object::Texture(texture)), enums::surface_get_current_texture_status::SUCCESS_OPTIMAL),
                     None => (0, enums::surface_get_current_texture_status::ERROR),
                 };
@@ -299,8 +304,13 @@ impl Calls for Engine {
                 }
                 let index = self.devices.len();
                 let handle = self.insert(Object::Device(index));
-                self.devices.push(DeviceState { owner: g.0.owner(), handle, scopes: Vec::new() });
+                self.devices.push(DeviceState { lost: false, owner: g.0.owner(), handle, scopes: Vec::new() });
                 Ok(handle)
+            }
+            call::DEVICE_DESTROY => {
+                let Object::Device(index) = *self.object(a(0)?)? else { return Err("expected device".into()) };
+                self.lose_device(index, enums::device_lost_reason::DESTROYED, "device destroyed".into());
+                Ok(0)
             }
             call::DEVICE_GET_QUEUE => {
                 let d = self.device(a(0)?)?;
@@ -323,7 +333,7 @@ impl Calls for Engine {
                 g.put(a(1)?, &event.record())?;
                 Ok(1)
             }
-            spec::EVENTS => self.events(g, a(0)?, a(1)?, a(2)? != 0),
+            spec::EVENTS => self.events(g, a(0)?, a(1)?),
             call::DEVICE_CREATE_SHADER_MODULE => {
                 self.device(a(0)?)?;
                 let desc: abi::ShaderModuleDescriptor = g.get(a(1)?)?;
@@ -382,10 +392,7 @@ impl Calls for Engine {
                 let end = if size == u64::MAX { Some(buffer.size()) } else { offset.checked_add(size) };
                 match end {
                     Some(end) if offset <= end && end <= buffer.size() => {
-                        let waiting = self.waiting.clone();
-                        waiting.fetch_add(1, Ordering::SeqCst);
                         buffer.map_async(mode, offset..end, move |result| {
-                            waiting.fetch_sub(1, Ordering::SeqCst);
                             match result {
                                 Ok(()) => done(enums::map_async_status::SUCCESS, String::new()),
                                 Err(e) => done(enums::map_async_status::ERROR, e.to_string()),
@@ -461,10 +468,8 @@ impl Calls for Engine {
             spec::WORK_DONE => {
                 self.device(a(0)?)?;
                 let future = self.future(g.0.owner());
-                let (events, waiting) = (self.events.clone(), self.waiting.clone());
-                waiting.fetch_add(1, Ordering::SeqCst);
+                let events = self.events.clone();
                 self.queue.on_submitted_work_done(move || {
-                    waiting.fetch_sub(1, Ordering::SeqCst);
                     events.lock().unwrap().push_back(Event {
                         future,
                         kind: spec::EVENT_WORK_DONE,
@@ -540,11 +545,10 @@ impl Calls for Engine {
                 Ok(handle)
             }
 
-            call::DEVICE_CREATE_RENDER_PIPELINE => {
-                self.device(a(0)?)?;
-                let (recipe, label) = self.render_recipe(g, a(1)?)?;
-                let pipeline = self.render_pipeline(recipe, label)?;
-                Ok(self.insert(Object::RenderPipeline(pipeline)))
+            spec::RENDER_ASYNC => {
+                let request =
+                    self.device(a(0)?).and_then(|_| self.render_recipe(g, a(1)?)).map(|(r, label)| (r.to_bytes(), label));
+                self.queue_pipeline(g.0.owner(), request)
             }
             call::DEVICE_CREATE_COMMAND_ENCODER => {
                 self.device(a(0)?)?;
@@ -660,11 +664,10 @@ impl Calls for Engine {
                 });
                 Ok(self.insert(Object::Sampler(sampler)))
             }
-            call::DEVICE_CREATE_COMPUTE_PIPELINE => {
-                self.device(a(0)?)?;
-                let (recipe, label) = self.compute_recipe(g, a(1)?)?;
-                let pipeline = self.compute_pipeline(recipe, label)?;
-                Ok(self.insert(Object::ComputePipeline(pipeline)))
+            spec::COMPUTE_ASYNC => {
+                let request =
+                    self.device(a(0)?).and_then(|_| self.compute_recipe(g, a(1)?)).map(|(r, label)| (r.to_bytes(), label));
+                self.queue_pipeline(g.0.owner(), request)
             }
             call::COMPUTE_PIPELINE_GET_BIND_GROUP_LAYOUT | call::RENDER_PIPELINE_GET_BIND_GROUP_LAYOUT => {
                 let index = a32(1)?;
@@ -695,7 +698,7 @@ impl Calls for Engine {
                         storage: [e.storage_texture.access, e.storage_texture.format, e.storage_texture.view_dimension],
                     });
                 }
-                let layout = self.bind_group_layout(&bindings, label.as_deref())?;
+                let layout = self.builder().bind_group_layout(&bindings, label.as_deref())?;
                 Ok(self.insert(Object::BindGroupLayout(layout, Some(Arc::new(bindings)))))
             }
             call::DEVICE_CREATE_PIPELINE_LAYOUT => {
@@ -715,7 +718,7 @@ impl Calls for Engine {
                     });
                 }
                 // Made once here, so that what is wrong with it is said now.
-                self.pipeline_layout(&layout)?;
+                self.builder().pipeline_layout(&layout)?;
                 Ok(self.insert(Object::PipelineLayout(Arc::new(layout))))
             }
             call::DEVICE_CREATE_BIND_GROUP => {
@@ -1079,7 +1082,7 @@ impl Calls for Engine {
                 });
                 let sample_count = desc.sample_count.max(1);
                 for format in color_formats.iter().flatten().copied().chain(depth_stencil.iter().map(|ds| ds.format)) {
-                    self.check_attachment(format, sample_count)?;
+                    self.builder().check_attachment(format, sample_count)?;
                 }
                 let bundle = Bundle { label, color_formats, depth_stencil, sample_count, commands: Vec::new() };
                 Ok(self.insert(Object::BundleEncoder(Some(bundle))))
@@ -1250,7 +1253,7 @@ impl Calls for Engine {
                 None
             } else {
                 let (target, format) = self.view_with_format(c.resolve_target)?;
-                let caps = self.check_attachment(format, 1)?;
+                let caps = self.builder().check_attachment(format, 1)?;
                 if !caps.flags.contains(wgpu::TextureFormatFeatureFlags::MULTISAMPLE_RESOLVE) {
                     return Err(format!("{format:?} is not a resolve target on the console"));
                 }

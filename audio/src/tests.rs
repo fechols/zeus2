@@ -379,7 +379,7 @@ fn open_formats_are_decoded_and_others_are_not() {
     ];
     for (what, file, channels) in files {
         assert!(rig.mem.write(BASE, file));
-        let buffer = rig.ok(F::BaseAudioContextDecodeAudioData, &[rig.context, BASE, file.len() as u64]);
+        let buffer = await_decode(&rig, rig.ok(F::BaseAudioContextDecodeAudioDataAsync, &[rig.context, BASE, file.len() as u64]));
         assert_ne!(buffer, 0, "{what}");
         assert_eq!(f32::from_bits(rig.ok(F::AudioBufferGetSampleRate, &[buffer]) as u32), 48000.0, "{what}");
         assert_eq!(rig.ok(F::AudioBufferGetNumberOfChannels, &[buffer]), channels, "{what}");
@@ -410,13 +410,13 @@ fn open_formats_are_decoded_and_others_are_not() {
     wav.extend(&480u32.to_le_bytes());
     wav.extend([8192i16.to_le_bytes(); 240].concat());
     assert!(rig.mem.write(BASE, &wav));
-    rig.refused(F::BaseAudioContextDecodeAudioData, &[rig.context, BASE, wav.len() as u64]);
+    assert_eq!(await_decode(&rig, rig.ok(F::BaseAudioContextDecodeAudioDataAsync, &[rig.context, BASE, wav.len() as u64])), 2);
     // Nor what is no sound file, nor a file cut off in its header.
-    rig.refused(F::BaseAudioContextDecodeAudioData, &[rig.context, BASE, 20]);
+    assert_eq!(await_decode(&rig, rig.ok(F::BaseAudioContextDecodeAudioDataAsync, &[rig.context, BASE, 20])), 2);
     // MP3 is not an open format, and is not decoded.
     let mp3 = include_bytes!("testdata/tone.mp3");
     assert!(rig.mem.write(BASE, mp3));
-    rig.refused(F::BaseAudioContextDecodeAudioData, &[rig.context, BASE, mp3.len() as u64]);
+    assert_eq!(await_decode(&rig, rig.ok(F::BaseAudioContextDecodeAudioDataAsync, &[rig.context, BASE, mp3.len() as u64])), 2);
 }
 
 #[test]
@@ -445,7 +445,7 @@ fn what_makes_no_sense_is_refused() {
     rig.refused(F::AudioBufferCopyToChannel, &[buffer, BASE + (1 << 20) - 8, 100, 0, 0]);
     rig.refused(F::AudioBufferCopyFromChannel, &[buffer, u64::MAX - 3, 100, 0, 0]);
     rig.refused(F::AudioBufferCopyToChannel, &[buffer, BASE, 100, 2, 0]);
-    rig.refused(F::BaseAudioContextDecodeAudioData, &[rig.context, BASE, u64::MAX]);
+    rig.refused(F::BaseAudioContextDecodeAudioDataAsync, &[rig.context, BASE, u64::MAX]);
     rig.refused(F::AudioParamSetValueCurveAtTime, &[rig.ok(F::GainNodeGetGain, &[rig.ok(F::BaseAudioContextCreateGain, &[rig.context])]), 8, 1 << 40, 0, f64w(1.0)]);
     // Past the end of the buffer nothing is copied, and that is no error.
     rig.ok(F::AudioBufferCopyToChannel, &[buffer, 0, 100, 0, 100]);
@@ -605,7 +605,7 @@ fn calls_h() -> String {
         "/* Written from audio/src/calls.rs (ZEUS_BLESS=1 cargo test): do not edit.\n   The number of each function of webaudio.h, as the console's sound knows it. */\n\
          #ifndef ZEUS_WEBAUDIO_CALLS_H\n#define ZEUS_WEBAUDIO_CALLS_H\n#include <stdint.h>\n\
          /* Function `function` of webaudio.h with `count` arguments: what it returned. */\n\
-         __attribute__((import_module(\"web\"), import_name(\"audio\")))\nuint64_t __audio_call(uint32_t function, const uint64_t *args, uint32_t count);\n\
+         __attribute__((import_module(\"web.v2\"), import_name(\"audio\")))\nuint64_t __audio_call(uint32_t function, const uint64_t *args, uint32_t count);\n\
          static inline uint64_t __wa_f32(float f) { union { float f; uint32_t u; } v = { f }; return v.u; }\n\
          static inline uint64_t __wa_f64(double d) { union { double d; uint64_t u; } v = { d }; return v.u; }\n\
          static inline float __wa_to_f32(uint64_t u) { union { uint32_t u; float f; } v = { (uint32_t)u }; return v.f; }\n\

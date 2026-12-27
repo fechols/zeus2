@@ -258,6 +258,7 @@ impl<'a> Ui<'a> {
     }
     /// Take the game's new picture.
     pub fn show(&mut self, width: u32, height: u32, rgba: &[u8]) -> anyhow::Result<()> {
+        self.shown = None;
         if self.picture.as_ref().is_none_or(|p| (p.1, p.2) != (width, height)) {
             let creator: &'a TextureCreator<WindowContext> = self.creator;
             let mut t = creator.create_texture_streaming(PixelFormat::RGBA32, width, height)?;
@@ -569,7 +570,7 @@ impl Nav {
         self.choice(ui, &t["window"], &[&t["windowed"], &t["borderless"], &t["fullscreen"], &t["fullscreenWindowed"]], &mut c.mode);
         let rates = [0, 30, 60, 120];
         let mut rate = rates.iter().position(|n| *n == c.fps).unwrap_or(2);
-        self.choice(ui, "FPS", &[t["noLimit"].as_str(), "30", "60", "120"], &mut rate);
+        self.choice(ui, "FPS", &[t["displayRefresh"].as_str(), "30", "60", "120"], &mut rate);
         c.fps = rates[rate];
         self.toggle(ui, &t["stats"], &mut c.stats);
     }

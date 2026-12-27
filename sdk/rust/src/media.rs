@@ -1,0 +1,291 @@
+//! Owning audio and video objects. All callbacks stay on the creating rank.
+use super::*;
+use std::collections::VecDeque;
+use sys::*;
+
+pub struct AudioContext(WAAudioContext);
+pub struct AudioBuffer(WAAudioBuffer);
+pub struct AudioNode(WAAudioNode);
+macro_rules! release {
+    ($t:ident) => {
+        impl Drop for $t {
+            fn drop(&mut self) {
+                unsafe { waRelease(self.0.cast()) }
+            }
+        }
+    };
+}
+release!(AudioContext);
+release!(AudioBuffer);
+release!(AudioNode);
+impl AudioContext {
+    pub fn new() -> Result<Self> {
+        let c = unsafe { waAudioContextCreate() };
+        if c.is_null() {
+            Err(Error(WEB_REFUSED))
+        } else {
+            Ok(Self(c))
+        }
+    }
+    pub fn decode(&self, data: &super::Buffer) -> Promise<AudioBuffer> {
+        Promise::wrap(
+            unsafe { waBaseAudioContextDecodeAudioData(self.0, data.0.0) },
+            |p| {
+                let b = unsafe { webPromiseTakeAudioBuffer(p) };
+                if b.is_null() {
+                    Err(Error(WEB_ENCODING))
+                } else {
+                    Ok(AudioBuffer(b))
+                }
+            },
+        )
+    }
+    pub fn suspend(&self) -> Promise<()> {
+        unit(unsafe { waAudioContextSuspend(self.0) })
+    }
+    pub fn resume(&self) -> Promise<()> {
+        unit(unsafe { waAudioContextResume(self.0) })
+    }
+    pub async fn close(self) -> Result<()> {
+        unit(unsafe { waAudioContextClose(self.0) }).await
+    }
+    pub fn oscillator(&self, hz: f32) -> Result<AudioNode> {
+        unsafe {
+            let node = waBaseAudioContextCreateOscillator(self.0);
+            if node.is_null() {
+                return Err(Error(WEB_REFUSED));
+            }
+            waAudioParamSetValue(waOscillatorNodeGetFrequency(node), hz);
+            waAudioNodeConnect(node, waBaseAudioContextGetDestination(self.0), 0, 0);
+            Ok(AudioNode(node))
+        }
+    }
+}
+impl AudioNode {
+    pub fn start(&self, time: f64) {
+        unsafe { waAudioScheduledSourceNodeStart(self.0, time) }
+    }
+    pub fn stop(&self, time: f64) {
+        unsafe { waAudioScheduledSourceNodeStop(self.0, time) }
+    }
+}
+impl AudioBuffer {
+    pub fn frames(&self) -> u32 {
+        unsafe { waAudioBufferGetLength(self.0) }
+    }
+    pub fn channels(&self) -> u32 {
+        unsafe { waAudioBufferGetNumberOfChannels(self.0) }
+    }
+}
+pub struct VideoFrame(WCVideoFrame);
+impl Drop for VideoFrame {
+    fn drop(&mut self) {
+        unsafe { wcVideoFrameClose(self.0) }
+    }
+}
+impl VideoFrame {
+    pub fn info(&self) -> Result<WCVideoFrameInfo> {
+        let mut info = Default::default();
+        check(unsafe { wcVideoFrameGetInfo(self.0, &mut info) })?;
+        Ok(info)
+    }
+    pub fn copy(&self, format: u32) -> Promise<super::Buffer> {
+        buffer(unsafe { wcVideoFrameCopyTo(self.0, format) })
+    }
+    pub fn upload(&self, q: &gpu::Queue, t: &gpu::Texture, plane: Option<u32>) -> Promise<()> {
+        let dest = WGPUTexelCopyTextureInfo {
+            texture: t.raw(),
+            aspect: WGPUTextureAspect_All,
+            ..Default::default()
+        };
+        unit(unsafe {
+            match plane {
+                Some(i) => wcVideoFrameCopyPlaneToTexture(self.0, i, q.raw(), &dest),
+                None => wcVideoFrameCopyToTexture(self.0, q.raw(), &dest),
+            }
+        })
+    }
+}
+fn check(status: u32) -> Result<()> {
+    if status == WC_OK {
+        Ok(())
+    } else {
+        Err(Error(status))
+    }
+}
+pub struct Movie {
+    reader: *mut AV1Reader,
+    config: WCVideoDecoderConfig,
+}
+impl Drop for Movie {
+    fn drop(&mut self) {
+        unsafe { av1Close(self.reader) }
+    }
+}
+pub struct Chunk {
+    pub timestamp: i64,
+    pub duration: i64,
+    pub key: bool,
+    pub bytes: Vec<u8>,
+}
+impl Movie {
+    pub fn open(url: &str) -> Promise<Movie> {
+        path(url, |s| {
+            Promise::wrap(unsafe { av1Open(s) }, |p| {
+                let mut config = Default::default();
+                let reader = unsafe { av1TakeReader(p, &mut config) };
+                if reader.is_null() {
+                    Err(Error(WEB_ENCODING))
+                } else {
+                    Ok(Movie { reader, config })
+                }
+            })
+        })
+    }
+    pub fn supported(&self) -> Promise<bool> {
+        Promise::wrap(
+            unsafe { wcVideoDecoderIsConfigSupported(&self.config) },
+            |p| Ok(unsafe { webPromiseGetNumber(p) != 0 }),
+        )
+    }
+    pub async fn seek(&mut self, time: i64) -> Result<i64> {
+        Ok(number(unsafe { av1Seek(self.reader, time) }).await? as i64)
+    }
+    pub async fn read(&mut self) -> Result<Option<Chunk>> {
+        Promise::wrap(unsafe { av1Read(self.reader) }, |p| {
+            let mut c = WCEncodedVideoChunk::default();
+            if !unsafe { av1GetChunk(p, &mut c) } {
+                return Ok(None);
+            }
+            let bytes =
+                unsafe { std::slice::from_raw_parts(c.data.cast::<u8>(), c.byteLength) }.to_vec();
+            Ok(Some(Chunk {
+                timestamp: c.timestamp,
+                duration: c.duration,
+                key: c.type_ == WC_KEY,
+                bytes,
+            }))
+        })
+        .await
+    }
+}
+type Output = VecDeque<Result<VideoFrame>>;
+pub struct Decoder(WCVideoDecoder, Box<RefCell<Output>>);
+impl Drop for Decoder {
+    fn drop(&mut self) {
+        unsafe { wcVideoDecoderClose(self.0) }
+    }
+}
+impl Decoder {
+    pub fn new(movie: &Movie) -> Result<Self> {
+        unsafe extern "C" fn output(frame: WCVideoFrame, d: *mut c_void) {
+            unsafe { &*d.cast::<RefCell<Output>>() }
+                .borrow_mut()
+                .push_back(Ok(VideoFrame(frame)))
+        }
+        unsafe extern "C" fn error(status: u32, d: *mut c_void) {
+            unsafe { &*d.cast::<RefCell<Output>>() }
+                .borrow_mut()
+                .push_back(Err(Error(status)))
+        }
+        let mut frames = Box::<RefCell<Output>>::default();
+        let decoder = unsafe {
+            wcVideoDecoderCreate(&WCVideoDecoderInit {
+                output: Some(output),
+                error: Some(error),
+                ondequeue: None,
+                userdata: (&raw mut *frames).cast(),
+            })
+        };
+        if decoder.is_null() {
+            return Err(Error(WEB_QUOTA));
+        }
+        let d = Decoder(decoder, frames);
+        check(unsafe { wcVideoDecoderConfigure(decoder, &movie.config) })?;
+        Ok(d)
+    }
+    pub fn next_frame(&self) -> Option<Result<VideoFrame>> {
+        self.1.borrow_mut().pop_front()
+    }
+    pub fn decode(&self, c: &Chunk) -> Result<()> {
+        check(unsafe {
+            wcVideoDecoderDecode(
+                self.0,
+                &WCEncodedVideoChunk {
+                    timestamp: c.timestamp,
+                    duration: c.duration,
+                    type_: if c.key { WC_KEY } else { WC_DELTA },
+                    data: c.bytes.as_ptr().cast(),
+                    byteLength: c.bytes.len(),
+                },
+            )
+        })
+    }
+    pub fn flush(&self) -> Promise<()> {
+        unit(unsafe { wcVideoDecoderFlush(self.0) })
+    }
+    pub fn reset(&self, movie: &Movie) -> Result<()> {
+        check(unsafe { wcVideoDecoderReset(self.0) })?;
+        self.1.borrow_mut().clear();
+        check(unsafe { wcVideoDecoderConfigure(self.0, &movie.config) })
+    }
+}
+
+impl AudioContext {
+    /// Run a stereo processor in the audio helper. Each slice holds two
+    /// 128-sample planes. The helper owns the closure until processing stops.
+    pub fn worklet<F>(&self, process: F) -> Result<AudioNode>
+    where
+        F: FnMut(&[f32], &mut [f32], &WAAudioWorkletGlobalScope) -> bool + Send + 'static,
+    {
+        unsafe extern "C" fn run<F>(
+            input: *const f32,
+            output: *mut f32,
+            scope: *const WAAudioWorkletGlobalScope,
+            ptr: *mut c_void,
+        ) -> bool
+        where
+            F: FnMut(&[f32], &mut [f32], &WAAudioWorkletGlobalScope) -> bool,
+        {
+            // Default options provide two disjoint stereo planes per port.
+            unsafe {
+                (&mut *ptr.cast::<F>())(
+                    std::slice::from_raw_parts(input, 256),
+                    std::slice::from_raw_parts_mut(output, 256),
+                    &*scope,
+                )
+            }
+        }
+        unsafe extern "C" fn destroy<F>(ptr: *mut c_void) {
+            unsafe { drop(Box::from_raw(ptr.cast::<F>())) }
+        }
+        let ptr = Box::into_raw(Box::new(process)).cast();
+        let node = unsafe {
+            waAudioWorkletNodeCreateOwned(
+                self.0,
+                std::ptr::null(),
+                Some(run::<F>),
+                ptr,
+                Some(destroy::<F>),
+            )
+        };
+        if node.is_null() {
+            unsafe { destroy::<F>(ptr) };
+            return Err(Error(WEB_REFUSED));
+        }
+        Ok(AudioNode(node))
+    }
+    pub fn source(&self, buffer: &AudioBuffer) -> Result<AudioNode> {
+        let node = unsafe { waBaseAudioContextCreateBufferSource(self.0) };
+        if node.is_null() {
+            return Err(Error(WEB_REFUSED));
+        }
+        unsafe { waAudioBufferSourceNodeSetBuffer(node, buffer.0) }
+        Ok(AudioNode(node))
+    }
+    pub fn connect(&self, node: &AudioNode) {
+        unsafe {
+            waAudioNodeConnect(node.0, waBaseAudioContextGetDestination(self.0), 0, 0);
+        }
+    }
+}

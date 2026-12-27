@@ -27,8 +27,12 @@ static void output(WCVideoFrame f, void *user) {
     wcVideoFrameClose(f);
 }
 static void begin(void);
-static void flushed(WCStatus status, void *user) {
-    check(status, NULL);
+static void then(WebPromise p, WebCallback cb) {
+    if (!webPromiseThen(p, cb, NULL)) exit(1);
+    webPromiseRelease(p);
+}
+static void flushed(WebPromise p, void *user) {
+    if (webPromiseGetError(p)) exit(1);
     double elapsed = performanceNow() - start;
     printf("%s: %u frames in %.1f ms, %.2f fps\n", files[index], frames, elapsed, frames * 1000 / elapsed);
     if (frames != 48) exit(2);
@@ -40,30 +44,41 @@ static void flushed(WCStatus status, void *user) {
         windowClose();
     }
 }
-static void feed(void *user) {
-    while (!flushing && wcVideoDecoderGetDecodeQueueSize(decoder) < 6) {
-        WCEncodedVideoChunk c;
-        int result = av1Read(reader, &c);
-        if (result < 0) check(-result, NULL);
-        if (result) {
-            check(wcVideoDecoderDecode(decoder, &c), NULL);
-        } else {
-            flushing = true;
-            check(wcVideoDecoderFlush(decoder, flushed, NULL), NULL);
-        }
+static bool reading;
+static void feed(void *user);
+static void read_chunk(WebPromise p, void *user) {
+    WCEncodedVideoChunk c;
+    reading = false;
+    check(av1Status(p), NULL);
+    if (av1GetChunk(p, &c)) {
+        check(wcVideoDecoderDecode(decoder, &c), NULL);
+        feed(NULL);
+    } else {
+        flushing = true;
+        then(wcVideoDecoderFlush(decoder), flushed);
     }
 }
-static void begin(void) {
+static void feed(void *user) {
+    if (!flushing && !reading && wcVideoDecoderGetDecodeQueueSize(decoder) < 6) {
+        reading = true;
+        then(av1Read(reader), read_chunk);
+    }
+}
+static void opened(WebPromise p, void *user) {
     WCVideoDecoderConfig config;
+    check(av1Status(p), NULL);
+    reader = av1TakeReader(p, &config);
+    config.maxDecodeThreads = DECODE_THREADS;
+    check(wcVideoDecoderConfigure(decoder, &config), NULL);
+    feed(NULL);
+}
+static void begin(void) {
     WCVideoDecoderInit init = {output, check, feed, NULL};
     frames = 0;
     flushing = false;
     decoder = wcVideoDecoderCreate(&init);
     start = performanceNow();
-    check(av1Open(files[index], &reader, &config), NULL);
-    config.maxDecodeThreads = DECODE_THREADS;
-    check(wcVideoDecoderConfigure(decoder, &config), NULL);
-    feed(NULL);
+    then(av1Open(files[index]), opened);
 }
 int main(void) {
     begin();

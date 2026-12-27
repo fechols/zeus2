@@ -372,7 +372,7 @@ impl Session {
                 if ipc::write(&mut ticks, &sample).is_err() { break }
                 if live {
                     let Ok(batch) = ipc::read::<ipc::DeviceOutput>(&mut sound, 128 << 10) else { break };
-                    if batch.effects.len() > 32 || !batch.audio.len().is_multiple_of(8) { break }
+                    if !batch.audio.len().is_multiple_of(8) { break }
                     let _ = output.try_send(batch);
                 }
             }
@@ -428,11 +428,8 @@ impl Session {
         // A presenter may be waiting for a tick or a message inside
         // the outstanding frame. Wake it through the independent pipe.
         let _ = self.sample(ipc::InputTick::default());
-        let quit = self.send(&Frame {
-            sequence: 0,
-            quit: true,
-            elapsed: 0.,
-        });
+        let quit =
+            self.send(&Frame { sequence: 0, quit: true, pump: false, released: 0, device_results: Vec::new(), elapsed: 0. });
         let status = self.guest_exit.clone();
         // Prefer the worker's actual failure to a subsequent broken pipe.
         let result = self.wait_for_exit().and(quit.context("sending the final save event"));

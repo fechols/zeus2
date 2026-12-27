@@ -140,6 +140,12 @@ impl Engine {
         let data = guest.read(at, len).ok_or(Invalid)?;
         Ok((data, permit))
     }
+    /// Retain the picture now, so closing the guest handle cannot race a copy.
+    pub fn copy_job(&self, owner: usize, id: u32, plane: u32) -> Option<impl FnOnce() -> Option<Pixels> + Send + 'static> {
+        let frame = lock(&self.handles).frames.get(&(owner, id))?.clone();
+        Some(move || frame.pixels(plane).ok())
+    }
+
     pub fn call(
         &self,
         guest: &dyn Memory,

@@ -21,11 +21,11 @@ def main():
     mode.add_argument("--frames", type=int, default=120)
     mode.add_argument("--seconds", type=int, help="measure windowed play instead of headless throughput")
     parser.add_argument("--fixed-step", type=float, help="use fixed frame times (ms) and compare final images")
-    parser.add_argument("--uncapped", action="store_true", help="disable the frame cap in temporary windowed settings")
+    parser.add_argument("--display-refresh", action="store_true", help="use display-synchronized presentation in temporary windowed settings")
     parser.add_argument("--stage", type=Path, help="copy the winning executable here")
     args = parser.parse_args()
-    if args.uncapped and not args.seconds:
-        parser.error("--uncapped requires --seconds")
+    if args.display_refresh and not args.seconds:
+        parser.error("--display-refresh requires --seconds")
     if args.fixed_step is not None and (args.seconds is not None or not 0 < args.fixed_step < float("inf")):
         parser.error("--fixed-step requires a positive finite interval and headless play")
     candidates = {"s": args.s.resolve()}
@@ -43,7 +43,7 @@ def main():
     results = {"samples": samples, "builds": {}}
     if args.seconds:
         results["seconds"] = args.seconds
-        results["uncapped"] = args.uncapped
+        results["display_refresh"] = args.display_refresh
         options = ["--seconds", str(args.seconds)]
         metrics = ("fps", "interval_p50_us", "interval_p95_us", "render_p50_us",
                    "readback_p50_us", "upload_p50_us", "audio_underruns")
@@ -64,7 +64,7 @@ def main():
             parser.error(f"{binary} exceeds 30,000,000 bytes")
     with tempfile.TemporaryDirectory() as tmp:
         report = Path(tmp) / "report.json"
-        if args.uncapped:
+        if args.display_refresh:
             for opt, binary in candidates.items():
                 root = Path(tmp) / opt
                 subprocess.run([binary, args.cart.resolve(), "--headless", "--frames", "2", "--data", root],

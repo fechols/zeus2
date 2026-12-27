@@ -1,3 +1,4 @@
+static void request_device(void);
 /* WebGPU with no JavaScript: a triangle that turns once every four seconds.
  * The shaders are SPIR-V files of the cartridge, compiled before it starts. */
 #include <math.h>
@@ -14,13 +15,20 @@ static WGPUQueue queue;
 static WGPURenderPipeline pipeline;
 static WGPUBuffer vertices;
 
+#include "../load.h"
 static void on_adapter(WGPURequestAdapterStatus status, WGPUAdapter a, WGPUStringView message, void *u1, void *u2) {
     (void)status, (void)message, (void)u1, (void)u2;
     adapter = a;
+
+    if (!adapter) { webReady(1); return; }
+    request_device();
 }
 static void on_device(WGPURequestDeviceStatus status, WGPUDevice d, WGPUStringView message, void *u1, void *u2) {
     (void)status, (void)message, (void)u1, (void)u2;
     device = d;
+
+    if (!device) { webReady(1); return; }
+    ready_part();
 }
 static void on_error(WGPUDevice const *d, WGPUErrorType type, WGPUStringView message, void *u1, void *u2) {
     (void)d, (void)type, (void)u1, (void)u2;
@@ -30,7 +38,7 @@ static void on_error(WGPUDevice const *d, WGPUErrorType type, WGPUStringView mes
 
 static WGPUShaderModule shader(const char *url) {
     size_t size;
-    void *code = fetchArrayBuffer(url, &size);
+    void *code = take_asset(url, &size);
     if (!code) {
         fprintf(stderr, "%s: not in the cartridge\n", url);
         exit(1);
@@ -97,24 +105,26 @@ static void typed(const Event *e) {
     fflush(stdout);
 }
 #endif
-int main(void) {
-#ifdef SPIN_KEYBOARD
-    addEventListener(EVENT_COMPOSITIONEND, typed);
-    addEventListener(EVENT_KEYDOWN, typed);
-    addEventListener(EVENT_GEOMETRYCHANGE, typed);
-    virtualKeyboardShow();
-#endif
-    WGPUInstance instance = wgpuCreateInstance(NULL);
+static WGPUInstance instance;
+void webStartup(void) {
+    outstanding=1; /* the device */
+    preload("tri.frag.spv");
+    preload("tri.vert.spv");
+    instance = wgpuCreateInstance(NULL);
     WGPURequestAdapterCallbackInfo adapter_info = WGPU_REQUEST_ADAPTER_CALLBACK_INFO_INIT;
     adapter_info.mode = WGPUCallbackMode_AllowSpontaneous;
     adapter_info.callback = on_adapter;
     wgpuInstanceRequestAdapter(instance, NULL, adapter_info);
+}
+static void request_device(void) {
     WGPUDeviceDescriptor device_desc = WGPU_DEVICE_DESCRIPTOR_INIT;
     device_desc.uncapturedErrorCallbackInfo.callback = on_error;
     WGPURequestDeviceCallbackInfo device_info = WGPU_REQUEST_DEVICE_CALLBACK_INFO_INIT;
     device_info.mode = WGPUCallbackMode_AllowSpontaneous;
     device_info.callback = on_device;
     wgpuAdapterRequestDevice(adapter, &device_desc, device_info);
+}
+static int setup(void) {
     if (!device) {
         fprintf(stderr, "no WebGPU device\n");
         return 1;
@@ -152,12 +162,25 @@ int main(void) {
     pipeline_desc.vertex.bufferCount = 1;
     pipeline_desc.vertex.buffers = &layout;
     pipeline_desc.fragment = &fragment;
-    pipeline = wgpuDeviceCreateRenderPipeline(device, &pipeline_desc);
+    compile_pipeline(device, &pipeline_desc, &pipeline);
+    return 0;
+}
+static int finish_setup(void) {
     WGPUBufferDescriptor buffer_desc = WGPU_BUFFER_DESCRIPTOR_INIT;
     buffer_desc.usage = WGPUBufferUsage_Vertex | WGPUBufferUsage_CopyDst;
     buffer_desc.size = 15 * sizeof(float);
     vertices = wgpuDeviceCreateBuffer(device, &buffer_desc);
 
     requestAnimationFrame(frame);
+    return 0;
+}
+
+int main(void) {
+#ifdef SPIN_KEYBOARD
+    addEventListener(EVENT_COMPOSITIONEND, typed);
+    addEventListener(EVENT_KEYDOWN, typed);
+    addEventListener(EVENT_GEOMETRYCHANGE, typed);
+    virtualKeyboardShow();
+#endif
     return 0;
 }

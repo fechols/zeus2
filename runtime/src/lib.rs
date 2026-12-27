@@ -5,6 +5,7 @@
 mod compression;
 mod cores;
 mod input;
+mod jobs;
 mod ranks;
 mod turbo;
 pub mod fonts;
@@ -19,7 +20,7 @@ use std::{
     io::{Read, Write},
     sync::{
         Arc, Mutex, OnceLock,
-        atomic::{AtomicBool, AtomicI32, Ordering::*},
+        atomic::{AtomicBool, AtomicI32, AtomicUsize, Ordering::*},
     },
     time::Instant,
 };
@@ -35,6 +36,8 @@ pub fn open(file: &File) -> Result<Game> {
 
 /// What every CPU of the cartridge shares.
 pub(crate) struct Shared {
+    #[cfg(target_os = "linux")]
+    restore_affinity: Box<dyn Fn() + Send + Sync>,
     game: Game,
     launch: Launch,
     start: Instant,
@@ -42,17 +45,16 @@ pub(crate) struct Shared {
     input: input::Feed,
     team: Option<ranks::Team>,
     effects: Mutex<Vec<Effect>>,
-    pointer_lock: AtomicBool,
+    pointer_lock: Mutex<(bool, u32)>,
     /// The on-screen keyboard is asked for: odd, and new with each asking.
     keyboard: std::sync::atomic::AtomicU32,
     /// The sensors started: a bit for each `SensorType`.
     sensors: Vec<std::sync::atomic::AtomicU8>,
-    /// The last texture a fetch had transcoded, by its URL.
-    fetched: Mutex<(String, Vec<u8>)>,
-    /// The compressed formats the GPU reads (`zeus_gpu::Engine::compression`).
+    jobs: jobs::Jobs,
+    stream_id: std::sync::atomic::AtomicU32,
     compression: u32,
     /// The open `CompressionStream`s and `DecompressionStream`s, by number less one.
-    streams: Mutex<Vec<Option<Arc<Mutex<compression::Stream>>>>>,
+    streams: Mutex<std::collections::HashMap<(usize, u32), Arc<Mutex<jobs::Channel>>>>,
     done: AtomicBool,
     /// Why the game ended, if not by its own orderly choice.
     fault: Mutex<Option<String>>,
@@ -70,10 +72,12 @@ pub(crate) struct Cpu {
     helper: bool,
     /// A successful AudioWorklet creation permits its SDK pthread.
     worklet: u64,
+    media_started: bool,
+    running: bool,
 }
 impl Cpu {
     fn new(shared: &Arc<Shared>, rank: usize) -> Self {
-        Self { shared: shared.clone(), rank, helper: false, worklet: 0 }
+        Self { shared: shared.clone(), rank, helper: false, worklet: 0, media_started: false, running: false }
     }
 }
 impl std::ops::Deref for Cpu {
@@ -153,6 +157,39 @@ fn run(instance: &mut Instance<Cpu>, module: &Module, name: &str) -> Result<()> 
     Ok(())
 }
 
+fn startup(cpu: &mut Instance<Cpu>, module: &Module) -> Result<()> {
+    run(cpu, module, "_initialize")?;
+    if module.export_type("__web_start").is_some() {
+        let mut state = cpu.call::<_, i32>("__web_start", ())?;
+        while state > 0 {
+            if cpu.data().done.load(Acquire) {
+                return Err(Closed.into());
+            }
+            std::thread::sleep(std::time::Duration::from_micros(250));
+            state = cpu.call::<_, i32>("__web_pump", ())?;
+        }
+        ensure!(state == 0, "game startup failed");
+    }
+    cpu.data_mut().running = true;
+    Ok(())
+}
+
+// No animation time or input ticks elapse during the final completion turns.
+fn shutdown(cpu: &mut Instance<Cpu>, module: &Module) -> Result<()> {
+    if module.export_type("__web_pending").is_none() {
+        return Ok(());
+    }
+    let until = Instant::now() + std::time::Duration::from_millis(ipc::QUIT_GRACE_MS - 300);
+    while cpu.call::<_, i32>("__web_pending", ())? != 0 {
+        if Instant::now() >= until {
+            break;
+        }
+        cpu.call::<_, i32>("__web_pump", ())?;
+        std::thread::sleep(std::time::Duration::from_micros(250));
+    }
+    Ok(())
+}
+
 /// A thread of the game's that has ended, however it did.
 struct Ended<'a>(&'a Shared);
 impl Drop for Ended<'_> {
@@ -207,6 +244,8 @@ impl Shared {
             .name(format!("cpu {tid}"))
             .stack_size(4 << 20)
             .spawn(move || {
+                #[cfg(target_os = "linux")]
+                if worklet == u64::MAX { (shared.restore_affinity)(); }
                 let (module, linker) = shared.program.get().unwrap();
                 let shared = &shared;
                 let _ended = Ended(shared);
@@ -354,9 +393,9 @@ pub fn play(
     } else { None };
     if team.is_none() && game.memory.imported {
         let ty = module.memory_type().context("missing memory import")?;
-        linker.memory(SharedMemory::within_budget(ty, launch.memory_bytes, Some(budget))?);
+        linker.memory(SharedMemory::within_budget(ty, launch.memory_bytes, Some(budget.clone()))?);
     } else if team.is_none() {
-        linker.limit_defined_memory(launch.memory_bytes, budget);
+        linker.limit_defined_memory(launch.memory_bytes, budget.clone());
     }
     let shared = Arc::new(Shared {
         game,
@@ -365,11 +404,14 @@ pub fn play(
         broker: Mutex::new((Box::new(tx), Box::new(rx))),
         input: input::Feed::new(pins.len().max(1)),
         team,
+        #[cfg(target_os = "linux")]
+        restore_affinity: Box::new(cores::game_affinity()),
         effects: Default::default(),
         pointer_lock: Default::default(),
         keyboard: Default::default(),
         sensors: (0..pins.len().max(1)).map(|_| Default::default()).collect(),
-        fetched: Default::default(),
+        jobs: jobs::Jobs::new(budget)?,
+        stream_id: std::sync::atomic::AtomicU32::new(1),
         compression: gpu.compression(),
         streams: Default::default(),
         done: Default::default(),
@@ -407,8 +449,9 @@ pub fn play(
         None
     } else {
         let mut cpu = linker.instantiate(&module, Cpu::new(&shared, 0))?;
+        ended(startup(&mut cpu, &module))?;
         if early { ready()? }
-        ended(run(&mut cpu, &module, "_initialize").and_then(|()| run(&mut cpu, &module, "main")))?;
+        ended(run(&mut cpu, &module, "main"))?;
         if module.export_type("__web_frame").is_none() { shared.finish() }
         Some(cpu)
     };
@@ -421,26 +464,57 @@ pub fn play(
     let (mut recorded, mut errors, mut elapsed) = (None, 0u64, 0.);
     loop {
         let frame: Frame = ipc::read(&mut frames, 1 << 20)?;
+        if frame.quit {
+            shared.jobs.close();
+        }
+        for &(id, ref result) in &frame.device_results {
+            shared.jobs.acknowledge(id, result.clone());
+        }
         shared.input.before(&frame);
         let tick = Instant::now();
-        if !frame.quit { elapsed = frame.elapsed }
-        if let Some(team) = &shared.team {
+        if !frame.quit && !frame.pump {
+            elapsed = frame.elapsed
+        }
+        if frame.pump {
+            if let Some(cpu) = cpu.as_mut()
+                && module.export_type("__web_pump").is_some()
+                && !shared.done.load(Acquire)
+            {
+                ended(cpu.call::<_, i32>("__web_pump", ()).map(|_| ()))?;
+            }
+            std::thread::yield_now();
+        } else if let Some(team) = &shared.team {
             team.dispatch(&shared, elapsed, frame.quit);
-        } else if let Some(cpu) = cpu.as_mut() && module.export_type("__web_frame").is_some()
+        } else if let Some(cpu) = cpu.as_mut()
+            && module.export_type("__web_frame").is_some()
             && (frame.quit || !shared.done.load(Acquire))
         {
             let result = ended(cpu.call::<_, ()>("__web_frame", elapsed));
             if frame.quit { result.context("closing the game")? } else { result? }
         }
         if frame.quit {
-            if let Some(fault) = shared.fault.lock().unwrap().take() { bail!(fault) }
+            if let Some(cpu) = cpu.as_mut() {
+                ended(shutdown(cpu, &module))?;
+            }
+            while shared.jobs.writing() {
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+            ensure!(!shared.jobs.save_failed.load(Acquire), "saving the game on exit failed");
+            if let Some(fault) = shared.fault.lock().unwrap().take() {
+                bail!(fault)
+            }
             break;
         }
         let render_us = tick.elapsed().as_micros() as u64;
         let mut gpu = shared.gpu.lock().unwrap();
-        let opened = gpu.take_pictures().into_iter().map(|p| ipc::Picture { width: p.width, height: p.height, mutable: p.mutable, bytes: p.bytes, handle: p.handle }).collect();
-        let picture = gpu.take_shared();
-        let (width, height, rgba) = gpu.take_frame().unwrap_or_default();
+        let image = gpu.picture(frame.released).map_err(anyhow::Error::msg)?.unwrap_or_default();
+        let opened = image
+            .opened
+            .into_iter()
+            .map(|p| ipc::Picture { width: p.width, height: p.height, mutable: p.mutable, bytes: p.bytes, handle: p.handle })
+            .collect();
+        let pending_pictures = gpu.pending_pictures() as u32;
+        let blocked = gpu.surface_blocked();
         let done = shared.done.load(Acquire);
         // What the game did wrong goes to the log: the first few in full.
         for error in gpu.uncaptured().into_iter().chain(shared.audio.refusals()) {
@@ -462,27 +536,36 @@ pub fn play(
         } else {
             Vec::new()
         };
+        drop(gpu);
+        let (pointer_lock, lock_id) = {
+            let mut state = shared.pointer_lock.lock().unwrap();
+            (state.0, std::mem::take(&mut state.1))
+        };
         Output {
             ready: None,
             pipelines,
             driver: driver.take(),
-            undeclared_pipelines: gpu.undeclared_pipelines(),
+            undeclared_pipelines: generation,
             errors,
-            pointer_lock: shared.pointer_lock.load(Relaxed),
+            pointer_lock,
+            lock_id,
             keyboard: match shared.keyboard.load(Relaxed) {
                 n if n & 1 != 0 => n,
                 _ => 0,
             },
             sensors: shared.wanted_sensors(),
-            width,
-            height,
+            width: image.width,
+            height: image.height,
             render_us,
-            readback_us: tick.elapsed().as_micros() as u64 - render_us,
-            rgba,
+            readback_us: image.readback_us,
+            rgba: image.rgba,
+            picture_sequence: image.sequence,
+            pending_pictures,
+            blocked,
             pictures: opened,
-            picture,
+            picture: image.index,
             audio: if shared.launch.live { Vec::new() } else { shared.audio.take_audio() },
-            effects: if shared.launch.live { Vec::new() } else { std::mem::take(&mut shared.effects.lock().unwrap()) },
+            effects: std::mem::take(&mut shared.effects.lock().unwrap()),
             done,
         }
         .send(&mut pictures)?;

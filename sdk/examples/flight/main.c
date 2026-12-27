@@ -1,3 +1,5 @@
+static void request_device(void);
+static void configure_display(void);
 /* A 120 Hz attitude indicator. Fly with the left stick or arrow keys.
  * With two or more ranks the instrument can draw at any rate while the
  * flight model keeps running. With one, drain the same history every frame. */
@@ -44,9 +46,15 @@ static WGPUSurface surface;
 static WGPUQueue queue;
 static void on_adapter(WGPURequestAdapterStatus status, WGPUAdapter a, WGPUStringView msg, void *u, void *v) {
     if (status == WGPURequestAdapterStatus_Success) adapter = a;
+
+    if (!adapter) { webReady(1); return; }
+    request_device();
 }
 static void on_device(WGPURequestDeviceStatus status, WGPUDevice d, WGPUStringView msg, void *u, void *v) {
     if (status == WGPURequestDeviceStatus_Success) device = d;
+
+    if (!device) { webReady(1); return; }
+    configure_display();
 }
 
 static void draw(double ms) {
@@ -96,6 +104,36 @@ static void draw(double ms) {
     requestAnimationFrame(draw);
 }
 
+static WGPUInstance instance;
+void webStartup(void) {
+    if (turboRank() != (turboCount()>1 ? 1u : 0u)) { webReady(0); return; }
+    instance = wgpuCreateInstance(NULL);
+    WGPURequestAdapterCallbackInfo ai = WGPU_REQUEST_ADAPTER_CALLBACK_INFO_INIT;
+    ai.mode = WGPUCallbackMode_AllowSpontaneous;
+    ai.callback = on_adapter;
+    wgpuInstanceRequestAdapter(instance, NULL, ai);
+}
+static void request_device(void) {
+    WGPURequestDeviceCallbackInfo di = WGPU_REQUEST_DEVICE_CALLBACK_INFO_INIT;
+    di.mode = WGPUCallbackMode_AllowSpontaneous;
+    di.callback = on_device;
+    wgpuAdapterRequestDevice(adapter, NULL, di);
+}
+static void configure_display(void) {
+    queue = wgpuDeviceGetQueue(device);
+    WGPUSurfaceDescriptor desc = WGPU_SURFACE_DESCRIPTOR_INIT;
+    surface = wgpuInstanceCreateSurface(instance, &desc);
+    WGPUSurfaceConfiguration cfg = WGPU_SURFACE_CONFIGURATION_INIT;
+    cfg.device = device;
+    cfg.format = WGPUTextureFormat_RGBA8Unorm;
+    cfg.usage = WGPUTextureUsage_CopyDst;
+    cfg.width = W;
+    cfg.height = H;
+    wgpuSurfaceConfigure(surface, &cfg);
+    requestAnimationFrame(draw);
+    webReady(0);
+}
+
 int main(void) {
     unsigned rank = turboRank(), n = turboCount();
     if (rank > 1) return 0;
@@ -111,27 +149,5 @@ int main(void) {
         return 0;
     }
     printf("Flight: rendering on rank %u of %u, controls at %d Hz\n", rank, n, INPUT_HZ);
-    WGPUInstance instance = wgpuCreateInstance(NULL);
-    WGPURequestAdapterCallbackInfo ai = WGPU_REQUEST_ADAPTER_CALLBACK_INFO_INIT;
-    ai.mode = WGPUCallbackMode_AllowSpontaneous;
-    ai.callback = on_adapter;
-    wgpuInstanceRequestAdapter(instance, NULL, ai);
-    if (!adapter) return 3;
-    WGPURequestDeviceCallbackInfo di = WGPU_REQUEST_DEVICE_CALLBACK_INFO_INIT;
-    di.mode = WGPUCallbackMode_AllowSpontaneous;
-    di.callback = on_device;
-    wgpuAdapterRequestDevice(adapter, NULL, di);
-    if (!device) return 4;
-    queue = wgpuDeviceGetQueue(device);
-    WGPUSurfaceDescriptor desc = WGPU_SURFACE_DESCRIPTOR_INIT;
-    surface = wgpuInstanceCreateSurface(instance, &desc);
-    WGPUSurfaceConfiguration cfg = WGPU_SURFACE_CONFIGURATION_INIT;
-    cfg.device = device;
-    cfg.format = WGPUTextureFormat_RGBA8Unorm;
-    cfg.usage = WGPUTextureUsage_CopyDst;
-    cfg.width = W;
-    cfg.height = H;
-    wgpuSurfaceConfigure(surface, &cfg);
-    requestAnimationFrame(draw);
     return 0;
 }

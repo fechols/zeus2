@@ -45,7 +45,7 @@ fn decoders() -> &'static CodecRegistry {
 
 /// A sound file's channels of samples, at `rate`. No more than `limit`
 /// bytes of them are made.
-pub(crate) fn decode(data: Vec<u8>, rate: f32, limit: u64) -> Result<Vec<Vec<f32>>, String> {
+pub(crate) fn decode(data: impl AsRef<[u8]> + Send + Sync + 'static, rate: f32, limit: u64) -> Result<Vec<Vec<f32>>, String> {
     let stream = MediaSourceStream::new(Box::new(std::io::Cursor::new(data)), Default::default());
     let mut format =
         probe().probe(&Hint::new(), stream, FormatOptions::default(), MetadataOptions::default()).map_err(|e| format!("not a FLAC or Ogg file: {e}"))?;

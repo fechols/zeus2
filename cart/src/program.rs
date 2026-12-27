@@ -26,28 +26,19 @@ imports!(p;
     ("web", "hidden") => [], [I32];
     ("web", "language") => [p,p], [p];
     ("web", "inner") => [I32], [I32];
-    ("web", "asset") => [p,p,I64,p,p], [I64];
-    ("web", "fonts") => [p,p], [p];
-    ("web", "font") => [p,I64,p,p], [I64];
-    ("web", "estimate") => [p], [];
-    ("web", "key_label") => [I32,p,p], [p];
-    ("web", "compression") => [I32,I32,p,p], [I64];
-    ("web", "file_read") => [p,p,p,p], [I64];
-    ("web", "file_write") => [p,p,p,p], [I32];
-    ("web", "file_remove") => [p,p,I32], [I32];
-    ("web", "file_mkdir") => [p,p], [I32];
-    ("web", "file_list") => [p,p,p,p], [I64];
+    ("web.v2", "operation") => [I32,I32,p,p,I64,I64], [I64];
     ("web", "gamepads") => [p,p], [p];
     ("web", "input_tick") => [p,I32], [I32];
     ("web", "event") => [p], [I32];
-    ("web", "effect") => [I32,I32,F64,F64,F64,F64], [];
-    ("web", "pointer_lock") => [I32], [];
+    ("web.v2", "effect") => [I32,I32,F64,F64,F64,F64], [I32];
+    ("web.v2", "pointer_lock") => [I32], [I32];
     ("web", "keyboard") => [I32], [];
     ("web", "sensor") => [I32,I32], [];
     ("web", "sensor_read") => [I32,p], [I32];
-    ("web", "wgpu") => [I32,p,I32], [I64];
-    ("web", "audio") => [I32,p,I32], [I64];
-    ("web", "codecs") => [I32,p,I32], [I64];
+    ("web.v2", "wgpu") => [I32,p,I32], [I64];
+    ("web.v2", "audio") => [I32,p,I32], [I64];
+    ("web.v2", "codecs") => [I32,p,I32], [I64];
+    ("web.v2", "demux") => [p,p,I64,p,p], [I64];
     ("zeus", "rank") => [], [I32];
     ("zeus", "ranks") => [], [I32];
     ("zeus", "frame_rank") => [I32], [I32];
@@ -105,7 +96,7 @@ pub(super) fn contract(types: TypesRef<'_>, memory: MemoryType) -> Result<bool> 
             EntityType::Func(id) => {
                 ensure!(
                     ns == "wasi_snapshot_preview1" || IMPORTS.contains(&(ns, name)),
-                    "unknown import {ns}.{name}"
+                    "unknown import {ns}.{name}. Rebuild the game with the current Zeus SDK and repack it"
                 );
                 let ty = types[id].unwrap_func();
                 ensure!(
@@ -126,7 +117,7 @@ pub(super) fn contract(types: TypesRef<'_>, memory: MemoryType) -> Result<bool> 
             ensure!(
                 !matches!(
                     name,
-                    "main" | "__web_frame" | "_initialize" | "__web_active" | "wasi_thread_start"
+                    "main" | "__web_frame" | "_initialize" | "__web_active" | "__web_start" | "__web_pump" | "__web_pending" | "wasi_thread_start"
                 ),
                 "expected a function for export {name}"
             );
@@ -139,7 +130,7 @@ pub(super) fn contract(types: TypesRef<'_>, memory: MemoryType) -> Result<bool> 
                 (ty.params().is_empty() || ty.params() == [I32, p])
                     && (ty.results().is_empty() || ty.results() == [I32])
             }
-            "__web_active" => matches_type(ty, &[], &[I32]),
+            "__web_active" | "__web_start" | "__web_pump" | "__web_pending" => matches_type(ty, &[], &[I32]),
             "_initialize" => matches_type(ty, &[], &[]),
             "__web_frame" => matches_type(ty, &[F64], &[]),
             "wasi_thread_start" => {

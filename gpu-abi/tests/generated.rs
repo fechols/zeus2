@@ -248,7 +248,7 @@ pub fn calls_header() -> String {
 #define ZEUS_WEBGPU_CALLS_H
 #include <stdint.h>
 /* Function `function` of webgpu.h with `count` arguments: what it returned. */
-__attribute__((import_module("web"), import_name("wgpu")))
+__attribute__((import_module("web.v2"), import_name("wgpu")))
 uint64_t __wgpu_call(uint32_t function, const uint64_t *args, uint32_t count);
 static inline uint64_t __wgpu_f32(float f) { union { float f; uint32_t u; } v = { f }; return v.u; }
 static inline uint64_t __wgpu_f64(double d) { union { double d; uint64_t u; } v = { d }; return v.u; }
@@ -553,7 +553,7 @@ mod tests {
     #[test]
     fn every_function_has_a_number() {
         let f = super::functions();
-        assert_eq!(f.len(), 202, "the pinned header's functions");
+        assert_eq!(f.len(), 200, "the Zeus subset of the pinned header's functions");
         assert_eq!(f[0].name, "wgpuCreateInstance");
     }
 }

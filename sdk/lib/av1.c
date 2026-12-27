@@ -4,6 +4,12 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "promise.h"
+#include <pthread.h>
+#include <stdatomic.h>
+extern bool __wc_supported(const WCVideoDecoderConfig *);
+__attribute__((import_module("web.v2"),import_name("demux")))
+extern int64_t range(const char *,size_t,uint64_t,void *,size_t);
 extern WCStatus __wc_probe(const void *, size_t, uint32_t info[6]);
 
 /* All offsets are absolute, all ends exclusive. One cache window per MP4
@@ -35,6 +41,8 @@ struct AV1Reader {
     char codec[24];
     WCVideoDecoderConfig config;
     WCStatus error;
+    bool busy, closed;
+    unsigned refs;
 };
 typedef AV1Reader Reader;
 typedef struct { uint64_t at, end; } Span;
@@ -46,7 +54,7 @@ static bool fail(Reader *r, WCStatus error) {
 static bool copy(Reader *r, uint64_t pos, void *dst, size_t n) {
     if (pos > r->length || n > r->length - pos) return fail(r, WC_DATA_ERROR);
     if (n > WINDOW)
-        return fetchRange(r->url, pos, dst, n) == n || fail(r, WC_DATA_ERROR);
+        return range(r->url,strlen(r->url),pos, dst, n) == n || fail(r, WC_DATA_ERROR);
     Window *w = NULL, *oldest = r->cache;
     for (Window *c = r->cache; c < r->cache + WINDOWS; c++) {
         if (pos >= c->start && pos + n <= c->start + c->buffered) w = c;
@@ -55,7 +63,7 @@ static bool copy(Reader *r, uint64_t pos, void *dst, size_t n) {
     if (!w) {
         w = oldest;
         w->buffered = 0;
-        int64_t got = fetchRange(r->url, pos, w->data, WINDOW);
+        int64_t got = range(r->url,strlen(r->url),pos, w->data, WINDOW);
         if (got < (int64_t)n) return fail(r, WC_DATA_ERROR);
         w->start = pos;
         w->buffered = (size_t)got;
@@ -568,7 +576,7 @@ static bool mp4(Reader *r) {
     return !r->error;
 }
 
-void av1Close(Reader *r) {
+static void destroy(Reader *r) {
     if (r) {
         free(r->url);
         free(r->samples);
@@ -578,17 +586,18 @@ void av1Close(Reader *r) {
     }
 }
 
-WCStatus av1Open(const char *url, Reader **out, WCVideoDecoderConfig *config) {
+static WCStatus open_reader(const char *url, Reader **out, WCVideoDecoderConfig *config) {
     if (!out || !config || !url) return WC_INVALID;
     *out = NULL;
-    int64_t length = fetchByteLength(url);
+    int64_t length = range(url,strlen(url),0,NULL,0);
     if (length < 8) return WC_DATA_ERROR;
     Reader *r = calloc(1, sizeof(*r));
     if (!r) return WC_QUOTA_EXCEEDED;
     r->length = length;
+    r->refs=1;
     r->url = malloc(strlen(url) + 1);
     if (!r->url) {
-        av1Close(r);
+        destroy(r);
         return WC_QUOTA_EXCEEDED;
     }
     strcpy(r->url, url);
@@ -608,11 +617,11 @@ WCStatus av1Open(const char *url, Reader **out, WCVideoDecoderConfig *config) {
             r->config.codec = r->codec;
             r->config.codedWidth = info[0];
             r->config.codedHeight = info[1];
-            if (!wcVideoDecoderIsConfigSupported(&r->config)) status = WC_NOT_SUPPORTED;
+            if (!__wc_supported(&r->config)) status = WC_NOT_SUPPORTED;
         }
     }
     if (status) {
-        av1Close(r);
+        destroy(r);
         return status;
     }
     *config = r->config;
@@ -620,7 +629,7 @@ WCStatus av1Open(const char *url, Reader **out, WCVideoDecoderConfig *config) {
     return WC_OK;
 }
 
-int av1Read(Reader *r, WCEncodedVideoChunk *chunk) {
+static int next_chunk(Reader *r, WCEncodedVideoChunk *chunk) {
     if (!r || !chunk) return -(int)WC_INVALID;
     if (r->next == r->count) return 0;
     uint32_t info[6];
@@ -630,7 +639,7 @@ int av1Read(Reader *r, WCEncodedVideoChunk *chunk) {
     return 1;
 }
 
-WCStatus av1Seek(Reader *r, int64_t timeUs, int64_t *actualUs) {
+static WCStatus seek_to(Reader *r, int64_t timeUs, int64_t *actualUs) {
     if (!r) return WC_INVALID;
     for (size_t i = r->count; i-- > 0;) {
         Sample *s = r->samples + i;
@@ -645,4 +654,167 @@ WCStatus av1Seek(Reader *r, int64_t timeUs, int64_t *actualUs) {
         return WC_OK;
     }
     return WC_DATA_ERROR;
+}
+
+/* Keep the range parser in sandboxed memory, on a single dedicated
+   thread per rank. Only the submitting thread dispatches completions. */
+typedef struct Request {
+    struct Request *next;
+    Reader *reader;
+    char *url;
+    int op;
+    int64_t time;
+    WCEncodedVideoChunk chunk;
+    WCStatus status;
+    atomic_bool done;
+} Request;
+static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t cond = PTHREAD_COND_INITIALIZER;
+static Request *head, *tail;
+static bool started;
+static unsigned pending;
+static void *process(void *unused) {
+    (void)unused;
+    for (;;) {
+        pthread_mutex_lock(&lock);
+        while (!head)
+            pthread_cond_wait(&cond, &lock);
+        Request *r = head;
+        head = r->next;
+        if (!head)
+            tail = NULL;
+        pthread_mutex_unlock(&lock);
+        if (!r->op) {
+            WCVideoDecoderConfig config;
+            r->status = open_reader(r->url, &r->reader, &config);
+            free(r->url);
+        } else if (r->op == 1) {
+            int n = next_chunk(r->reader, &r->chunk);
+            if (n < 0)
+                r->status = -n;
+        } else
+            r->status = seek_to(r->reader, r->time, &r->time);
+        atomic_store(&r->done, true);
+    }
+}
+static void drop_reader(uintptr_t v) {
+    Reader *r = (Reader *)v;
+    if (!--r->refs)
+        destroy(r);
+}
+void av1Close(Reader *r) {
+    if (r) {
+        r->closed = true;
+        drop_reader((uintptr_t)r);
+    }
+}
+static void drop_chunk(uintptr_t v) {
+    Request *r = (Request *)v;
+    drop_reader((uintptr_t)r->reader);
+    free(r);
+}
+static bool collect(WebPromise p) {
+    Request *r = (Request *)(uintptr_t)p->id;
+    if (!atomic_load(&r->done))
+        return false;
+    pending--;
+    if (r->reader && r->op) {
+        r->reader->busy = false;
+        if (r->reader->closed)
+            r->status = WC_ABORTED;
+    }
+    p->id = r->status;
+    if (r->status)
+        __web_resolve(p, r->status == WC_ABORTED ? WEB_ABORTED : WEB_ENCODING, 0, NULL);
+    else if (r->op == 0)
+        __web_resolve(p, WEB_OK, (uintptr_t)r->reader, drop_reader);
+    else if (r->op == 1) {
+        __web_resolve(p, WEB_OK, (uintptr_t)r, drop_chunk);
+        return true;
+    } else
+        __web_resolve(p, WEB_OK, r->time, NULL);
+    if (r->op)
+        drop_reader((uintptr_t)r->reader);
+    free(r);
+    return true;
+}
+static WebPromise submit(int op, Reader *reader, const char *url, int64_t time) {
+    WebPromise p = __web_new(collect);
+    if (!p)
+        return NULL;
+    WCStatus failure = WC_QUOTA_EXCEEDED;
+    if (op && (!reader || reader->closed)) {
+        failure = WC_INVALID;
+        goto failed;
+    }
+    if (reader && reader->busy) {
+        failure = WC_BUSY;
+        goto failed;
+    }
+    if (pending >= 64)
+        goto failed;
+    if (!started) {
+        pthread_t t;
+        if (!range(NULL, 0, 0, NULL, 0) || pthread_create(&t, NULL, process, NULL))
+            goto failed;
+        pthread_detach(t);
+        started = true;
+    }
+    Request *r = calloc(1, sizeof *r);
+    if (!r)
+        goto failed;
+    if (!op) {
+        if (!url || !(r->url = malloc(strlen(url) + 1))) {
+            free(r);
+            goto failed;
+        }
+        strcpy(r->url, url);
+    }
+    if (reader) {
+        reader->busy = true;
+        reader->refs++;
+    }
+    r->reader = reader;
+    r->op = op;
+    r->time = time;
+    atomic_init(&r->done, false);
+    p->id = (uintptr_t)r;
+    pending++;
+    pthread_mutex_lock(&lock);
+    if (tail)
+        tail->next = r;
+    else
+        head = r;
+    tail = r;
+    pthread_cond_signal(&cond);
+    pthread_mutex_unlock(&lock);
+    return p;
+failed:
+    p->id = failure;
+    __web_resolve(p, failure == WC_BUSY ? WEB_BUSY : WEB_INVALID, 0, NULL);
+    return p;
+}
+WebPromise av1Open(const char *url) {
+    return submit(0, NULL, url, 0);
+}
+Reader *av1TakeReader(WebPromise p, WCVideoDecoderConfig *config) {
+    Reader *r = (Reader *)__web_take(p, drop_reader);
+    if (r && config)
+        *config = r->config;
+    return r;
+}
+WebPromise av1Read(Reader *r) {
+    return submit(1, r, NULL, 0);
+}
+bool av1GetChunk(WebPromise p, WCEncodedVideoChunk *chunk) {
+    if (!p || p->state != WEB_FULFILLED || p->drop != drop_chunk || !chunk)
+        return false;
+    *chunk = ((Request *)(uintptr_t)p->value)->chunk;
+    return chunk->byteLength != 0;
+}
+WebPromise av1Seek(Reader *r, int64_t time) {
+    return submit(2, r, NULL, time);
+}
+WCStatus av1Status(WebPromise p) {
+    return !p ? WC_QUOTA_EXCEEDED : p->state == WEB_PENDING ? WC_BUSY : (WCStatus)p->id;
 }

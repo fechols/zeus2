@@ -362,7 +362,24 @@ fn bind_group(e: &mut Engine, ram: &Ram, device: u64, layout: u64, binding: u32,
     e.call(ram, call::DEVICE_CREATE_BIND_GROUP, &[device, desc])
 }
 
-fn render_pipeline(e: &mut Engine, ram: &Ram, device: u64, layout: u64, mode: Fragment) -> u64 {
+fn pipeline_result(e: &mut Engine, memory: &Ram, op: u32, device: u64, desc: u64) -> Result<u64, String> {
+    let future = e.call(memory, op, &[device, desc]);
+    assert_ne!(future, 0);
+    let start = std::time::Instant::now();
+    loop {
+        e.collect_pipelines();
+        let mut events = e.events.lock().unwrap();
+        if let Some(i) = events.iter().position(|v| v.future == future) {
+            let event = events.remove(i).unwrap();
+            return if event.status == 1 { Ok(event.device) } else { Err(event.message) };
+        }
+        drop(events);
+        assert!(start.elapsed().as_secs() < 10);
+        std::thread::yield_now();
+    }
+}
+
+fn render_pipeline(e: &mut Engine, ram: &Ram, device: u64, layout: u64, mode: Fragment) -> Result<u64, String> {
     let vertex = shader_module(e, ram, device, &vertex_shader(), abi::enums::s_type::SHADER_SOURCE_SPIRV);
     let fragment = shader_module(e, ram, device, &fragment_shader(mode), abi::enums::s_type::SHADER_SOURCE_SPIRV);
     let attribute = ram.put(abi::VertexAttribute { format: abi::enums::vertex_format::FLOAT32X2, ..Default::default() });
@@ -377,7 +394,7 @@ fn render_pipeline(e: &mut Engine, ram: &Ram, device: u64, layout: u64, mode: Fr
         fragment: fragment as u32,
         ..Default::default()
     });
-    e.call(ram, call::DEVICE_CREATE_RENDER_PIPELINE, &[device, desc])
+    pipeline_result(e, ram, spec::RENDER_ASYNC, device, desc)
 }
 
 /// A frame of 8 by 4: cleared to blue, then one triangle over all of it
@@ -385,7 +402,7 @@ fn render_pipeline(e: &mut Engine, ram: &Ram, device: u64, layout: u64, mode: Fr
 fn frame(e: &mut Engine, ram: &Ram, instance: u64, device: u64, automatic: bool, mode: Fragment) -> (u32, u32, Vec<u8>) {
     let fragment = flags::shader_stage::FRAGMENT;
     let (group_layout, layout) = if automatic { (0, 0) } else { layouts(e, ram, device, 3, fragment, abi::enums::buffer_binding_type::UNIFORM) };
-    let pipeline = render_pipeline(e, ram, device, layout, mode);
+    let pipeline = render_pipeline(e, ram, device, layout, mode).unwrap();
     let group_layout = if automatic { e.call(ram, call::RENDER_PIPELINE_GET_BIND_GROUP_LAYOUT, &[pipeline, 0]) } else { group_layout };
     let floats = |v: &[f32]| v.iter().flat_map(|f| f.to_le_bytes()).collect::<Vec<u8>>();
     let tint = buffer(e, ram, device, flags::buffer_usage::UNIFORM, &floats(&[1.0, 0.0, 1.0, 1.0]));
@@ -428,6 +445,67 @@ fn frame(e: &mut Engine, ram: &Ram, instance: u64, device: u64, automatic: bool,
     assert_eq!(e.take_frame(), None);
     assert_eq!((e.refusals(), events(e, ram)), (vec![], vec![]));
     taken
+}
+
+fn wait_for_event(e: &mut Engine, ram: &Ram, at: u64) {
+    let start = std::time::Instant::now();
+    while e.call(ram, spec::EVENTS, &[at, 1, 0]) == 0 {
+        assert!(start.elapsed().as_secs() < 10);
+        std::thread::yield_now();
+    }
+}
+
+#[test]
+fn a_full_readback_ring_preserves_color_order_across_reconfiguration() {
+    let ram = Ram::new();
+    let Some((mut e, _, _)) = engine(&ram) else { return };
+    let configure = |e: &mut Engine| {
+        let texture = e.device.create_texture(&wgpu::TextureDescriptor {
+            label: None,
+            size: wgpu::Extent3d { width: 3, height: 2, depth_or_array_layers: 1 },
+            dimension: wgpu::TextureDimension::D2,
+            mip_level_count: 1,
+            sample_count: 1,
+            format: wgpu::TextureFormat::Rgba8Unorm,
+            view_formats: &[],
+            usage: wgpu::TextureUsages::COPY_SRC | wgpu::TextureUsages::COPY_DST,
+            texture_binding_view_dimension: None,
+        });
+        e.surface.configure(&e.device, texture);
+    };
+    configure(&mut e);
+    for value in 1..=4 {
+        let t = e.surface.texture.as_ref().unwrap();
+        e.queue.write_texture(
+            t.as_image_copy(),
+            &[value; 24],
+            wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(12), rows_per_image: None },
+            t.size(),
+        );
+        assert!(e.surface.present(&e.device, &e.queue));
+        if value == 3 {
+            assert!(e.surface_blocked());
+            assert!(!e.surface.present(&e.device, &e.queue));
+            assert_eq!(e.surface.unconfigure(0), 0);
+            configure(&mut e);
+        }
+    }
+    for value in 1..=4 {
+        assert_eq!(e.take_frame().unwrap(), (3, 2, vec![value; 24]));
+    }
+    assert_eq!(e.pending_pictures(), 0);
+}
+
+#[test]
+fn destroying_a_device_delivers_loss_only_once() {
+    let ram = Ram::new();
+    let Some((mut e, _, device)) = engine(&ram) else { return };
+    for _ in 0..2 {
+        e.call(&ram, call::DEVICE_DESTROY, &[device]);
+    }
+    let got = events(&mut e, &ram);
+    assert_eq!(got.len(), 1);
+    assert_eq!(got[0].0, spec::EVENT_DEVICE_LOST);
 }
 
 /// The events waiting, as (kind, error type, message).
@@ -476,7 +554,7 @@ fn what_a_cartridge_lists_is_made_before_it_starts() {
     // Not in a list: made while it runs, and counted. The same again is not.
     frame(&mut e, &ram, instance, device, true, Fragment::Colour);
     assert_eq!(e.undeclared_pipelines(), 1);
-    render_pipeline(&mut e, &ram, device, 0, Fragment::Colour);
+    render_pipeline(&mut e, &ram, device, 0, Fragment::Colour).unwrap();
     assert_eq!(e.undeclared_pipelines(), 1);
     let (list, cache) = (e.pipeline_list(), e.pipeline_cache_data());
     assert!(cache.is_none());
@@ -502,8 +580,11 @@ fn a_compute_shader_with_the_layout_it_implies_writes_its_buffer() {
     let ram = Ram::new();
     let Some((mut e, _, device)) = engine(&ram) else { return };
     let module = shader_module(&mut e, &ram, device, &compute_shader(), abi::enums::s_type::SHADER_SOURCE_SPIRV);
-    let desc = ram.put(abi::ComputePipelineDescriptor { compute: abi::ComputeState { module: module as u32, entry_point: StringView::INIT, ..Default::default() }, ..Default::default() });
-    let pipeline = e.call(&ram, call::DEVICE_CREATE_COMPUTE_PIPELINE, &[device, desc]);
+    let desc = ram.put(abi::ComputePipelineDescriptor {
+        compute: abi::ComputeState { module: module as u32, entry_point: StringView::INIT, ..Default::default() },
+        ..Default::default()
+    });
+    let pipeline = pipeline_result(&mut e, &ram, spec::COMPUTE_ASYNC, device, desc).unwrap();
     let layout = e.call(&ram, call::COMPUTE_PIPELINE_GET_BIND_GROUP_LAYOUT, &[pipeline, 0]);
     let storage = buffer(&mut e, &ram, device, flags::buffer_usage::STORAGE | flags::buffer_usage::COPY_SRC, &[0; 4]);
     let group = bind_group(&mut e, &ram, device, layout, 1, storage);
@@ -524,8 +605,11 @@ fn a_compute_shader_with_the_layout_it_implies_writes_its_buffer() {
     let future = e.call(&ram, spec::MAP_ASYNC, &[read, flags::map_mode::READ, 0, 4]);
     assert_ne!(future, 0);
     let at = ram.bytes(&[0; 512]);
-    assert_eq!(e.call(&ram, spec::EVENTS, &[at, 1, 1]), 1);
-    assert_eq!((ram.get::<u64>(at), ram.get::<u32>(at + 8), ram.get::<u32>(at + 12)), (future, spec::EVENT_MAPPED, abi::enums::map_async_status::SUCCESS));
+    wait_for_event(&mut e, &ram, at);
+    assert_eq!(
+        (ram.get::<u64>(at), ram.get::<u32>(at + 8), ram.get::<u32>(at + 12)),
+        (future, spec::EVENT_MAPPED, abi::enums::map_async_status::SUCCESS)
+    );
     let to = ram.put(0u32);
     assert_eq!(e.call(&ram, spec::MAPPED_READ, &[read, 0, 4, to]), STATUS_SUCCESS);
     assert_eq!(ram.get::<u32>(to), 42);
@@ -539,9 +623,9 @@ fn what_a_shader_uses_and_a_layout_lacks_is_said_and_wgsl_is_refused() {
     // The block at binding 2, where the shader has it at 3; and at 3 as storage.
     for (binding, type_, why) in [(2, abi::enums::buffer_binding_type::UNIFORM, "uses binding 3 of group 0"), (3, abi::enums::buffer_binding_type::STORAGE, "is a uniform buffer")] {
         let (_, layout) = layouts(&mut e, &ram, device, binding, flags::shader_stage::FRAGMENT, type_);
-        assert_eq!(render_pipeline(&mut e, &ram, device, layout, Fragment::Colour), 0);
-        let refused = e.refusals();
-        assert!(refused.len() == 1 && refused[0].contains(why), "{refused:?}");
+        let message = render_pipeline(&mut e, &ram, device, layout, Fragment::Colour).unwrap_err();
+        assert!(message.contains(why), "{message}");
+        assert!(e.refusals().is_empty());
     }
     // WGSL's structure, and no source at all.
     assert_eq!(shader_module(&mut e, &ram, device, &vertex_shader(), abi::enums::s_type::SHADER_SOURCE_WGSL), 0);
@@ -553,9 +637,13 @@ fn what_a_shader_uses_and_a_layout_lacks_is_said_and_wgsl_is_refused() {
     old[1] = 0x0001_0300;
     assert_eq!(shader_module(&mut e, &ram, device, &old, abi::enums::s_type::SHADER_SOURCE_SPIRV), 0);
     assert!(e.refusals()[0].contains("found SPIR-V 1.3"));
-    // Each was the device's error too.
+    // Only the three shader errors are uncaptured. Pipeline errors go to their futures.
     let told = events(&mut e, &ram);
-    assert!(told.len() == 5 && told.iter().all(|t| (t.0, t.1) == (spec::EVENT_ERROR_UNCAPTURED, abi::enums::error_type::VALIDATION)), "{told:?}");
+    assert!(
+        told.len() == 3
+            && told.iter().all(|t| (t.0, t.1) == (spec::EVENT_ERROR_UNCAPTURED, abi::enums::error_type::VALIDATION)),
+        "{told:?}"
+    );
     assert_eq!(e.undeclared_pipelines(), 0);
     assert!(e.seen.is_empty() && e.pipelines.is_empty() && e.compute_pipelines.is_empty());
 }
@@ -728,6 +816,6 @@ fn work_completion_goes_to_the_requesting_rank_on_a_shared_queue() {
     let future = e.call(&second, spec::WORK_DONE, &[device]);
     assert_ne!(future, 0);
     assert_eq!(e.call(&first, spec::EVENTS, &[BASE, 1, 1]), 0);
-    assert_eq!(e.call(&second, spec::EVENTS, &[BASE, 1, 1]), 1);
+    wait_for_event(&mut e, &second, BASE);
     assert_eq!(second.read(BASE, 8).unwrap(), future.to_le_bytes());
 }

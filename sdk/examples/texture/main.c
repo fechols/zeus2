@@ -1,3 +1,4 @@
+static void request_device(void);
 /* A texture of the cartridge on the screen: one UASTC file, fetched as the
  * compressed blocks this console's GPU reads (BC7 on a desktop, ASTC or
  * ETC2 on a Pi), every mipmap level of it. */
@@ -14,13 +15,20 @@ static WGPUQueue queue;
 static WGPURenderPipeline pipeline;
 static WGPUBindGroup group;
 
+#include "../load.h"
 static void on_adapter(WGPURequestAdapterStatus status, WGPUAdapter a, WGPUStringView message, void *u1, void *u2) {
     (void)status, (void)message, (void)u1, (void)u2;
     adapter = a;
+
+    if (!adapter) { webReady(1); return; }
+    request_device();
 }
 static void on_device(WGPURequestDeviceStatus status, WGPUDevice d, WGPUStringView message, void *u1, void *u2) {
     (void)status, (void)message, (void)u1, (void)u2;
     device = d;
+
+    if (!device) { webReady(1); return; }
+    ready_part();
 }
 static void on_error(WGPUDevice const *d, WGPUErrorType type, WGPUStringView message, void *u1, void *u2) {
     (void)d, (void)type, (void)u1, (void)u2;
@@ -28,7 +36,7 @@ static void on_error(WGPUDevice const *d, WGPUErrorType type, WGPUStringView mes
     exit(1);
 }
 static void *fetch(const char *url, size_t *size) {
-    void *data = fetchArrayBuffer(url, size);
+    void *data = take_asset(url, size);
     if (!data) {
         fprintf(stderr, "%s: not in the cartridge\n", url);
         exit(1);
@@ -111,12 +119,19 @@ static void frame(double ms) {
     requestAnimationFrame(frame);
 }
 
-int main(void) {
-    WGPUInstance instance = wgpuCreateInstance(NULL);
+static WGPUInstance instance;
+void webStartup(void) {
+    outstanding=1; /* the device */
+    preload("picture.ktx2?info");
+    preload("quad.frag.spv");
+    preload("quad.vert.spv");
+    instance = wgpuCreateInstance(NULL);
     WGPURequestAdapterCallbackInfo adapter_info = WGPU_REQUEST_ADAPTER_CALLBACK_INFO_INIT;
     adapter_info.mode = WGPUCallbackMode_AllowSpontaneous;
     adapter_info.callback = on_adapter;
     wgpuInstanceRequestAdapter(instance, NULL, adapter_info);
+}
+static void request_device(void) {
     /* Whichever compressed formats this console's GPU has. */
     WGPUFeatureName wanted[3];
     size_t count = 0;
@@ -131,6 +146,8 @@ int main(void) {
     device_info.mode = WGPUCallbackMode_AllowSpontaneous;
     device_info.callback = on_device;
     wgpuAdapterRequestDevice(adapter, &device_desc, device_info);
+}
+static int setup(void) {
     if (!device) return 1;
     queue = wgpuDeviceGetQueue(device);
 
@@ -152,7 +169,10 @@ int main(void) {
     WGPURenderPipelineDescriptor pipeline_desc = WGPU_RENDER_PIPELINE_DESCRIPTOR_INIT;
     pipeline_desc.vertex.module = shader("quad.vert.spv");
     pipeline_desc.fragment = &fragment;
-    pipeline = wgpuDeviceCreateRenderPipeline(device, &pipeline_desc);
+    compile_pipeline(device, &pipeline_desc, &pipeline);
+    return 0;
+}
+static int finish_setup(void) {
 
     WGPUSamplerDescriptor sampler_desc = WGPU_SAMPLER_DESCRIPTOR_INIT;
     sampler_desc.magFilter = WGPUFilterMode_Linear;
@@ -170,5 +190,9 @@ int main(void) {
     group = wgpuDeviceCreateBindGroup(device, &group_desc);
 
     requestAnimationFrame(frame);
+    return 0;
+}
+
+int main(void) {
     return 0;
 }

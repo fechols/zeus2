@@ -4,20 +4,39 @@ Zeus 2 packs a wasm32 program, SPIR-V 1.6 shaders and game data in one `.zcart` 
 
 ## What you need
 
-- [wasi-sdk 35](https://github.com/WebAssembly/wasi-sdk/releases), at `$WASI_SDK` (by default `~/opt/wasi-sdk-35.0-x86_64-windows` or `~/opt/wasi-sdk-35.0-x86_64-linux`).
+- For a Rust game, install Rust with Cargo and run `rustup target add wasm32-wasip1-threads`. The packaged SDK includes the bindings and support archive. A source checkout builds that archive with Python and WASI SDK 35.
+- For C17 or C++23, use [wasi-sdk 35](https://github.com/WebAssembly/wasi-sdk/releases), at `$WASI_SDK` (by default `~/opt/wasi-sdk-35.0-x86_64-windows` or `~/opt/wasi-sdk-35.0-x86_64-linux`).
 - `glslc` and `spirv-val` from the Vulkan SDK to rebuild shader binaries. The starter and examples build without them.
 - `zeus-cart` and `zeus2`, built as the main README says.
 
-Run the POSIX shell scripts in Git Bash on Windows.
+The C and C++ scripts use a POSIX shell such as Git Bash on Windows. The Rust workflow runs directly from a terminal.
 
 ## A first picture
 
 Create a project that changes the background colour every frame. It uses WebGPU without any shaders.
 
-```sh
-zeus-cart new mygame
-sh sdk/dev.sh mygame
+| Language | Create a game | Build, run and reload on save |
+| --- | --- | --- |
+| C17 | `zeus-cart new mygame` | `sh sdk/dev.sh mygame` |
+| C++23 | `zeus-cart new --lang cpp mygame` | `sh sdk/dev.sh mygame` |
+| Rust | `zeus-cart new --lang rust mygame` | `zeus-cart dev mygame` |
+
+The Rust starter is a Cargo project with `src/lib.rs`, `game/manifest.json` and `.cargo/config.toml`. Run `zeus-cart build mygame` for a single build into `mygame/game/main.wasm`. The pack and play commands below work for all three languages. The generated `Cargo.toml` points to the installed `sdk/rust` directory. Update that path if you move the SDK. Set `ZEUS_SDK` to the SDK directory before creating a project to select a different installation.
+
+```rust
+use zeus::{request_frame, Result};
+
+async fn load() -> Result<()> {
+    let config = zeus::fetch("manifest.json").await?;
+    zeus::log(&format!("{} manifest bytes", config.len()));
+    Ok(())
+}
+extern "C" fn frame(_ms: f64) { request_frame(frame); }
+fn play() { request_frame(frame); }
+zeus::game!(load, play);
 ```
+
+Rust exposes the full C ABI in `zeus::sys`, owning GPU and media types in `zeus::gpu` and `zeus::media`, and rank messaging in `zeus::turbo`. `spawn_local` runs a future on the current rank. Keep the `Subscription` from `listen` alive for as long as the listener should run. `Buffer::clone` shares immutable data through an `Arc`.
 
 `sdk/dev.sh` builds and packs the project, starts it with `--watch --dev-saves` and rebuilds whenever you save a file in the project or the SDK. A build that fails leaves the previous cartridge running. It looks for `main.c`, `main.cpp`, `main.cc` or `main.cxx`, passes any further arguments to the compiler (`sh sdk/dev.sh mygame mygame/world.c -g`) and keeps its cartridge and data in `mygame/.zeus`. It needs GNU `find`, which Git Bash includes.
 
@@ -68,7 +87,42 @@ Try `spin` (a triangle), `texture`, [video](examples/video) (AV1 playback), `inp
 
 ## The interfaces
 
-The web interfaces follow W3C or WHATWG naming. Zeus adds an input history and optional Turbo messaging. Where JavaScript has a promise or an object, C has a return value or a structure.
+The three languages share an event loop and Wasm imports. Rebuild games for `web.v2`, including games using the old audio promise type.
+
+### Starting and completing work
+
+Use `webStartup` to request essential assets and graphics resources concurrently. Call `webReady(0)` to enter `main` or `webReady(1)` if loading failed. The console pumps completions while the loading screen stays responsive. Animation time starts after loading. Request optional assets during play. Pointer lock and rumble require a running game.
+
+C operations return a `WebPromise`. Check `webPromiseGetState` without waiting, or register one optional `webPromiseThen` callback. Call `webPromiseRelease` on the submitting thread when done with your reference. Releasing it leaves the operation and callback alive. The callback receives a borrowed promise and can take an owned result once. A null promise indicates allocation failure. `webProcessEvents` runs automatically before animation callbacks. A thread with its own loop can call it explicitly.
+
+| Result | C accessor |
+| --- | --- |
+| Fetch, file contents, directory keys, compressed data, frame pixels, fonts, key labels | `webPromiseTakeBuffer` |
+| Byte counts, seek timestamp, support check, rumble result | `webPromiseGetNumber` |
+| Storage usage and quota | `webPromiseGetEstimate` |
+| Sound | `webPromiseTakeAudioBuffer` |
+| Video reader or packet | `av1TakeReader` or `av1GetChunk` |
+| Success or failure | `webPromiseGetError` after settlement |
+
+`webBufferCopy` snapshots game memory. `webBufferRetain` and `webBufferRelease` share immutable storage within the rank. Submit a buffer to another operation and release your reference immediately. `webBufferRead` copies the requested region back to Wasm. Use `WebBufferBuilder` for incremental construction.
+
+Include `<zeus.hpp>` for C++23. Handles release their resources when they leave scope. `zeus::Buffer` shares ownership on copy. `co_await` yields `std::expected<T, WebError>`. A move-only `zeus::Future<T>` also offers `try_get()`, `std::move(f).then(callback)` and `std::move(f).into_std_future()`. The adapter uses `std::promise`. Only call `get()` when ready, since blocking the event loop prevents delivery.
+
+```cpp
+#include <zeus.hpp>
+static zeus::Task load() {
+    auto bytes = co_await zeus::fetch("manifest.json");
+    if (bytes) consoleLog("manifest loaded");
+    webReady(bytes ? 0 : 1);
+}
+extern "C" void webStartup() { load(); }
+```
+
+WebGPU retains the [asynchronous operations](https://www.w3.org/TR/webgpu/#asynchronous-operations) and C `WGPUFuture` callback modes. Use `wgpuDeviceCreateRenderPipelineAsync` and `wgpuDeviceCreateComputePipelineAsync`. Immediate pipeline entry points have been removed. Adapter, device, pipeline, map and queue callbacks run on later turns. Use `AllowProcessEvents` for automatic dispatch. `WaitAnyOnly` requires an explicit `wgpuInstanceWaitAny`, with timeout zero for a poll.
+
+Windowed modes present pictures in order at the display refresh rate or a lower cap. A full queue delays the next animation turn and can increase input latency. The console continues sampling controls. Headless frame-count and wall-clock runs have no display cap. They collect every submitted picture in order before reporting, without generating extra input ticks for pending readbacks.
+
+### Headers
 
 | Header | What |
 |---|---|
@@ -83,9 +137,12 @@ The C library is wasi-libc: `malloc`, `printf`, `pthread` and the rest are there
 
 ### Lifecycle and saves
 
-- **The game is told before it stops.** Save on `EVENT_PAGEHIDE`. The player allows two seconds for one final event dispatch on orderly exit, including `windowClose()`, restart, a time limit and watch reload. A timeout or trap fails the run. Checkpoint during play as well. A crash or power loss can prevent shutdown events. Use `EVENT_VISIBILITYCHANGE` and `documentHidden()` for pause and resume. The SDK suspends animation callbacks while hidden.
-- **Saves are whole files.** `createWritable(path, data, size)` writes one, `getFile` reads one. A file in a folder needs the folder first: `getDirectoryHandle("slots")`, then `createWritable("slots/1", ...)`. Each game and player have 64 MiB and 4,096 entries. Check the return value. An oversized write returns false so you can retry a smaller checkpoint.
-- **Each named save is independently compressed and checked.** The 64 MiB quota counts logical bytes. Write plain data directly. The broker verifies the requested file before returning any bytes, even for a size query. A missing name returns -1. If the file recorded in the catalog is missing or damaged, the game stops. Other slots are checked separately.
+Replace the starter source with [checkpoint.cpp](examples/checkpoint.cpp) or [checkpoint.rs](examples/checkpoint.rs). Run the same cartridge twice to see the count advance. Both examples keep the listener alive through shutdown and report whether the save was committed.
+
+- **Checkpoint during play.** On an orderly exit the game receives `EVENT_PAGEHIDE`. Submit the final checkpoint immediately. The event loop continues pumping chained completions without animation, and the console waits for accepted storage work within its two-second shutdown window. A failed final write or timeout is reported. A crash or power loss can prevent the final event.
+- **Whole-file saves commit in submission order.** `createWritable(path, buffer)` fulfills after the broker commits. `getFile(path)` resolves to an owned buffer. Await `getDirectoryHandle("slots")` before writing `"slots/1"`. Each game and player have 64 MiB and 4,096 entries. See [Save](examples/save/main.c).
+- **Each file is checked independently.** The quota counts logical bytes. A missing name rejects with `WEB_NOT_FOUND`. A damaged save stops the game to prevent overwriting progress.
+- **Pause and resume** use `EVENT_VISIBILITYCHANGE` and `documentHidden()`. Animation callbacks stop while hidden.
 - **Start, Select and Guide belong to the console first.** Guide, Start with Select, and Start held for a second open the console's menu. A game sees Start (`buttons[9]`) and Select (`buttons[8]`) as a one-tick pulse on release. Slower gamepad polling retains that tap until the next read. Do not put an action on holding either, or on Guide.
 - **The manifest's texts are short and plain.** A title has at most 100 characters and a description 2,000, with up to 16 content notes of 40; none may contain control characters or characters that change the direction of text.
 - **Ordinary cartridges** use pthreads. Each is another instance of the program on the same memory. Turbo cartridges use private ranks.
@@ -128,7 +185,7 @@ zeus2 target/flight.zcart
 The player compiles the program once. Each rank runs its own constructors and `main` on a thread pinned to a different available physical core. It prefers faster cores, leaves one core free on hosts with more than four and runs at most 64 ranks. Use `turboRank()` and `turboCount()` from [turbo.h](include/turbo.h) to assign roles. Handle the one-rank case. Every rank has a private 4 GiB address space. Pages count against the cart budget as memory grows. A pointer only makes sense in the rank that owns it.
 
 - **Timing.** Rank 0 paces animation by default. Call `turboSetFrameRank(rank)` to select the presenter. The player waits only for that rank's animation turn. Other ranks can keep working through VSync, wait for input or receive the latest animation time when ready. Slow ranks skip intermediate animation callbacks. A fixed-step headless replay advances input with its frame clock, so the presenter should drain available ticks without waiting for a future one. The presenter also gets one animation turn when the game is paused. Keep that turn from blocking on `waitInputTick` or on a rank that sleeps in it: the picture returns only when that turn ends.
-- **Devices.** All ranks can use the shared GPU, audio context, input and saves. Coordinate access to the single display surface and audio context. Pass device handles by value. Each rank has its own listener queue. GPU futures and audio completions go to the registering rank. Return from `main` to run listeners and animation callbacks. A long-running loop can read its own input history directly. The SDK can start an AudioWorklet helper in the creating rank's memory. Other pthread creation in Turbo fails.
+- **Devices.** All ranks can use the shared GPU, audio context, input and saves. Coordinate access to the single display surface and audio context. Pass device handles by value. Each rank has its own listener queue. GPU futures and audio completions go to the registering rank. Return from `main` to run listeners and animation callbacks. A long-running loop can read its own input history directly. The SDK can start AudioWorklet and AV1 reader helpers in the creating rank's memory. Other pthread creation in Turbo fails.
 - **Messages.** Use `turboTrySend` and `turboTryRecv` with a peer and port for small updates. A successful send copies up to 4096 bytes. `TURBO_AGAIN` means the receiver has no matching message or the destination queue is full. Each rank has 256 queue slots and 256 request slots. For larger transfers use `turboSendRecv` or post `turboIRecv` and `turboISend` and complete the requests before reusing buffers. The header also provides blocking calls, probe, cancellation, wait-any, wait-all, broadcast, scatter, gather, reduce and an explicit barrier. `turboCancel` returns `TURBO_OK` for a request it withdrew and `TURBO_COMPLETED` for one that had already finished, whose buffer is then in use. Agree on participants, ports and ordering. All ranks must participate in a barrier.
 - **Exit.** Returning zero from `main` with no registered listeners or animation callbacks retires that rank. A peer can drain buffered messages and then receives `TURBO_CLOSED`. A trap, a nonzero return, `exit` or `windowClose()` ends the cart. On orderly shutdown the console wakes input and message waiters and dispatches `EVENT_PAGEHIDE` to active listeners. Use a single writer for each save file.
 
@@ -136,40 +193,38 @@ The player compiles the program once. Each rank runs its own constructors and `m
 
 `COMPRESSION_FORMAT_ZSTD` requires the standard Zstd content checksum on every frame, including empty frames. This is the low 32 bits of XXH64 with seed zero. Zeus writes frames of up to 1 MiB of input and reads concatenated frames with a maximum window and decoded size of 8 MiB each. Larger inputs must be split across frames. Skippable frames have no checksum and are rejected.
 
-`streamRead` releases bytes from a Zstd frame only after its checksum verifies. When it returns zero on an open stream, continue writing and draining. Close the writer when input ends and drain the reader through the end. The same rules apply to `compressArrayBuffer` and `decompressArrayBuffer`.
+`streamRead` releases bytes from a Zstd frame only after its checksum verifies. A read stays pending until data, cancellation, failure or EOF. An empty buffer marks EOF. Check how many bytes each write accepted and submit the remainder. Close the writer when input ends and drain the reader through the end. The same rules apply to `compressArrayBuffer` and `decompressArrayBuffer`.
 
-A missing or incorrect Zstd checksum, a gzip header or trailer checksum mismatch, a gzip length mismatch or a zlib Adler-32 mismatch stops the game even if it ignores the API result. Raw DEFLATE has no checksum. Ordinary malformed input still returns a stream error or a null buffer.
+A missing or incorrect Zstd checksum, a gzip header or trailer checksum mismatch, a gzip length mismatch or a zlib Adler-32 mismatch stops the game even if it ignores the API result. Raw DEFLATE has no checksum. Other malformed input rejects the promise.
 
 ### Decoding sound
 
-The six-argument C binding for [Web Audio decodeAudioData](https://www.w3.org/TR/webaudio-1.0/#dom-baseaudiocontext-decodeaudiodata) returns a promise. Supply a complete FLAC, Ogg Vorbis or Ogg Opus file. The console copies the input before returning, then decodes and resamples it to 48 kHz on a native thread. The OS schedules that thread independently of Turbo ranks.
+The [Web Audio decoder](https://www.w3.org/TR/webaudio-1.0/#dom-baseaudiocontext-decodeaudiodata) accepts a complete FLAC, Ogg Vorbis or Ogg Opus file in a shared buffer. An unpinned native worker decodes and resamples to 48 kHz. A fetched file passes directly to the worker.
 
 ```c
-static void ready(WAAudioBuffer buffer, void *user) {
-    WAAudioNode source = waBaseAudioContextCreateBufferSource(user);
-    waAudioBufferSourceNodeSetBuffer(source, buffer);
-    waAudioNodeConnect(source, waBaseAudioContextGetDestination(user), 0, 0);
-    waAudioScheduledSourceNodeStart(source, 0);
-    waRelease(source);
-    waRelease(buffer);
+static void decoded(WebPromise p, void *user) {
+    WAAudioBuffer sound = webPromiseTakeAudioBuffer(p);
+    if (!sound) { consoleLog("decode failed"); return; }
+    /* Use the sound or transfer ownership to game state. */
+    waRelease(sound);
 }
-static void failed(const char *name, void *user) { consoleLog(name); }
-
-static void play(WAAudioContext context, const void *data, size_t bytes) {
-    WADecodePromise p = waBaseAudioContextDecodeAudioData(context, data, bytes, ready, failed, context);
-    if (p) waDecodePromiseRelease(p); /* the callbacks still run */
+static void loaded(WebPromise p, void *context) {
+    WebBuffer file = webPromiseTakeBuffer(p);
+    if (!file) return;
+    WebPromise work = waBaseAudioContextDecodeAudioData(context, file);
+    webBufferRelease(file);
+    if (!webPromiseThen(work, decoded, NULL)) consoleLog("out of memory");
+    webPromiseRelease(work);
 }
 ```
 
-The submitting thread runs the callbacks between frames. A worker that stays in its own loop should call `waProcessEvents()` each turn. It never waits for decoding. A callback can submit more files. The next turn delivers those results.
+C++ uses `co_await zeus::decode(context, bytes)`. Rust uses `context.decode(&bytes).await?`. Suspend, resume and close also return futures. Closing cancels pending decodes with `WEB_ABORTED`. Invalid audio rejects with `WEB_ENCODING`.
 
-Both callbacks are optional. To use the promise directly, pass null callbacks and check `waDecodePromiseGetState`. On fulfillment, take ownership once with `waDecodePromiseTakeBuffer` and eventually call `waRelease` on the buffer. On rejection, `waDecodePromiseGetError` gives the exception name. Release the promise with `waDecodePromiseRelease` on its submitting thread. Closing the context rejects pending work with `AbortError`. A malformed file rejects with `EncodingError`.
-
-The console accepts up to 64 outstanding decodes and 256 MiB of compressed input across the queue. Completed buffers count toward the context's 256 MiB sample limit even before delivery. The old three-argument C call still blocks for compatibility.
+The console accepts up to 64 outstanding decodes and 256 MiB of compressed input across the queue. Completed buffers count toward the context's 256 MiB sample limit even before delivery.
 
 ### AV1 video
 
-The [video example](examples/video/main.c) plays a WebM file on a WebGPU texture. Pause with Space or the bottom face button. Seek with the left and right arrows or the D-pad. The C and C++ interface follows the [WebCodecs VideoDecoder](https://www.w3.org/TR/webcodecs/#videodecoder-interface) model and the [AV1 codec registration](https://www.w3.org/TR/webcodecs-av1-codec-registration/). It supports 8-bit SDR AV1 up to 4096 × 2160, including portrait orientation, monochrome, 4:2:0, 4:2:2 and 4:4:4. Use an 8-bit source throughout. The player rejects 10-bit, 12-bit, PQ and HLG streams and does no HDR tone mapping.
+The [video example](examples/video/main.c) plays a WebM file on a WebGPU texture. Pause with Space or the bottom face button. Seek with the left and right arrows or the D-pad. The SDK follows the [WebCodecs VideoDecoder](https://www.w3.org/TR/webcodecs/#videodecoder-interface) model and the [AV1 codec registration](https://www.w3.org/TR/webcodecs-av1-codec-registration/). It supports 8-bit SDR AV1 up to 4096 × 2160, including portrait orientation, monochrome, 4:2:0, 4:2:2 and 4:4:4. Use an 8-bit source throughout. The player rejects 10-bit, 12-bit, PQ and HLG streams and does no HDR tone mapping.
 
 #### Encoding for smooth playback
 
@@ -189,25 +244,27 @@ To inspect the first frame, use `ffmpeg -i clip.webm -frames:v 1 -c:v copy -bsf:
 
 #### Reading and decoding
 
-1. Call `av1Open("clip.webm", &reader, &config)`. The reader indexes the first AV1 video track with 64-bit `fetchRange` offsets. Keep it open while using its codec string. Check `wcVideoDecoderIsConfigSupported(&config)` for a hand-built config such as `{.codec = "av01.0.08M.08"}`. Width and height may both be zero.
+1. Await `av1Open("clip.webm")` and take the result with `av1TakeReader(p, &config)`. Check `av1Status(p)` for a specific error. The reader indexes the first AV1 video track with 64-bit `fetchRange` offsets. Keep it open while using its codec string. Check `wcVideoDecoderIsConfigSupported(&config)` for a hand-built config such as `{.codec = "av01.0.08M.08"}`. Width and height may both be zero.
 2. On the rank's main thread, create a decoder with `wcVideoDecoderCreate` and output and error callbacks. Call `wcVideoDecoderConfigure`. Each decoder and frame handle belongs to its creating rank. The SDK dispatches output, errors and coalesced dequeue notifications before animation callbacks. No callback runs on a helper thread.
-3. `av1Read` returns 1 for a borrowed chunk, 0 at EOF or a negative `WCStatus`. The next read, seek or close invalidates the data. `wcVideoDecoderDecode` copies one [low-overhead AV1 temporal unit](https://www.w3.org/TR/webcodecs-av1-codec-registration/#encodedvideochunk-data) on acceptance. Send a key chunk with a sequence header first. For raw input, use microsecond timestamps and durations, with -1 for unknown duration. On `WC_BUSY`, keep the same chunk and retry later. Use `wcVideoDecoderGetDecodeQueueSize` and `ondequeue` to pace submissions.
+3. After `av1Read(reader)` fulfills, `av1GetChunk(p, &chunk)` yields a borrowed chunk or false at EOF. Keep one read or seek outstanding per reader. The next read, seek or close invalidates the data. `wcVideoDecoderDecode` copies one [low-overhead AV1 temporal unit](https://www.w3.org/TR/webcodecs-av1-codec-registration/#encodedvideochunk-data) on acceptance. Send a key chunk with a sequence header first. For raw input, use microsecond timestamps and durations, with -1 for unknown duration. On `WC_BUSY`, keep the same chunk and retry later. Use `wcVideoDecoderGetDecodeQueueSize` and `ondequeue` to pace submissions.
 4. The output callback owns one frame. Use `wcVideoFrameGetInfo` for timestamp, coded and display dimensions, orientation and colour metadata. Schedule it against the playback clock. Close it with `wcVideoFrameClose`, including skipped frames. `wcVideoFrameClone` shares picture storage. Frame handles survive a decoder reset or close.
-5. At EOF, `wcVideoDecoderFlush` completes after earlier outputs. Supply a key chunk to continue. To seek, reset the decoder, release any queued game frames, call `av1Seek(reader, timeUs, &actualUs)`, configure again and decode from the returned keyframe. Skip output before the target. Reset and close cancel pending flush callbacks with `WC_ABORTED`. A fatal asynchronous error closes the decoder before the error callback.
+5. At EOF, `wcVideoDecoderFlush` completes after earlier outputs. Supply a key chunk to continue. To seek, reset the decoder, release any queued game frames, await `av1Seek(reader, timeUs)` and read the actual timestamp with `webPromiseGetNumber`, configure again and decode from the returned keyframe. Skip output before the target. Reset and close cancel pending flush promises with `WEB_ABORTED`. A fatal asynchronous error closes the decoder before the error callback.
 
 The reader accepts single-file MP4 including movie fragments, WebM with unlaced video blocks and AV1 IVF. It builds an index of at most 1,048,576 samples and keeps one compressed packet at a time. Use an unencrypted video track starting with a keyframe. Multiple sample descriptions, complex edit lists and separate initialization and media files are outside the reader's scope. Play sound separately with Web Audio.
 
 #### Frame storage and WebGPU
 
-Use `wcVideoFrameAllocationSize` and `wcVideoFrameCopyTo` for a CPU copy into WASM. `WC_NATIVE` returns tightly packed Y, U, V planes, with Y alone for `WC_I400`. Plane offsets and strides are in bytes. Chroma dimensions round up. `WC_RGBA` returns opaque RGBA8. Matrix coefficients and range come from the stream or configuration, with BT.709 as the default matrix. Identity-matrix 4:4:4 stores G, B, R in plane order. Rotation and flip are metadata for the renderer.
+Use `wcVideoFrameLayout` for plane offsets and `wcVideoFrameCopyTo(frame, format)` for an asynchronous copy into a shared buffer. `WC_NATIVE` returns tightly packed Y, U, V planes, with Y alone for `WC_I400`. Plane offsets and strides are in bytes. Chroma dimensions round up. `WC_RGBA` returns opaque RGBA8. Matrix coefficients and range come from the stream or configuration, with BT.709 as the default matrix. Identity-matrix 4:4:4 stores G, B, R in plane order. Rotation and flip are metadata for the renderer.
 
 For display, upload straight from the handle without copying pixels through WASM. Create a single-sample 2D texture with `WGPUTextureUsage_CopyDst` and enough space at the destination mip and origin. Use RGBA8Unorm or RGBA8UnormSrgb for colour, or `wcVideoFrameCopyPlaneToTexture` with R8Unorm for an individual native plane.
 
 ```c
 WGPUTexelCopyTextureInfo to = WGPU_TEXEL_COPY_TEXTURE_INFO_INIT;
 to.texture = texture;
-WCStatus result = wcVideoFrameCopyToTexture(frame, queue, &to);
+WebPromise result = wcVideoFrameCopyToTexture(frame, queue, &to);
 wcVideoFrameClose(frame);
+webPromiseThen(result, uploaded, NULL);
+webPromiseRelease(result);
 ```
 
 #### CPU and memory limits
@@ -228,7 +285,23 @@ Compile for `wasm32-wasip1-threads`. The SDK enables shared memory, SIMD, bulk m
 
 The packer and worker check import and export signatures. Export `main` with no parameters or two i32 parameters and a void or i32 result. An optional `_initialize` takes no parameters and returns nothing. Without `__web_frame(f64) -> void`, the program finishes after `main`. For pthreads, import shared `env.memory` and export `wasi_thread_start(i32, i32) -> void`. On systems with integrated graphics, including Pi 5, GPU resources and WASM memory draw from the same allowance.
 
-The player has no network API. Fetch reads from this cartridge only. WASI socket imports are rejected. `queryLocalFonts` returns one common face, Noto Sans Regular. Call `fontDataBlob(0, ...)` for the 569,208-byte TrueType file. Package any additional fonts the game needs, including East Asian outlines, as game assets. The game cannot enumerate installed host fonts.
+The player has no network API. Fetch reads from this cartridge only. WASI socket imports are rejected. `queryLocalFonts` returns one common face, Noto Sans Regular. Call `fontDataBlob(0)` for the 569,208-byte TrueType file. Package any additional fonts the game needs, including East Asian outlines, as game assets. The game cannot enumerate installed host fonts.
+
+### How WASI fits
+
+[WASI](https://wasi.dev/) is the WebAssembly System Interface. Zeus implements a subset of Preview 1 so games can use their language runtimes. C and C++ use the WASI SDK toolchain. Rust uses the [threaded Preview 1 target](https://doc.rust-lang.org/rustc/platform-support/wasm32-wasip1-threads.html). Both build the same kind of cartridge.
+
+| Interface | Zeus behavior |
+| --- | --- |
+| `clock_time_get`, `random_get`, `sched_yield`, `proc_exit` | Wall or elapsed time, random bytes, yielding and exit |
+| `fd_write` and `fd_fdstat_get` | Standard output and standard error go to the game log |
+| Arguments and environment | Empty lists |
+| `wasi.thread-spawn` | Shared memory threads in ordinary games. Turbo reserves helpers for media and audio |
+| Other accepted `fd_*` and `path_*` imports | Compatibility stubs returning `BADF`. Use async fetch for assets and OPFS for saves |
+| `clock_res_get`, `poll_oneoff` and `proc_raise` | Compatibility stubs returning `NOSYS` |
+| Sockets and unknown imports | Rejected at pack time |
+
+Port libraries that expect open files by passing a buffer or using their memory-backed reader. Submit long-running work through the game APIs so the event loop keeps delivering input and completions.
 
 ## The manifest
 
@@ -275,7 +348,7 @@ Then name it in the manifest (`"pipelines": "pipelines.bin"`) and pack again. A 
 
 The packer accepts UASTC KTX2 source files with plain or Zstd-compressed mipmaps. It checks any source checksums provided and expands supercompressed levels before writing the texture into the checked cartridge. This protects the metadata and every mipmap once. A raw fetch returns the normalized KTX2 bytes, which can differ from your source. The player rejects nested supercompression.
 
-A texture is UASTC in a KTX2 file, one file for every GPU. The console transcodes it to what its GPU reads: `fetchArrayBuffer("picture.ktx2?info", ...)` gives a `TextureInfo` with the format, and `"picture.ktx2?level=0&layer=0"` gives that image ready for `wgpuQueueWriteTexture`. `sdk/examples/texture` shows it.
+A texture is UASTC in a KTX2 file, one file for every GPU. The console transcodes it to what its GPU reads: `fetchArrayBuffer("picture.ktx2?info")` resolves to a buffer containing a `TextureInfo` with the format, and `"picture.ktx2?level=0&layer=0"` gives that image ready for `wgpuQueueWriteTexture`. `sdk/examples/texture` shows it.
 
 ## Testing with no window
 

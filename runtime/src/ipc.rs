@@ -36,6 +36,12 @@ pub struct Picture {
 }
 #[derive(Serialize, Deserialize)]
 pub struct Frame {
+    /// A completion turn, with no guest animation or clock advance.
+    pub pump: bool,
+    /// Last shared image no longer in use by the presenter.
+    pub released: u64,
+    /// Device commands are acknowledged on the reliable frame channel.
+    pub device_results: Vec<(u32,DeviceResult)>,
     pub elapsed: f64,
     pub quit: bool,
     /// Finish ingesting this tick before dispatch (important for scripted input).
@@ -68,7 +74,6 @@ pub struct DeviceOutput {
     #[serde(with = "serde_bytes")]
     pub audio: Vec<u8>,
     pub sensors: u8,
-    pub effects: Vec<Effect>,
 }
 /// `sizeof(Event)` in `web.h`.
 pub const EVENT_BYTES: usize = 64;
@@ -94,6 +99,9 @@ pub struct Startup {
 }
 #[derive(Serialize, Deserialize, Default)]
 pub struct Output {
+    pub picture_sequence: u64,
+    pub pending_pictures: u32,
+    pub blocked: bool,
     pub ready: Option<Startup>,
     pub driver: Option<String>,
     /// Pipelines the cart made that its list did not declare.
@@ -103,6 +111,7 @@ pub struct Output {
     pub errors: u64,
     /// `requestPointerLock` is in effect.
     pub pointer_lock: bool,
+    pub lock_id: u32,
     /// The on-screen keyboard is asked for (not 0); another number is
     /// another asking.
     pub keyboard: u32,
@@ -129,7 +138,10 @@ pub struct Output {
     pub done: bool,
 }
 #[derive(Serialize, Deserialize, Clone, Debug)]
+pub enum DeviceResult { Complete, Preempted, Refused }
+#[derive(Serialize, Deserialize, Clone, Debug)]
 pub struct Effect {
+    pub id: u32,
     pub index: u32,
     pub duration: u32,
     pub strong: f32,

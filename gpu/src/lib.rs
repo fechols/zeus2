@@ -17,7 +17,7 @@
 //! // returns (0 for none, and for a call refused).
 //! let value: u64 = gpu.call(&memory, function, &args);
 //! // The picture the cartridge last presented, as tightly packed RGBA8.
-//! if let Some((width, height, rgba)) = gpu.take_frame() { /* show it */ }
+//! if let Ok(Some(picture)) = gpu.picture(0) { /* show it */ }
 //! // What to tell whoever builds the cartridge.
 //! let misses: u64 = gpu.undeclared_pipelines();        // made while it ran
 //! let list: Vec<u8> = gpu.pipeline_list();             // all made, for next time
@@ -43,7 +43,7 @@
 //! (`zeus::EVENTS`), given when the cartridge asks.
 //!
 //! The cartridge's `WGPUSurface` is a texture of RGBA8 and no window:
-//! `wgpuSurfacePresent` keeps its picture for [`Engine::take_frame`].
+//! `wgpuSurfacePresent` keeps its picture for [`Engine::picture`].
 
 mod calls;
 mod conv;
@@ -51,6 +51,9 @@ mod memory;
 mod passes;
 mod recipe;
 mod screen;
+pub use screen::Completed;
+mod pipelines;
+use pipelines::Compiler;
 pub mod share;
 mod shader;
 mod vulkan;
@@ -61,7 +64,7 @@ mod tests;
 use recipe::Recipe;
 use std::collections::{HashMap, VecDeque};
 use std::panic::{AssertUnwindSafe, catch_unwind};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::OnceLock;
 use std::sync::{Arc, Mutex};
 use zeus as spec;
 use zeus_gpu_abi as abi;
@@ -87,15 +90,15 @@ pub mod zeus {
     /// if it caught one, stored as an event record (its status is
     /// `WGPUPopErrorScopeStatus`). Returns 1.
     pub const POP_ERROR_SCOPE: u32 = 0x1004;
-    /// (events, room, wait): up to `room` event records stored at `events`;
-    /// returns how many. With `wait` not 0 and none ready, waits for the
-    /// GPU's work in hand to finish first.
+    /// (events, room, reserved): poll and return up to room completed events.
     pub const EVENTS: u32 = 0x1005;
     /// (buffer, offset, size, to): the mapped bytes copied to memory.
     /// Returns a `WGPUStatus`.
     pub const MAPPED_READ: u32 = 0x1006;
     /// (buffer, offset, size, from): memory copied to the mapped bytes.
     /// Returns a `WGPUStatus`.
+    pub const RENDER_ASYNC: u32 = 0x1008;
+    pub const COMPUTE_ASYNC: u32 = 0x1009;
     pub const MAPPED_WRITE: u32 = 0x1007;
 
     /// An event record: the future it answers (64 bits; 0 for an error),
@@ -117,6 +120,7 @@ pub mod zeus {
     pub const EVENT_WORK_DONE: u32 = 2;
     /// An error no scope caught.
     pub const EVENT_ERROR_UNCAPTURED: u32 = 3;
+    pub const EVENT_DEVICE_LOST: u32 = 5;
 }
 
 type R<T> = Result<T, String>;
@@ -366,6 +370,7 @@ type Reported = (u32, String);
 /// (`Engine::device`), made before the cartridge starts so that its shaders
 /// and pipelines can be too; what each has of its own is its errors.
 struct DeviceState {
+    lost: bool,
     owner: usize,
     /// The handle the cartridge was first given for it (events name it).
     handle: u64,
@@ -428,8 +433,7 @@ pub struct Engine {
     reported: Arc<Mutex<Vec<Reported>>>,
     /// What has finished or gone wrong, for EVENTS.
     events: Arc<Mutex<VecDeque<Event>>>,
-    /// Futures given and not yet events.
-    waiting: Arc<AtomicUsize>,
+    loss: Arc<OnceLock<String>>,
     next_future: u64,
     refusals: Vec<String>,
     /// Errors no scope of the cartridge's caught, for the console's log.
@@ -446,7 +450,8 @@ pub struct Engine {
     out_of_memory: bool,
     surface: screen::Surface,
     /// Shader modules by the hash of their words (`source_hash`).
-    shaders: HashMap<u64, shader::Shader>,
+    shaders: HashMap<u64, Arc<shader::Shader>>,
+    compiler: Compiler,
     /// Render pipelines by the hash of their recipes' bytes.
     pipelines: HashMap<u64, wgpu::RenderPipeline>,
     /// And compute pipelines.
@@ -547,9 +552,14 @@ impl Engine {
             };
             sink.lock().unwrap().push((ty, message));
         }));
+        let loss = Arc::new(OnceLock::new());
+        let failure = loss.clone();
+        device.set_device_lost_callback(move |_, reason| {
+            let _ = failure.set(reason);
+        });
         Ok(Engine {
             adapter,
-            device,
+            device: device.clone(),
             queue,
             slots: Vec::new(),
             free: Vec::new(),
@@ -557,7 +567,7 @@ impl Engine {
             current: None,
             reported,
             events: Arc::default(),
-            waiting: Arc::default(),
+            loss,
             next_future: 1,
             refusals: Vec::new(),
             uncaptured: Vec::new(),
@@ -567,8 +577,9 @@ impl Engine {
             budget: u64::MAX,
             surface_held: 0,
             out_of_memory: false,
-            surface: screen::Surface::default(),
+            surface: screen::Surface::new(&device)?,
             shaders: HashMap::new(),
+            compiler: Compiler::new()?,
             pipelines: HashMap::new(),
             compute_pipelines: HashMap::new(),
             seen: Vec::new(),
@@ -589,7 +600,7 @@ impl Engine {
             return existing.matches(bytes).then_some(()).ok_or("ambiguous shader identifier".into());
         }
         let words = bytes.as_chunks::<4>().0.iter().copied().map(u32::from_le_bytes).collect();
-        self.shaders.insert(hash, shader::Shader::new(&self.device, words)?);
+        self.shaders.insert(hash, Arc::new(shader::Shader::new(&self.device, words)?));
         Ok(())
     }
 
@@ -606,11 +617,29 @@ impl Engine {
         self.passes = Some(passes::Report::new(every));
     }
 
-    /// The picture the cartridge last presented, if it has presented one
-    /// since this was last asked: its width, its height, and its texels
-    /// as RGBA8, row after row with nothing between them.
-    pub fn take_frame(&mut self) -> Option<(u32, u32, Vec<u8>)> {
-        self.surface.take(&self.device)
+    /// Poll for the next completed picture. Keep every accepted presentation.
+    pub fn picture(&mut self, ack: u64) -> R<Option<Completed>> {
+        let result = self.surface.take()?;
+        let released = self.surface.acknowledge(ack);
+        self.give(released);
+        Ok(result)
+    }
+    pub fn pending_pictures(&self) -> usize {
+        self.surface.outstanding()
+    }
+    pub fn surface_blocked(&self) -> bool {
+        self.surface.blocked()
+    }
+
+    #[cfg(test)]
+    fn take_frame(&mut self)->Option<(u32,u32,Vec<u8>)>{
+        let start=std::time::Instant::now();
+        while self.pending_pictures()>0 {
+            if let Some(p)=self.picture(0).unwrap(){return Some((p.width,p.height,p.rgba))}
+            assert!(start.elapsed().as_secs()<5);
+            std::thread::yield_now();
+        }
+        None
     }
 
     /// Have the surface's pictures be ones the console's process can open
@@ -620,17 +649,6 @@ impl Engine {
     pub fn share_screen(&mut self, uuid: [u8; 16]) -> bool {
         self.surface.share = share::device_uuid(&self.device) == Some(uuid);
         self.surface.share
-    }
-
-    /// How to open the shared pictures: all of them, once each time the
-    /// cartridge has configured its surface.
-    pub fn take_pictures(&mut self) -> Vec<share::Picture> {
-        self.surface.take_pictures()
-    }
-
-    /// Which shared picture to show now, if a new one is finished.
-    pub fn take_shared(&mut self) -> Option<u32> {
-        self.surface.take_shared(&self.device)
     }
 
     /// Calls refused since this was last asked: each names its function.
@@ -657,39 +675,53 @@ impl Engine {
         self.checked(function, |e| calls::Calls::dispatch(e, &g, function, args))
     }
 
-    /// Native staging bytes from the video decoder. Only the destination
-    /// descriptor comes from guest memory. Use the ordinary queue error scopes.
-    pub fn upload_video(&mut self, memory: &dyn Memory, queue: u64, destination: u64,
-                        rgba: bool, width: u32, height: u32, bytes: &[u8]) -> bool {
-        self.checked(call::QUEUE_WRITE_TEXTURE, |e| {
-            if !matches!(e.object(queue)?, Object::Queue(_)) {
-                return Err("a video upload needs a queue".into());
-            }
-            e.device(queue)?;
-            let to: abi::abi32::TexelCopyTextureInfo = Guest(memory).get(destination)?;
-            let t = e.texture(to.texture)?;
+    /// Capture validated destination handles before the caller releases them.
+    pub fn video_destination(
+        &mut self,
+        memory: &dyn Memory,
+        queue: u64,
+        destination: u64,
+        rgba: bool,
+    ) -> R<impl FnOnce(u32, u32, &[u8]) -> R<()> + Send + use<>> {
+        if !matches!(self.object(queue)?, Object::Queue(_)) {
+            return Err("invalid video queue".into());
+        }
+        let to: abi::abi32::TexelCopyTextureInfo = Guest(memory).get(destination)?;
+        let t = self.texture(to.texture)?;
+        let queue = self.queue.clone();
+        Ok(move |width: u32, height: u32, bytes: &[u8]| {
             let format = t.format().remove_srgb_suffix();
             let expected = if rgba { wgpu::TextureFormat::Rgba8Unorm } else { wgpu::TextureFormat::R8Unorm };
             let row = width.checked_mul(if rgba { 4 } else { 1 }).ok_or("video row too wide")?;
             let mip = to.mip_level;
-            if format != expected || t.dimension() != wgpu::TextureDimension::D2 || t.sample_count() != 1
-                || !t.usage().contains(wgpu::TextureUsages::COPY_DST) || mip >= t.mip_level_count()
-                || width == 0 || height == 0 || row as u64 * height as u64 != bytes.len() as u64
+            if format != expected
+                || t.dimension() != wgpu::TextureDimension::D2
+                || t.sample_count() != 1
+                || !t.usage().contains(wgpu::TextureUsages::COPY_DST)
+                || mip >= t.mip_level_count()
+                || width == 0
+                || height == 0
+                || row as u64 * height as u64 != bytes.len() as u64
                 || to.origin.x as u64 + width as u64 > (t.width() >> mip).max(1) as u64
                 || to.origin.y as u64 + height as u64 > (t.height() >> mip).max(1) as u64
-                || to.origin.z >= t.depth_or_array_layers() || conv::aspect(to.aspect)? != wgpu::TextureAspect::All {
+                || to.origin.z >= t.depth_or_array_layers()
+                || conv::aspect(to.aspect)? != wgpu::TextureAspect::All
+            {
                 return Err(format!("invalid video destination for {width}x{height} {expected:?}"));
             }
-            e.queue.write_texture(
+            queue.write_texture(
                 wgpu::TexelCopyTextureInfo {
-                    texture: &t, mip_level: mip, aspect: wgpu::TextureAspect::All,
+                    texture: &t,
+                    mip_level: mip,
+                    aspect: wgpu::TextureAspect::All,
                     origin: wgpu::Origin3d { x: to.origin.x, y: to.origin.y, z: to.origin.z },
-                }, bytes,
+                },
+                bytes,
                 wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(row), rows_per_image: Some(height) },
                 wgpu::Extent3d { width, height, depth_or_array_layers: 1 },
             );
-            Ok(1)
-        }) == 1
+            Ok(())
+        })
     }
 
     fn checked(&mut self, function: u32, f: impl FnOnce(&mut Self) -> R<u64>) -> u64 {
@@ -933,6 +965,9 @@ impl Engine {
         match self.object(handle)? {
             Object::Device(d) | Object::Queue(d) => {
                 let d = *d;
+                if self.devices[d].lost {
+                    return Err("device lost".into());
+                }
                 self.current = Some(d);
                 Ok(d)
             }
@@ -1028,48 +1063,6 @@ impl Engine {
         }
     }
 
-    /// The layout of a pipeline: its own, or the one its stages imply.
-    fn layout_or_implied<'a>(&self, layout: &'a Option<recipe::Layout>, stages: &[(&shader::Shader, shader::Stage, Option<&str>)]) -> R<std::borrow::Cow<'a, recipe::Layout>> {
-        Ok(match layout {
-            Some(l) => std::borrow::Cow::Borrowed(l),
-            None => std::borrow::Cow::Owned(shader::implied(stages, self.device.limits().max_bind_groups)?),
-        })
-    }
-
-    fn module(&self, hash: u64) -> R<&shader::Shader> {
-        self.shaders.get(&hash).ok_or("a pipeline of a shader module the cartridge does not have".into())
-    }
-
-    /// The compute pipeline the caller describes: one made before the
-    /// cartridge started if its list had it, or made now and counted.
-    fn compute_pipeline(&mut self, recipe: recipe::Compute, label: Option<String>) -> R<wgpu::ComputePipeline> {
-        let bytes = recipe.to_bytes();
-        let hash = source_hash(&bytes);
-        if let Some(p) = self.compute_pipelines.get(&hash) {
-            return Ok(p.clone());
-        }
-        let pipeline = shader::validated(&self.device, || self.make_compute_pipeline(&recipe, label.as_deref()))?;
-        self.compute_pipelines.insert(hash, pipeline.clone());
-        self.seen.push(bytes);
-        self.undeclared += 1;
-        Ok(pipeline)
-    }
-
-    fn make_compute_pipeline(&self, r: &recipe::Compute, label: Option<&str>) -> R<wgpu::ComputePipeline> {
-        let module = self.module(r.module)?;
-        let described = self.layout_or_implied(&r.layout, &[(module, shader::Stage::Compute, r.entry.as_deref())])?;
-        let stage = module.stage(&self.device, &described, shader::Stage::Compute, r.entry.as_deref(), None)?;
-        let layout = self.pipeline_layout(&described)?;
-        Ok(self.device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-            label,
-            layout: Some(&layout),
-            module: &stage.module,
-            entry_point: Some(&stage.entry),
-            compilation_options: Default::default(),
-            cache: self.pipeline_cache.as_ref(),
-        }))
-    }
-
     /// The description of the pipeline layout a pipeline was given; none
     /// for no handle (the layout its shaders imply).
     fn layout_of(&mut self, handle: impl Into<u64>) -> R<Option<recipe::Layout>> {
@@ -1081,25 +1074,6 @@ impl Engine {
                 other => Err(format!("{} where a pipeline layout is needed", other.kind())),
             },
         }
-    }
-
-    fn bind_group_layout(&self, bindings: &[recipe::Binding], label: Option<&str>) -> R<wgpu::BindGroupLayout> {
-        let entries = bindings.iter().map(conv::layout_entry).collect::<R<Vec<_>>>()?;
-        for e in &entries {
-            if let wgpu::BindingType::StorageTexture { format, access, .. } = e.ty {
-                conv::check_storage(format, access, self.device.features())?;
-            }
-        }
-        Ok(self.device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor { label, entries: &entries }))
-    }
-
-    /// The pipeline layout a description is of. Its groups' layouts are
-    /// made again here: two layouts of the same bindings are one to the
-    /// GPU, so a bind group made with the program's fits the pipeline.
-    fn pipeline_layout(&self, l: &recipe::Layout) -> R<wgpu::PipelineLayout> {
-        let groups = l.groups.iter().map(|g| g.as_ref().map(|b| self.bind_group_layout(b, None)).transpose()).collect::<R<Vec<_>>>()?;
-        let groups: Vec<Option<&wgpu::BindGroupLayout>> = groups.iter().map(Option::as_ref).collect();
-        Ok(self.device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: None, bind_group_layouts: &groups, immediate_size: l.immediate_size }))
     }
 
     /// A draw in the pass, for `--pass-report`.
@@ -1124,11 +1098,29 @@ impl Engine {
         }
     }
 
-    /// EVENTS: up to `room` event records stored at `at`.
-    fn events(&mut self, g: &Guest, at: u64, room: u64, wait: bool) -> R<u64> {
+    fn lose_device(&mut self, index: usize, status: u32, message: String) {
+        let d = &mut self.devices[index];
+        if !std::mem::replace(&mut d.lost, true) {
+            self.events.lock().unwrap().push_back(Event {
+                future: 0,
+                kind: spec::EVENT_DEVICE_LOST,
+                status,
+                device: d.handle,
+                error: 0,
+                message,
+            });
+        }
+    }
+
+    fn events(&mut self, g: &Guest, at: u64, room: u64) -> R<u64> {
+        self.collect_pipelines();
         let _ = self.device.poll(wgpu::PollType::Poll);
-        if wait && !self.events.lock().unwrap().iter().any(|e| self.owned_event(e, g.0.owner())) && self.waiting.load(Ordering::SeqCst) > 0 {
-            let _ = self.device.poll(wgpu::PollType::wait_indefinitely());
+        if let Some(reason) = self.loss.get().cloned() {
+            for i in 0..self.devices.len() {
+                if !self.devices[i].lost {
+                    self.lose_device(i, abi::enums::device_lost_reason::UNKNOWN, reason.clone());
+                }
+            }
         }
         // What the polls found wrong becomes events too.
         self.sort_errors();
@@ -1144,135 +1136,6 @@ impl Engine {
             given += 1;
         }
         Ok(given)
-    }
-
-    fn check_attachment(&self, format: wgpu::TextureFormat, samples: u32) -> R<wgpu::TextureFormatFeatures> {
-        conv::check_texture(format, wgpu::TextureUsages::RENDER_ATTACHMENT, samples, self.device.features())
-    }
-
-    /// The pipeline a recipe describes, made now. Its modules are ones
-    /// this engine has made.
-    fn make_render_pipeline(&self, r: &Recipe, label: Option<&str>) -> R<wgpu::RenderPipeline> {
-        let locations: Vec<u32> = r.buffers.iter().flat_map(|b| b.attributes.iter().map(|a| a.2)).collect();
-        let (vertex_module, fragment_module) = (self.module(r.vertex)?, r.fragment.as_ref().map(|f| self.module(f.module)).transpose()?);
-        let mut stages = vec![(vertex_module, shader::Stage::Vertex, r.vertex_entry.as_deref())];
-        if let (Some(module), Some(f)) = (fragment_module, &r.fragment) {
-            stages.push((module, shader::Stage::Fragment, f.entry.as_deref()));
-        }
-        let described = self.layout_or_implied(&r.layout, &stages)?;
-        let vertex = vertex_module.stage(&self.device, &described, shader::Stage::Vertex, r.vertex_entry.as_deref(), Some(&locations))?;
-        // Each buffer's attributes, then the layouts that borrow them.
-        let mut attributes = Vec::new();
-        for b in &r.buffers {
-            let list = b
-                .attributes
-                .iter()
-                .map(|&(format, offset, shader_location)| Ok(wgpu::VertexAttribute { format: conv::vertex_format(format)?, offset, shader_location }))
-                .collect::<R<Vec<_>>>()?;
-            attributes.push(list);
-        }
-        let mut buffers = Vec::new();
-        for (b, attributes) in r.buffers.iter().zip(&attributes) {
-            // No step mode and no attributes: a slot left out.
-            buffers.push(if b.step_mode == 0 && attributes.is_empty() {
-                None
-            } else {
-                Some(wgpu::VertexBufferLayout { array_stride: b.stride, step_mode: conv::step_mode(b.step_mode)?, attributes })
-            });
-        }
-
-        let face = |f: [u32; 4]| conv::stencil_face(&abi::StencilFaceState { compare: f[0], fail_op: f[1], depth_fail_op: f[2], pass_op: f[3] });
-        let depth_stencil = match &r.depth_stencil {
-            None => None,
-            Some(s) => Some(wgpu::DepthStencilState {
-                format: conv::format(s.format)?,
-                depth_write_enabled: match s.depth_write {
-                    enums::optional_bool::FALSE => Some(false),
-                    enums::optional_bool::TRUE => Some(true),
-                    _ => None,
-                },
-                depth_compare: conv::compare(s.depth_compare)?,
-                stencil: wgpu::StencilState { front: face(s.faces[0])?, back: face(s.faces[1])?, read_mask: s.read_mask, write_mask: s.write_mask },
-                bias: wgpu::DepthBiasState { constant: s.bias, slope_scale: s.slope_scale, clamp: s.clamp },
-            }),
-        };
-
-        let [samples, mask, alpha_to_coverage] = r.multisample;
-        if let Some(ds) = &depth_stencil {
-            self.check_attachment(ds.format, samples)?;
-        }
-        let fragment = match (fragment_module, &r.fragment) {
-            (Some(module), Some(f)) => Some(module.stage(&self.device, &described, shader::Stage::Fragment, f.entry.as_deref(), None)?),
-            _ => None,
-        };
-        let mut targets = Vec::new();
-        for t in r.fragment.iter().flat_map(|f| &f.targets) {
-            let part = |c: [u32; 3]| conv::blend_component(&abi::BlendComponent { operation: c[0], src_factor: c[1], dst_factor: c[2] });
-            targets.push(match conv::format_or_none(t.format)? {
-                None => None,
-                Some(format) => {
-                    let caps = self.check_attachment(format, samples)?;
-                    if t.blend.is_some() && !caps.flags.contains(wgpu::TextureFormatFeatureFlags::BLENDABLE) {
-                        return Err(format!("{format:?} is not blendable on the console"));
-                    }
-                    let blend = match t.blend {
-                        None => None,
-                        Some(b) => Some(wgpu::BlendState { color: part(b[0])?, alpha: part(b[1])? }),
-                    };
-                    Some(wgpu::ColorTargetState { format, blend, write_mask: conv::color_writes(t.write_mask)? })
-                }
-            });
-        }
-
-        let [topology, strip, front_face, cull_mode, unclipped_depth] = r.primitive;
-        let layout = self.pipeline_layout(&described)?;
-        Ok(self.device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label,
-            layout: Some(&layout),
-            vertex: wgpu::VertexState {
-                module: &vertex.module,
-                entry_point: Some(&vertex.entry),
-                compilation_options: Default::default(),
-                buffers: &buffers,
-            },
-            primitive: wgpu::PrimitiveState {
-                topology: conv::topology(topology)?,
-                strip_index_format: if strip == 0 { None } else { Some(conv::index_format(strip)?) },
-                front_face: conv::front_face(front_face)?,
-                cull_mode: conv::cull_mode(cull_mode)?,
-                unclipped_depth: unclipped_depth != 0,
-                ..Default::default()
-            },
-            depth_stencil,
-            multisample: wgpu::MultisampleState {
-                count: samples,
-                mask: mask as u64,
-                alpha_to_coverage_enabled: alpha_to_coverage != 0,
-            },
-            fragment: fragment.as_ref().map(|stage| wgpu::FragmentState {
-                module: &stage.module,
-                entry_point: Some(&stage.entry),
-                compilation_options: Default::default(),
-                targets: &targets,
-            }),
-            multiview_mask: None,
-            cache: self.pipeline_cache.as_ref(),
-        }))
-    }
-
-    /// The pipeline the caller describes: one made before the cartridge
-    /// started if its list had it, or made now and counted.
-    fn render_pipeline(&mut self, recipe: Recipe, label: Option<String>) -> R<wgpu::RenderPipeline> {
-        let bytes = recipe.to_bytes();
-        let hash = source_hash(&bytes);
-        if let Some(p) = self.pipelines.get(&hash) {
-            return Ok(p.clone());
-        }
-        let pipeline = shader::validated(&self.device, || self.make_render_pipeline(&recipe, label.as_deref()))?;
-        self.pipelines.insert(hash, pipeline.clone());
-        self.seen.push(bytes);
-        self.undeclared += 1;
-        Ok(pipeline)
     }
 
     /// Before the cartridge starts: the pipelines of a list (a cartridge's,
@@ -1291,10 +1154,10 @@ impl Engine {
                 continue;
             }
             if recipe::is_compute(&bytes) {
-                let Ok(p) = shader::validated(&self.device, || self.make_compute_pipeline(&recipe::Compute::from_bytes(&bytes)?, None)) else { continue };
+                let Ok(p) = shader::validated(&self.device, || self.builder().make_compute_pipeline(&recipe::Compute::from_bytes(&bytes)?, None)) else { continue };
                 self.compute_pipelines.insert(hash, p);
             } else {
-                let Ok(p) = shader::validated(&self.device, || self.make_render_pipeline(&Recipe::from_bytes(&bytes)?, None)) else { continue };
+                let Ok(p) = shader::validated(&self.device, || self.builder().make_render_pipeline(&Recipe::from_bytes(&bytes)?, None)) else { continue };
                 self.pipelines.insert(hash, p);
             }
             self.seen.push(bytes);

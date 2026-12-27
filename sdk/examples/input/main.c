@@ -37,7 +37,7 @@ static void frame(double ms) {
             printf("gamepad %d left stick %.2f,%.2f\n", (int)p->index, p->axes[0], p->axes[1]);
         if (p->buttons[0].pressed && !before[i].buttons[0].pressed) {
             const GamepadEffectParameters rumble = { .duration = 200, .strongMagnitude = 1, .weakMagnitude = 0.5 };
-            gamepadPlayEffect(p->index, GAMEPAD_EFFECT_DUAL_RUMBLE, &rumble);
+            webPromiseRelease(gamepadPlayEffect(p->index, GAMEPAD_EFFECT_DUAL_RUMBLE, &rumble));
         }
         before[i] = *p;
     }

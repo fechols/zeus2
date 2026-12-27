@@ -1,3 +1,4 @@
+static void request_device(void);
 /* A stand-in for a 3D game, to measure a console with: a field of turning
  * cubes, each its own draw call, drawn twice a frame (into a shadow map,
  * then lit, textured and shadowed on the screen), four more threads at work
@@ -29,13 +30,20 @@ static uint8_t objects[MOST * STRIDE];
 static pthread_barrier_t begin, end;
 static uint32_t sums[THREADS];
 
+#include "../load.h"
 static void on_adapter(WGPURequestAdapterStatus status, WGPUAdapter a, WGPUStringView message, void *u1, void *u2) {
     (void)status, (void)message, (void)u1, (void)u2;
     adapter = a;
+
+    if (!adapter) { webReady(1); return; }
+    request_device();
 }
 static void on_device(WGPURequestDeviceStatus status, WGPUDevice d, WGPUStringView message, void *u1, void *u2) {
     (void)status, (void)message, (void)u1, (void)u2;
     device = d;
+
+    if (!device) { webReady(1); return; }
+    ready_part();
 }
 static void on_error(WGPUDevice const *d, WGPUErrorType type, WGPUStringView message, void *u1, void *u2) {
     (void)d, (void)type, (void)u1, (void)u2;
@@ -43,7 +51,7 @@ static void on_error(WGPUDevice const *d, WGPUErrorType type, WGPUStringView mes
     exit(1);
 }
 static void *fetch(const char *url, size_t *size) {
-    void *data = fetchArrayBuffer(url, size);
+    void *data = take_asset(url, size);
     if (!data) {
         fprintf(stderr, "%s: not in the cartridge\n", url);
         exit(1);
@@ -254,21 +262,21 @@ static void frame(double ms) {
     requestAnimationFrame(frame);
 }
 
-int main(void) {
-    size_t size;
-    char *config = fetchArrayBuffer("config.txt", &size);
-    if (config && size < 32) {
-        char text[32] = { 0 };
-        memcpy(text, config, size);
-        sscanf(text, "%d %d", &level, &lines);
-    }
-    if (level < 1 || level > 4 || lines < 360 || lines > 2160) level = 1, lines = 720;
-
-    WGPUInstance instance = wgpuCreateInstance(NULL);
+static WGPUInstance instance;
+void webStartup(void) {
+    outstanding=1; /* the device */
+    preload("config.txt");
+    preload("picture.ktx2?info");
+    preload("scene.frag.spv");
+    preload("scene.vert.spv");
+    preload("shadow.vert.spv");
+    instance = wgpuCreateInstance(NULL);
     WGPURequestAdapterCallbackInfo adapter_info = WGPU_REQUEST_ADAPTER_CALLBACK_INFO_INIT;
     adapter_info.mode = WGPUCallbackMode_AllowSpontaneous;
     adapter_info.callback = on_adapter;
     wgpuInstanceRequestAdapter(instance, NULL, adapter_info);
+}
+static void request_device(void) {
     WGPUFeatureName wanted[3];
     size_t features = 0;
     const WGPUFeatureName all[] = { WGPUFeatureName_TextureCompressionBC, WGPUFeatureName_TextureCompressionETC2, WGPUFeatureName_TextureCompressionASTC };
@@ -282,6 +290,19 @@ int main(void) {
     device_info.mode = WGPUCallbackMode_AllowSpontaneous;
     device_info.callback = on_device;
     wgpuAdapterRequestDevice(adapter, &device_desc, device_info);
+}
+static int setup(void) {
+    size_t size;
+    char *config = take_asset("config.txt", &size);
+    if (config && size < 32) {
+        char text[32] = { 0 };
+        memcpy(text, config, size);
+        sscanf(text, "%d %d", &level, &lines);
+    }
+    if (level < 1 || level > 4 || lines < 360 || lines > 2160) level = 1, lines = 720;
+
+    free(config);
+
     if (!device) return 1;
     queue = wgpuDeviceGetQueue(device);
     WGPUSurfaceDescriptor surface_desc = WGPU_SURFACE_DESCRIPTOR_INIT;
@@ -377,7 +398,7 @@ int main(void) {
     desc.vertex.buffers = &vertex_layout;
     desc.primitive.cullMode = WGPUCullMode_Back;
     desc.depthStencil = &deep;
-    shadow_pipeline = wgpuDeviceCreateRenderPipeline(device, &desc);
+    compile_pipeline(device, &desc, &shadow_pipeline);
     WGPUColorTargetState target = WGPU_COLOR_TARGET_STATE_INIT;
     target.format = WGPUTextureFormat_RGBA8UnormSrgb;
     WGPUFragmentState fragment = WGPU_FRAGMENT_STATE_INIT;
@@ -389,7 +410,10 @@ int main(void) {
     desc.layout = wgpuDeviceCreatePipelineLayout(device, &pipeline_layout);
     desc.vertex.module = shader("scene.vert.spv");
     desc.fragment = &fragment;
-    scene_pipeline = wgpuDeviceCreateRenderPipeline(device, &desc);
+    compile_pipeline(device, &desc, &scene_pipeline);
+    return 0;
+}
+static int finish_setup(void) {
 
     pthread_barrier_init(&begin, NULL, THREADS + 1);
     pthread_barrier_init(&end, NULL, THREADS + 1);
@@ -417,5 +441,9 @@ int main(void) {
 
     addEventListener(EVENT_KEYDOWN, on_key);
     requestAnimationFrame(frame);
+    return 0;
+}
+
+int main(void) {
     return 0;
 }

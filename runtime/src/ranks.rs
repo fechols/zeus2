@@ -10,6 +10,7 @@ struct Frames {
     presenter: usize,
     completed: Vec<u64>,
     retired: Vec<bool>,
+    started: Vec<bool>,
 }
 pub(super) struct Team {
     pub bus: turbo::Bus,
@@ -30,6 +31,7 @@ impl Team {
                 presenter: 0,
                 completed: vec![0; n],
                 retired: vec![false; n],
+                started: vec![false; n],
             }),
             changed: Condvar::new(),
             stopping: AtomicBool::new(false),
@@ -79,6 +81,11 @@ impl Team {
                     }
                 })?;
         }
+        let team = shared.team.as_ref().unwrap();
+        let _ready = team
+            .changed
+            .wait_while(team.frames.lock().unwrap(), |f| !shared.done.load(Acquire) && f.started.iter().any(|r| !r))
+            .unwrap();
         Ok(())
     }
 
@@ -86,7 +93,9 @@ impl Team {
         let (module, linker) = sh.program.get().unwrap();
         let mut cpu =
             linker.instantiate_with_memory(module, Cpu::new(sh, rank), None, None, Some(&self.bus.memories[rank]))?;
-        run(&mut cpu, module, "_initialize")?;
+        startup(&mut cpu, module)?;
+        self.frames.lock().unwrap().started[rank] = true;
+        self.changed.notify_all();
         if let Err(e) = run(&mut cpu, module, "main")
             && !e.is::<Closed>()
         {
@@ -113,7 +122,7 @@ impl Team {
                 }
             }
             if quit {
-                return Ok(());
+                return shutdown(&mut cpu, module);
             }
             seen = number;
             self.frames.lock().unwrap().completed[rank] = seen;

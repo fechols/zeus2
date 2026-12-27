@@ -156,13 +156,11 @@ impl Feed {
                     if shared.launch.live {
                         let audio = shared.audio.take_audio();
                         let sensors = shared.wanted_sensors();
-                        let effects = std::mem::take(&mut *shared.effects.lock().unwrap());
                         ipc::write(
                             &mut tx,
                             &ipc::DeviceOutput {
                                 audio,
                                 sensors,
-                                effects,
                             },
                         )?;
                     }

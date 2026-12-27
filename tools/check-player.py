@@ -205,7 +205,7 @@ def exercise(player, carts, root):
     variant(cart, other, {"answer.spv": shader[:-4]})
     run(other, failure="answer.spv")
     variant(cart, other, {"mode": b"u"})
-    run(other, failure="main returned 3")
+    run(other, failure="status 3")
     variant(cart, other, {"mode": b"f"})
     r, log = run(other, "--seconds", "0.4", failure="status 7")
     check(r["guest_exit_status"] == 7, log)

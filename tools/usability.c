@@ -3,19 +3,27 @@
 #include <stdio.h>
 #include <stdlib.h>
 #define main start_graphics
+#define webStartup start_gpu
 #include "../cart/src/starter.c"
 #undef main
+#undef webStartup
 
 static bool fail_close;
 static void closing(const Event *event) {
     assert(documentHidden());
     if (fail_close) __builtin_trap();
     unsigned char build = BUILD;
-    assert(createWritable("slot", &build, 1));
+    WebBuffer bytes=webBufferCopy(&build,1);
+    webPromiseRelease(createWritable("slot",bytes));
+    webBufferRelease(bytes);
     consoleLog("saved on pagehide");
 }
 static void visibility(const Event *event) {
     consoleLog(documentHidden() ? "hidden" : "visible");
+}
+static void quota(WebPromise p, void *unused) {
+    assert(webPromiseGetError(p) == WEB_QUOTA);
+    consoleLog("quota ok");
 }
 static void tick(double ms) {
     assert(!documentHidden());
@@ -25,12 +33,17 @@ static void tick(double ms) {
     if (pads[0].buttons[1].pressed) fail_close = true;
     if (pads[0].buttons[2].pressed) {
         GamepadEffectParameters effect = { .duration = 10, .weakMagnitude = 0.25 };
-        gamepadPlayEffect(0, GAMEPAD_EFFECT_DUAL_RUMBLE, &effect);
+        webPromiseRelease(gamepadPlayEffect(0, GAMEPAD_EFFECT_DUAL_RUMBLE, &effect));
         const size_t size = 64 * 1024 * 1024 + 1;
         void *bytes = malloc(size);
-        assert(bytes && !createWritable("slot", bytes, size));
+        assert(bytes);
+        WebBuffer b = webBufferCopy(bytes, size);
         free(bytes);
-        consoleLog("quota ok");
+        assert(b);
+        WebPromise p = createWritable("oversized", b);
+        webBufferRelease(b);
+        assert(webPromiseThen(p, quota, NULL));
+        webPromiseRelease(p);
     }
     if (pads[0].buttons[3].pressed) {
         assert(start_graphics() == 0);
@@ -63,9 +76,19 @@ static void geometry(const Event *event) {
     }
 }
 #endif
+static unsigned char previous;
+static void loaded(WebPromise p,void *data) {
+    WebBuffer b=webPromiseTakeBuffer(p);
+    webBufferRead(b,0,&previous,1);
+    webBufferRelease(b);
+    start_gpu();
+}
+void webStartup(void) {
+    WebPromise p=getFile("slot");
+    webPromiseThen(p,loaded,NULL);
+    webPromiseRelease(p);
+}
 int main(void) {
-    unsigned char previous = 0;
-    getFile("slot", &previous, 1);
     fprintf(stderr, "build %d, previous %d\n", BUILD, previous);
     addEventListener(EVENT_VISIBILITYCHANGE, visibility);
     addEventListener(EVENT_PAGEHIDE, closing);

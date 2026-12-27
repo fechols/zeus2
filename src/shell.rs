@@ -27,6 +27,8 @@ unsafe extern "C" {
     fn Zeus_SDLReady(renderer: *mut sdl3_sys::render::SDL_Renderer, timeout_ns: u64) -> i32;
 }
 
+mod capture;
+use capture::Captures;
 mod draw;
 mod gestures;
 mod menu;
@@ -192,6 +194,11 @@ struct Player {
     size: (u32, u32),
     start: Instant,
     pending: Option<Instant>,
+    draining: bool,
+    end: Option<&'static str>,
+    blocked: bool,
+    last_picture: u64,
+    released: u64,
     /// Since when, with the overlay's rows and its message.
     paused: Option<(Instant, Nav, String)>,
     sent_hidden: bool,
@@ -200,6 +207,8 @@ struct Player {
     next_tick: u64,
     pressed: input::Pressed,
     pointer_lock: bool,
+    lock_id: u32,
+    commands: input::Commands,
     /// The game's asking for the keyboard, the one the player put away,
     /// the keyboard, and where the game was last told it is.
     keyboard: (u32, u32, menu::Osk, [f64; 4]),
@@ -262,18 +271,23 @@ impl Player {
             input.reset_controls();
         }
     }
-    fn shot(&self, root: &Path, ui: &Ui) -> Result<PathBuf> {
+    fn shot(&self, root: &Path, ui: &Ui, captures: &mut Captures) -> Result<()> {
         ensure!(self.size.0 != 0, "waiting for first frame");
         let dir = root.join("screenshots");
         std::fs::create_dir_all(&dir)?;
         let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_millis();
         let path = dir.join(format!("zeus-{now}.png"));
         // A shared picture is the GPU's alone: what the window shows is saved.
-        match self.pixels.2.is_empty() {
-            true => capture(ui, &path)?,
-            false => crate::save_png(&path, self.pixels.0, self.pixels.1, &self.pixels.2)?,
+        captures.request(ui, path, (!self.pixels.2.is_empty()).then_some(&self.pixels))
+    }
+    fn notify(&mut self, message: String) {
+        match &mut self.paused {
+            Some(overlay) => overlay.2 = message,
+            None => {
+                eprintln!("{message}");
+                self.note = Some((Instant::now(), message))
+            }
         }
-        Ok(path)
     }
     /// Deadlines stay on the original grid even after a late wakeup.
     fn input_delay(&self) -> Duration {
@@ -325,11 +339,6 @@ impl Player {
                         stream.put_data(audio)?
                     }
                 }
-                if c.vibration {
-                    for e in &frame.effects {
-                        input.effect(e)
-                    }
-                }
             }
         }
         let timestamp = elapsed.as_secs_f64() * 1000.;
@@ -344,10 +353,15 @@ impl Player {
     fn ask(&mut self, fps: u16) -> Result<()> {
         let hidden = self.paused.is_some();
         let now = Instant::now();
-        if self.pending.is_none() && (hidden != self.sent_hidden || !hidden && now >= self.next) {
+        if self.pending.is_none()
+            && (self.draining || self.blocked || hidden != self.sent_hidden || !hidden && now >= self.next)
+        {
             self.session.send(&Frame {
                 elapsed: self.elapsed().as_secs_f64() * 1000.,
                 sequence: self.sequence,
+                pump: self.draining || self.blocked,
+                released: std::mem::take(&mut self.released),
+                device_results: self.commands.collect(self.elapsed().as_secs_f64() * 1000., hidden),
                 quit: false,
             })?;
             self.sent_hidden = hidden;
@@ -384,6 +398,12 @@ impl Player {
             && let Some(frame) = self.session.receive(self.input_delay().min(Duration::from_millis(2)))?
         {
             self.pending = None;
+            self.lock_id = frame.lock_id;
+            for e in &frame.effects {
+                self.commands.rumble(e, !hidden && c.vibration && input.effect(e), self.elapsed().as_secs_f64() * 1000.);
+            }
+            self.blocked = frame.blocked;
+            self.draining |= frame.done;
             self.stats.undeclared = frame.undeclared_pipelines;
             self.stats.errors = frame.errors;
             if frame.driver.is_some() {
@@ -394,6 +414,9 @@ impl Player {
             }
             let shared = frame.picture.map(|i| i as usize).filter(|&i| i < ui.pictures.len());
             if !frame.rgba.is_empty() || shared.is_some() {
+                ensure!(frame.picture_sequence == self.last_picture + 1, "out of order picture");
+                self.released = self.last_picture;
+                self.last_picture = frame.picture_sequence;
                 let now = Instant::now();
                 if let Some(prev) = self.last {
                     let hz = 1. / now.duration_since(prev).as_secs_f32().max(0.0001);
@@ -417,7 +440,7 @@ impl Player {
                 self.keyboard.0 = frame.keyboard;
                 if self.typing() != typing { self.gestures = Default::default(); }
             }
-            if frame.done {
+            if self.draining && frame.pending_pictures == 0 {
                 return Ok(true);
             }
             // The game starts its next frame while this one is drawn here.
@@ -430,24 +453,26 @@ impl Player {
         Ok(false)
     }
     /// The game's picture, and over it the pause menu, the loading screen or the frame rate.
-    fn draw(&mut self, ui: &mut Ui, k: Keys, pad: Keys, input: &mut Input, t: &T, c: &mut Console, root: &Path, back: &str) -> (Option<Control>, View) {
+    fn draw(
+        &mut self,
+        ui: &mut Ui,
+        captures: &mut Captures,
+        k: Keys,
+        pad: Keys,
+        input: &mut Input,
+        t: &T,
+        c: &mut Console,
+        root: &Path,
+        back: &str,
+    ) -> (Option<Control>, View) {
         let mut action = None;
         let view = ui.game();
         // A screenshot is of the game: it is taken before anything of the
         // console's is drawn over the picture.
-        if std::mem::take(&mut self.shoot) {
-            let message = match self.shot(root, ui) {
-                Ok(path) => format!("{} — {}", t["shotSaved"], path.display()),
-                Err(e) => e.to_string(),
-            };
-            // The player is told, on the screen: in the menu if it is open.
-            match &mut self.paused {
-                Some(overlay) => overlay.2 = message,
-                None => {
-                    eprintln!("{message}");
-                    self.note = Some((Instant::now(), message))
-                }
-            }
+        if std::mem::take(&mut self.shoot)
+            && let Err(e) = self.shot(root, ui, captures)
+        {
+            self.notify(e.to_string());
         }
         let mut covered = [0.; 4];
         if self.paused.is_none() && view.is_none() {
@@ -703,7 +728,40 @@ fn start(mut session: Session, path: &Path, expected: Option<&str>, share: bool,
     session.start(store, launch)?;
     ui.forget();
     let (start, path, pixels) = (Instant::now(), path.into(), (0, 0, vec![]));
-    Ok(Player { stats: Stats::default(), size: (0, 0), session, path, pixels, start, pending: None, paused: None, sent_hidden: false, input_hidden: false, sequence: 0, next_tick: 0, pressed: input::Pressed::default(), pointer_lock: false, keyboard: Default::default(), sensors: 0, gestures: Default::default(), accounted: 0, next: start, fps: 0., last: None, shown: None, sounded: false, shoot: false, note: None })
+    Ok(Player {
+        stats: Stats::default(),
+        size: (0, 0),
+        session,
+        path,
+        pixels,
+        start,
+        pending: None,
+        draining: false,
+        end: None,
+        blocked: false,
+        last_picture: 0,
+        released: 0,
+        paused: None,
+        sent_hidden: false,
+        input_hidden: false,
+        sequence: 0,
+        next_tick: 0,
+        pressed: input::Pressed::default(),
+        pointer_lock: false,
+        lock_id: 0,
+        commands: Default::default(),
+        keyboard: Default::default(),
+        sensors: 0,
+        gestures: Default::default(),
+        accounted: 0,
+        next: start,
+        fps: 0.,
+        last: None,
+        shown: None,
+        sounded: false,
+        shoot: false,
+        note: None,
+    })
 }
 
 /// The first of the system's languages the console has, if any.
@@ -749,14 +807,6 @@ fn held(pads: &[u8]) -> u32 {
     bits
 }
 
-/// What is on the window, as a PNG.
-fn capture(ui: &Ui, path: &Path) -> Result<()> {
-    let s = ui.canvas.read_pixels(None)?.convert_format(PixelFormat::RGBA32)?;
-    let (w, pitch) = (s.width(), s.pitch() as usize);
-    let data: Vec<u8> = s.with_lock(|p| p.chunks(pitch).flat_map(|row| &row[..w as usize * 4]).copied().collect());
-    crate::save_png(path, w, s.height(), &data)
-}
-
 // Let both a normal close and a failed frame return through the same
 // worker shutdown and playtime accounting path.
 fn until_closed(mut frame: impl FnMut() -> Result<bool>) -> Result<()> {
@@ -784,8 +834,10 @@ pub fn run(cart: Option<PathBuf>, mut roots: Vec<PathBuf>, script: Option<String
         w.build()
     };
     let mut gpu = None;
-    let canvas = match build(!bench.copy) {
-        Ok(window) if !bench.copy => match crate::vulkan::Gpu::new().and_then(|g| Ok((g.renderer(window.raw())?, g))) {
+    // Copy mode changes the cartridge transport only. Keep Vulkan's
+    // display fence and asynchronous screenshot path for either transport.
+    let canvas = match build(true) {
+        Ok(window) => match crate::vulkan::Gpu::new().and_then(|g| Ok((g.renderer(window.raw())?, g))) {
             // SAFETY: the renderer is this window's, just made.
             Ok((renderer, g)) => {
                 gpu = Some(g);
@@ -807,7 +859,8 @@ pub fn run(cart: Option<PathBuf>, mut roots: Vec<PathBuf>, script: Option<String
     let software = unsafe {
         std::ffi::CStr::from_ptr(sdl3::sys::render::SDL_GetRendererName(canvas.raw())) == c"software"
     };
-    let mut ui = Ui::new(canvas, &creator, gpu.as_ref());
+    let mut ui = Ui::new(canvas, &creator, gpu.as_ref().filter(|_| !bench.copy));
+    let mut captures = Captures::new(&ui)?;
     let mut input = Input::new(&sdl)?;
     let mut pump = sdl.event_pump()?;
     let sound = audio(&sdl).ok();
@@ -914,6 +967,14 @@ pub fn run(cart: Option<PathBuf>, mut roots: Vec<PathBuf>, script: Option<String
                 }
             }
         }
+        captures.collect(&ui)?;
+        while let Some(result) = captures.poll() {
+            let message = match result {
+                Ok(path) => format!("{} \u{2014} {}", strings[&settings.locale]["shotSaved"], path.display()),
+                Err(e) => format!("{} ({e:#})", strings[&settings.locale]["shotFailed"]),
+            };
+            if let Some(p) = &mut player { p.notify(message) } else { menu.message = message }
+        }
         if applied != Some(c) {
             let window = ui.canvas.window_mut();
             if applied.is_none_or(|old: Console| old.mode != c.mode || old.resolution != c.resolution) {
@@ -955,10 +1016,8 @@ pub fn run(cart: Option<PathBuf>, mut roots: Vec<PathBuf>, script: Option<String
                     }
                 }
             }
-            // A picture waits for the display and is never torn, unless
-            // the player wants every picture the game can make.
-            // SAFETY: the canvas's own renderer.
-            unsafe { sdl3::sys::render::SDL_SetRenderVSync(ui.canvas.raw(), i32::from(!software && c.fps != 0)) };
+            // FIFO is mandatory, including the display refresh setting.
+            unsafe { sdl3::sys::render::SDL_SetRenderVSync(ui.canvas.raw(), i32::from(!software)) };
             input.deadzone = c.deadzone;
             if !c.vibration && applied.is_none_or(|old| old.vibration) {
                 input.stop_vibration();
@@ -1098,7 +1157,14 @@ pub fn run(cart: Option<PathBuf>, mut roots: Vec<PathBuf>, script: Option<String
             }
         }
         if quit {
-            return Ok(false);
+            if let Some(p) = &mut player
+                && p.stats.startup.is_some()
+            {
+                p.draining = true;
+                p.end = Some("window_close");
+            } else {
+                return Ok(false);
+            }
         }
         if toggled && let Some(p) = &mut player {
             keys = Keys::default();
@@ -1108,7 +1174,14 @@ pub fn run(cart: Option<PathBuf>, mut roots: Vec<PathBuf>, script: Option<String
             // A game asked for as many pictures as the display shows is paced
             // by the display, one to a refresh: a timer would drift against it.
             let hz = ui.canvas.window().get_display().and_then(|d| d.get_mode()).map_or(0., |m| m.refresh_rate);
-            let fps = if !software && f32::from(c.fps) >= hz - 1. && hz > 0. { 0 } else { c.fps };
+            let fps = if software {
+                let rate = if hz > 0. { hz.round() as u16 } else { 60 };
+                if c.fps == 0 { rate } else { c.fps.min(rate) }
+            } else if hz > 0. && f32::from(c.fps) >= hz - 1. {
+                0
+            } else {
+                c.fps
+            };
             let mut fault = None;
             let mut stop = match early_error.map_or_else(|| p.advance(&mut ui, &mut input, &pads, sound.as_ref(), Console { fps, ..c }), Err) {
                 Ok(finished) => finished,
@@ -1118,7 +1191,17 @@ pub fn run(cart: Option<PathBuf>, mut roots: Vec<PathBuf>, script: Option<String
                 }
             };
             let control;
-            (control, view) = p.draw(&mut ui, keys, pad, &mut input, &strings[&settings.locale], &mut settings.console, &root, if gamepad_hints { prompts[4] } else { "Esc" });
+            (control, view) = p.draw(
+                &mut ui,
+                &mut captures,
+                keys,
+                pad,
+                &mut input,
+                &strings[&settings.locale],
+                &mut settings.console,
+                &root,
+                if gamepad_hints { prompts[4] } else { "Esc" },
+            );
             // The last five minutes of a day's play are counted down in the corner.
             let today = settings.player();
             let left = (u64::from(today.minutes) * 60).saturating_sub(today.seconds);
@@ -1142,13 +1225,31 @@ pub fn run(cart: Option<PathBuf>, mut roots: Vec<PathBuf>, script: Option<String
                 eprintln!("zeus2: the time played is not kept: {e:#}");
             }
             let restart = control == Some(Control::Restart) || rebuilt;
-            let reason = if settings.player().expired() { "time_limit" }
-                else if restart { "restart" }
-                else if control == Some(Control::Quit) { "quit" }
-                else if bench.seconds.is_some_and(|s| elapsed.as_secs_f64() >= s) { "seconds" }
-                else { "game_exit" };
-            stop |= reason != "game_exit";
+            let reason = if settings.player().expired() {
+                "time_limit"
+            } else if restart {
+                "restart"
+            } else if control == Some(Control::Quit) {
+                "quit"
+            } else if bench.seconds.is_some_and(|s| elapsed.as_secs_f64() >= s) {
+                "seconds"
+            } else {
+                "game_exit"
+            };
+            if reason != "game_exit" && p.end.is_none() {
+                p.end = Some(reason);
+                p.draining = true;
+            }
+            // Finish any outstanding reply, then request only completion
+            // turns. A paused cartridge can have no outstanding request.
+            stop |= p.draining && p.pending.is_none() && p.stats.startup.is_none();
+            let reason = p.end.unwrap_or(reason);
+            let restart = reason == "restart";
             if stop {
+                // Submit the final picture before releasing its shared image.
+                let tick = Instant::now();
+                ui.canvas.present();
+                p.stats.presented(tick, p.elapsed());
                 let finished = player.take().unwrap();
                 ui.forget();
                 let driver = finished.stats.driver.clone();
@@ -1172,7 +1273,9 @@ pub fn run(cart: Option<PathBuf>, mut roots: Vec<PathBuf>, script: Option<String
                     // Why the game closed, for whoever was playing it.
                     menu.message = strings[&settings.locale]["timeUp"].clone();
                 }
-                if reason == "seconds" && !failed { return Ok(false); }
+                if reason == "window_close" || reason == "seconds" && !failed {
+                    return Ok(false);
+                }
                 if restart && !failed && !settings.player().expired() {
                     opening = Some(Opening::new(&path, watch.is_none().then_some(hash.as_str()), false, &title))
                 } else if stopped.is_none() && watch.is_some() && control != Some(Control::Quit) {
@@ -1182,6 +1285,7 @@ pub fn run(cart: Option<PathBuf>, mut roots: Vec<PathBuf>, script: Option<String
                     return Ok(false);
                 }
                 refresh = Instant::now();
+                return Ok(true);
             }
         } else if let Some(o) = &mut opening {
             // Hold the inspected snapshot, so the user's choice applies to
@@ -1309,21 +1413,30 @@ pub fn run(cart: Option<PathBuf>, mut roots: Vec<PathBuf>, script: Option<String
         sdl.mouse().show_cursor(used && !player.as_ref().is_some_and(|p| p.paused.is_none()));
         let lock = player.as_ref().is_some_and(|p| p.pointer_lock && p.paused.is_none());
         if lock != locked {
-            locked = lock;
             sdl.mouse().set_relative_mouse_mode(ui.canvas.window(), lock);
+            locked = sdl.mouse().relative_mouse_mode(ui.canvas.window());
+        }
+        if let Some(p) = &mut player
+            && p.lock_id != 0
+        {
+            p.commands.lock(std::mem::take(&mut p.lock_id), locked && lock);
         }
         // With no game on, F12 saves the console's own screen.
         if shot && player.is_none() {
             let dir = root.join("screenshots");
-            let path = dir.join(format!("zeus-{}.png", std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis())));
-            menu.message = match std::fs::create_dir_all(&dir).map_err(anyhow::Error::from).and_then(|()| capture(&ui, &path)) {
-                Ok(()) => format!("{} — {}", strings[&settings.locale]["shotSaved"], path.display()),
-                Err(e) => format!("{} ({e:#})", strings[&settings.locale]["shotFailed"]),
-            };
+            let path = dir.join(format!(
+                "zeus-{}.png",
+                std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis())
+            ));
+            if let Err(e) =
+                std::fs::create_dir_all(&dir).map_err(anyhow::Error::from).and_then(|()| captures.request(&ui, path, None))
+            {
+                menu.message = format!("{} ({e:#})", strings[&settings.locale]["shotFailed"]);
+            }
         }
         if let Some(path) = snap {
             std::fs::create_dir_all(path.parent().unwrap())?;
-            capture(&ui, &path)?
+            captures.request(&ui, path, None)?
         }
         let tick = Instant::now();
         ui.canvas.present();
@@ -1342,6 +1455,7 @@ pub fn run(cart: Option<PathBuf>, mut roots: Vec<PathBuf>, script: Option<String
     menu.finish_saves();
     run?;
     finish.transpose()?;
+    captures.finish()?;
     settings.save(&root)
 }
 #[cfg(test)]

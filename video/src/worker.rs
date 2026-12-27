@@ -9,7 +9,6 @@ use rav1d_safe::{Decoder, Packet, ReceiveStatus, SendStatus, Settings};
 use std::collections::VecDeque;
 use std::sync::Condvar;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::thread::JoinHandle;
 
 /// rav1d creates its entire native pool at open and joins it at drop.
 /// Bound that cost across the cartridge, including all Turbo ranks. An
@@ -109,8 +108,6 @@ struct Queue {
 }
 pub struct Worker {
     queue: Arc<Queue>,
-    thread: Option<JoinHandle<()>>,
-    _stack: Charge,
 }
 
 impl Worker {
@@ -136,19 +133,17 @@ impl Worker {
             workers,
         });
         let q = queue.clone();
-        let thread = std::thread::Builder::new()
+        std::thread::Builder::new()
             .name("AV1".into())
             .stack_size(4 << 20)
             .spawn(move || {
+                // The charge lives as long as the thread, even after close.
+                let _stack = stack;
                 init();
                 q.run()
             })
             .map_err(|_| Quota)?;
-        Ok(Self {
-            queue,
-            thread: Some(thread),
-            _stack: stack,
-        })
+        Ok(Self { queue })
     }
     pub fn status(&self) -> u64 {
         let s = lock(&self.queue.state);
@@ -251,9 +246,6 @@ impl Drop for Worker {
             s.closed = true;
             s.token.0.store(true, Ordering::Release);
             self.queue.wake.notify_one();
-        }
-        if let Some(thread) = self.thread.take() {
-            let _ = thread.join();
         }
     }
 }

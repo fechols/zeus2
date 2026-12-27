@@ -10,6 +10,36 @@ use sdl3::{
 };
 use zeus_runtime::ipc::{EVENT_BYTES, Effect, SENSOR_BYTES, SENSORS};
 
+use zeus_runtime::ipc::DeviceResult;
+#[derive(Default)]
+pub struct Commands {
+    pending: Vec<(u32, u32, f64)>,
+    results: Vec<(u32, DeviceResult)>,
+}
+impl Commands {
+    pub fn lock(&mut self, id: u32, ok: bool) {
+        if id != 0 {
+            self.results.push((id, if ok { DeviceResult::Complete } else { DeviceResult::Refused }));
+        }
+    }
+    pub fn rumble(&mut self,e:&Effect,accepted:bool,now:f64) {
+        if !accepted {self.results.push((e.id,DeviceResult::Refused));return}
+        if let Some(i)=self.pending.iter().position(|p|p.0==e.index) {
+            let (_,id,deadline)=self.pending.swap_remove(i);
+            self.results.push((id,if now>=deadline{DeviceResult::Complete}else{DeviceResult::Preempted}));
+        }
+        self.pending.push((e.index,e.id,now+e.duration.min(5000) as f64));
+    }
+    pub fn collect(&mut self,now:f64,paused:bool)->Vec<(u32,DeviceResult)> {
+        self.pending.retain(|&(_,id,deadline)| {
+            if now<deadline && !paused {return true}
+            self.results.push((id,if now>=deadline{DeviceResult::Complete}else{DeviceResult::Preempted}));
+            false
+        });
+        std::mem::take(&mut self.results)
+    }
+}
+
 /// `sizeof(Gamepad)` in `web.h`.
 pub const GAMEPAD_BYTES: usize = 384;
 // `EventType` in `web.h`.
@@ -216,14 +246,15 @@ impl Input {
             }
         }
     }
-    pub fn effect(&mut self, e: &Effect) {
+    pub fn effect(&mut self, e: &Effect) -> bool {
         let Some(Some(p)) = self.pads.get_mut(e.index as usize) else {
-            return;
+            return false;
         };
         let power = |p: f32| (p.clamp(0., 1.) * 65535.) as u16;
         let ms = e.duration.min(5000);
-        let _ = p.device.set_rumble(power(e.strong), power(e.weak), ms);
-        let _ = p.device.set_rumble_triggers(power(e.left), power(e.right), ms);
+        let motors = p.device.set_rumble(power(e.strong), power(e.weak), ms);
+        let triggers = p.device.set_rumble_triggers(power(e.left), power(e.right), ms);
+        if e.left > 0. || e.right > 0. { triggers.is_ok() } else { motors.is_ok() }
     }
     pub fn silence(&mut self) {
         self.stop_vibration();

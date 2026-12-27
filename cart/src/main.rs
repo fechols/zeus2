@@ -1,27 +1,95 @@
 use anyhow::{Result, bail};
 use std::path::Path;
 
-const USAGE: &str = "usage: zeus-cart new <dir>                     start a game: a folder with main.c and game/manifest.json
+const USAGE: &str = "usage: zeus-cart new [--lang c|cpp|rust] <dir>  start a game
+       zeus-cart build <dir>                   build a Rust cartridge program
+       zeus-cart dev <dir> [-- options]        run and reload a Rust project
        zeus-cart pack <dir> -o <game.zcart>   check the folder and write it as one cartridge
        zeus-cart validate <game.zcart>        check a cartridge as the console will
        zeus-cart --version";
 const MAIN: &str = include_str!("starter.c");
 /// A folder to start a game in: its source, and what is packed.
-fn new(dir: &Path) -> Result<()> {
+fn new(dir: &Path, lang: &str) -> Result<()> {
+    anyhow::ensure!(matches!(lang, "c" | "cpp" | "rust"), "{USAGE}");
+    let sdk = if lang == "rust" {
+        let root = std::env::current_exe()?.parent().unwrap().join("sdk/rust");
+        let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("../sdk/rust");
+        Some(
+            std::env::var_os("ZEUS_SDK")
+                .map(|p| Path::new(&p).join("rust"))
+                .unwrap_or_else(|| if root.is_dir() { root } else { source })
+                .canonicalize()?,
+        )
+    } else {
+        None
+    };
     let name = dir.file_name().and_then(|n| n.to_str()).unwrap_or_default();
-    let id: String = name.chars().filter(char::is_ascii_alphanumeric).collect::<String>().to_lowercase();
-    anyhow::ensure!(!id.is_empty() && id.len() <= 116, "use 1 to 116 ASCII letters or digits in the game's folder name");
+    let id: String = name
+        .chars()
+        .filter(char::is_ascii_alphanumeric)
+        .collect::<String>()
+        .to_lowercase();
+    anyhow::ensure!(
+        !id.is_empty() && id.len() <= 116,
+        "use 1 to 116 ASCII letters or digits in the game's folder name"
+    );
     anyhow::ensure!(!dir.exists(), "{} is there already", dir.display());
     std::fs::create_dir_all(dir.join("game"))?;
     std::fs::write(dir.join(".gitignore"), "/.zeus/\n/game/main.wasm\n")?;
-    std::fs::write(dir.join("main.c"), MAIN)?;
+    let entry = match lang {
+        "cpp" => "main.cpp",
+        "rust" => "src/lib.rs",
+        _ => "main.c",
+    };
+    if let Some(sdk) = sdk {
+        std::fs::create_dir(dir.join("src"))?;
+        std::fs::create_dir(dir.join(".cargo"))?;
+        let sdk = sdk.to_string_lossy().trim_start_matches(r"\\?\").replace('\\', "/");
+        std::fs::write(
+            dir.join("Cargo.toml"),
+            format!(
+                r#"[package]
+name = "game_{id}"
+version = "0.1.0"
+edition = "2024"
+
+[lib]
+name = "game"
+crate-type = ["cdylib"]
+
+[dependencies]
+zeus = {{ path = {sdk:?} }}
+
+[workspace]
+"#
+            ),
+        )?;
+        std::fs::write(dir.join(".cargo/config.toml"), include_str!("game-config.toml"))?;
+        std::fs::write(dir.join(".gitignore"), "/target/\n/.zeus/\n/game/main.wasm\n")?;
+        std::fs::write(dir.join(entry), include_str!("starter.rs"))?;
+    } else {
+        std::fs::write(
+            dir.join(entry),
+            if lang == "cpp" {
+                include_str!("starter.cpp")
+            } else {
+                MAIN
+            },
+        )?;
+    }
     let manifest = format!(
         "{{\n  \"version\": 3,\n  \"id\": \"org.example.{id}\",\n  \"title\": {},\n  \"age\": 0,\n  \"entry\": \"main.wasm\"\n}}\n",
         serde_json::to_string(name)?
     );
     std::fs::write(dir.join("game/manifest.json"), manifest)?;
     let d = dir.display();
-    println!("{d}/main.c and {d}/game/manifest.json are written. To build, play and reload on every save, from the Zeus 2 checkout in a POSIX shell:\n  sh sdk/dev.sh \"{d}\"\nOr by hand:\n  sh sdk/build.sh -o \"{d}/game/main.wasm\" \"{d}/main.c\"\n  zeus-cart pack \"{d}/game\" -o {id}.zcart\n  zeus2 {id}.zcart");
+    if lang == "rust" {
+        println!("Created {d}. Run zeus-cart dev \"{d}\" or zeus-cart build \"{d}\".");
+        return Ok(());
+    }
+    println!(
+        "{d}/{entry} and {d}/game/manifest.json are written. To build, play and reload on every save, from the Zeus 2 checkout in a POSIX shell:\n  sh sdk/dev.sh \"{d}\"\nOr by hand:\n  sh sdk/build.sh -o \"{d}/game/main.wasm\" \"{d}/{entry}\"\n  zeus-cart pack \"{d}/game\" -o {id}.zcart\n  zeus2 {id}.zcart"
+    );
     Ok(())
 }
 fn main() -> Result<()> {
@@ -31,7 +99,11 @@ fn main() -> Result<()> {
         ["pack", dir, "-o", out] | ["pack", "-o", out, dir] => {
             (out, zeus_cart::pack_with_manifest(Path::new(dir), Path::new(out))?)
         }
-        ["new", dir] => return new(Path::new(dir)),
+        ["new", dir] => return new(Path::new(dir), "c"),
+        ["new", "--lang", lang, dir] | ["new", dir, "--lang", lang] => return new(Path::new(dir), lang),
+        ["build", dir] => return build(Path::new(dir)),
+        ["dev", dir] => return dev(Path::new(dir), &[]),
+        ["dev", dir, "--", ref options @ ..] => return dev(Path::new(dir), options),
         ["--help" | "-h" | "help"] => {
             println!("{USAGE}");
             return Ok(());
@@ -45,4 +117,66 @@ fn main() -> Result<()> {
     };
     println!("{}  {}  {file}", m.id, m.title);
     Ok(())
+}
+
+fn build(dir: &Path) -> Result<()> {
+    let status = std::process::Command::new("cargo")
+        .current_dir(dir)
+        .args(["build", "--release", "--target-dir", "target"])
+        .status()?;
+    anyhow::ensure!(
+        status.success(),
+        "Cargo failed. Install the target with rustup target add wasm32-wasip1-threads"
+    );
+    std::fs::copy(
+        dir.join("target/wasm32-wasip1-threads/release/game.wasm"),
+        dir.join("game/main.wasm"),
+    )?;
+    Ok(())
+}
+
+fn dev(dir: &Path, options: &[&str]) -> Result<()> {
+    use std::{process::Command, time::Duration};
+    let dir = dir.canonicalize()?;
+    let out = dir.join(".zeus");
+    std::fs::create_dir_all(&out)?;
+    let cart = out.join("game.zcart");
+    let rebuild = || -> Result<()> {
+        build(&dir)?;
+        zeus_cart::pack_with_manifest(&dir.join("game"), &cart)?;
+        Ok(())
+    };
+    let snapshot = || {
+        walkdir::WalkDir::new(&dir)
+            .sort_by_file_name()
+            .into_iter()
+            .filter_entry(|e| !matches!(e.file_name().to_str(), Some(".git" | "target" | ".zeus")))
+            .filter_map(Result::ok)
+            .filter(|e| e.file_type().is_file() && e.file_name() != "main.wasm")
+            .map(|e| (e.path().to_owned(), e.metadata().ok().and_then(|m| m.modified().ok())))
+            .collect::<Vec<_>>()
+    };
+    rebuild()?;
+    let bin = std::env::current_exe()?.with_file_name(format!("zeus2{}", std::env::consts::EXE_SUFFIX));
+    let mut player = Command::new(bin)
+        .arg(&cart)
+        .args(["--watch", "--dev-saves", "--data"])
+        .arg(out.join("data"))
+        .args(options)
+        .spawn()?;
+    let mut prev = snapshot();
+    loop {
+        if let Some(status) = player.try_wait()? {
+            anyhow::ensure!(status.success(), "Zeus exited with {status}");
+            return Ok(());
+        }
+        std::thread::sleep(Duration::from_millis(250));
+        let next = snapshot();
+        if next != prev {
+            prev = next;
+            if let Err(e) = rebuild() {
+                eprintln!("Build failed, keeping the previous cartridge. {e:#}")
+            }
+        }
+    }
 }

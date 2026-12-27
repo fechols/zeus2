@@ -26,11 +26,29 @@ static bool compared, done;
 enum { W = 256, H = 144, Y = W * H };
 static uint8_t rgba[4 * Y], yuv[Y + Y / 2];
 
-static void on_adapter(WGPURequestAdapterStatus status, WGPUAdapter a, WGPUStringView msg, void *u, void *v) {
-    adapter = a;
+static void then(WebPromise p, WebCallback cb, void *arg) {
+    CHECK(webPromiseGetState(p) == WEB_PENDING);
+    CHECK(webPromiseThen(p, cb, arg));
+    webPromiseRelease(p);
 }
 static void on_device(WGPURequestDeviceStatus status, WGPUDevice d, WGPUStringView msg, void *u, void *v) {
-    device = d;
+    CHECK((device = d));
+    webReady(0);
+}
+static void on_adapter(WGPURequestAdapterStatus status, WGPUAdapter a, WGPUStringView msg, void *u, void *v) {
+    CHECK((adapter = a));
+    WGPURequestDeviceCallbackInfo d = WGPU_REQUEST_DEVICE_CALLBACK_INFO_INIT;
+    d.mode = WGPUCallbackMode_AllowSpontaneous;
+    d.callback = on_device;
+    wgpuAdapterRequestDevice(adapter, NULL, d);
+}
+void webStartup(void) {
+    if (turboRank()) { webReady(0); return; }
+    instance = wgpuCreateInstance(NULL);
+    WGPURequestAdapterCallbackInfo a = WGPU_REQUEST_ADAPTER_CALLBACK_INFO_INIT;
+    a.mode = WGPUCallbackMode_AllowSpontaneous;
+    a.callback = on_adapter;
+    wgpuInstanceRequestAdapter(instance, NULL, a);
 }
 static void mapped(WGPUMapAsyncStatus status, WGPUStringView msg, void *u, void *v) {
     CHECK(status == WGPUMapAsyncStatus_Success);
@@ -54,17 +72,17 @@ static void process(double ms) {
     }
 }
 
-static void compare(WCVideoFrame frame) {
-    instance = wgpuCreateInstance(NULL);
-    WGPURequestAdapterCallbackInfo a = WGPU_REQUEST_ADAPTER_CALLBACK_INFO_INIT;
-    a.mode = WGPUCallbackMode_AllowSpontaneous;
-    a.callback = on_adapter;
-    wgpuInstanceRequestAdapter(instance, NULL, a);
-    WGPURequestDeviceCallbackInfo d = WGPU_REQUEST_DEVICE_CALLBACK_INFO_INIT;
-    d.mode = WGPUCallbackMode_AllowSpontaneous;
-    d.callback = on_device;
-    wgpuAdapterRequestDevice(adapter, NULL, d);
-    CHECK(device);
+static unsigned copies;
+static WGPUTexture textures[2];
+static void copied(WebPromise p, void *to) {
+    CHECK(!webPromiseGetError(p));
+    if (to) {
+        WebBuffer b = webPromiseTakeBuffer(p);
+        size_t n = to == rgba ? sizeof rgba : sizeof yuv;
+        CHECK(webBufferSize(b) == n && webBufferRead(b, 0, to, n) == n);
+        webBufferRelease(b);
+    }
+    if (++copies != 4) return;
     WGPUQueue q = wgpuDeviceGetQueue(device);
     WGPUBufferDescriptor b = WGPU_BUFFER_DESCRIPTOR_INIT;
     b.size = 5 * Y;
@@ -72,24 +90,15 @@ static void compare(WCVideoFrame frame) {
     staging = wgpuDeviceCreateBuffer(device, &b);
     WGPUCommandEncoder encoder = wgpuDeviceCreateCommandEncoder(device, NULL);
     for (unsigned i = 0; i < 2; i++) {
-        WGPUTextureDescriptor t = WGPU_TEXTURE_DESCRIPTOR_INIT;
-        t.size = (WGPUExtent3D){W, H, 1};
-        t.format = i ? WGPUTextureFormat_R8Unorm : WGPUTextureFormat_RGBA8Unorm;
-        t.usage = WGPUTextureUsage_CopySrc | WGPUTextureUsage_CopyDst;
         WGPUTexelCopyTextureInfo texture = WGPU_TEXEL_COPY_TEXTURE_INFO_INIT;
-        texture.texture = wgpuDeviceCreateTexture(device, &t);
-        if (i) {
-            CHECK(wcVideoFrameCopyPlaneToTexture(frame, 3, q, &texture) == WC_INVALID);
-            CHECK(!wcVideoFrameCopyPlaneToTexture(frame, 0, q, &texture));
-        } else {
-            CHECK(!wcVideoFrameCopyToTexture(frame, q, &texture));
-        }
+        texture.texture = textures[i];
+        WGPUExtent3D size = {W, H, 1};
         WGPUTexelCopyBufferInfo dst = WGPU_TEXEL_COPY_BUFFER_INFO_INIT;
         dst.buffer = staging;
         dst.layout.offset = i ? 4 * Y : 0;
         dst.layout.bytesPerRow = i ? W : 4 * W;
         dst.layout.rowsPerImage = H;
-        wgpuCommandEncoderCopyTextureToBuffer(encoder, &texture, &dst, &t.size);
+        wgpuCommandEncoderCopyTextureToBuffer(encoder, &texture, &dst, &size);
     }
     WGPUCommandBuffer commands = wgpuCommandEncoderFinish(encoder, NULL);
     wgpuQueueSubmit(q, 1, &commands);
@@ -100,6 +109,22 @@ static void compare(WCVideoFrame frame) {
     requestAnimationFrame(process);
 }
 
+static void rejected(WebPromise p, void *unused) { CHECK(webPromiseGetState(p) == WEB_REJECTED); }
+static void compare(WCVideoFrame frame) {
+    WGPUQueue q = wgpuDeviceGetQueue(device);
+    for (unsigned i = 0; i < 2; i++) {
+        WGPUTextureDescriptor t = WGPU_TEXTURE_DESCRIPTOR_INIT;
+        t.size = (WGPUExtent3D){W, H, 1};
+        t.format = i ? WGPUTextureFormat_R8Unorm : WGPUTextureFormat_RGBA8Unorm;
+        t.usage = WGPUTextureUsage_CopySrc | WGPUTextureUsage_CopyDst;
+        WGPUTexelCopyTextureInfo texture = WGPU_TEXEL_COPY_TEXTURE_INFO_INIT;
+        texture.texture = textures[i] = wgpuDeviceCreateTexture(device, &t);
+        if (i) {
+            then(wcVideoFrameCopyPlaneToTexture(frame, 3, q, &texture), rejected, NULL);
+            then(wcVideoFrameCopyPlaneToTexture(frame, 0, q, &texture), copied, NULL);
+        } else then(wcVideoFrameCopyToTexture(frame, q, &texture), copied, NULL);
+    }
+}
 static void output(WCVideoFrame frame, void *user) {
     WCVideoFrameInfo info;
     CHECK(user == &stream && !wcVideoFrameGetInfo(frame, &info));
@@ -110,9 +135,9 @@ static void output(WCVideoFrame frame, void *user) {
         WCPlaneLayout planes[3];
         CHECK(wcVideoFrameAllocationSize(frame, WC_NATIVE) == sizeof yuv);
         CHECK(wcVideoFrameAllocationSize(frame, WC_RGBA) == sizeof rgba);
-        CHECK(wcVideoFrameCopyTo(frame, rgba, 4, WC_RGBA, NULL) == WC_INVALID);
-        CHECK(!wcVideoFrameCopyTo(frame, rgba, sizeof rgba, WC_RGBA, NULL));
-        CHECK(!wcVideoFrameCopyTo(frame, yuv, sizeof yuv, WC_NATIVE, planes));
+        then(wcVideoFrameCopyTo(frame, WC_RGBA), copied, rgba);
+        then(wcVideoFrameCopyTo(frame, WC_NATIVE), copied, yuv);
+        CHECK(!wcVideoFrameLayout(frame, WC_NATIVE, planes));
         CHECK(planes[1].offset == Y && planes[2].stride == W / 2);
         wcVideoFrameClose(frame);
         CHECK(wcVideoFrameGetInfo(frame, &info) == WC_INVALID_STATE);
@@ -131,40 +156,77 @@ static void error(WCStatus status, void *user) {
     if (turboRank()) CHECK(!turboTrySend(0, 3, &stream, sizeof stream));
 #endif
 }
-static void aborted(WCStatus status, void *user) {
-    CHECK(status == WC_ABORTED && user == &aborts);
+static void aborted(WebPromise p, void *user) {
+    CHECK(webPromiseGetError(p) == WEB_ABORTED && user == &aborts);
     aborts++;
 }
 static void begin(void);
-static void flushed(WCStatus status, void *user) {
-    CHECK(status == WC_OK && outputs == 36 && dequeues && user == &stream);
+static void flushed(WebPromise p, void *user) {
+    CHECK(!webPromiseGetError(p) && outputs == 36 && dequeues && user == &stream);
     CHECK(!wcVideoDecoderGetDecodeQueueSize(decoder));
     wcVideoDecoderClose(decoder);
     av1Close(reader);
     stream++;
     begin();
 }
+static bool reading;
+static void feed(void *user);
+static void read_chunk(WebPromise p, void *user) {
+    reading = false;
+    CHECK(!av1Status(p));
+    held = av1GetChunk(p, &chunk);
+    if (!held) {
+        flushing = true;
+        then(wcVideoDecoderFlush(decoder), flushed, &stream);
+    } else feed(user);
+}
 static void feed(void *user) {
-    while (!flushing && wcVideoDecoderGetDecodeQueueSize(decoder) < 6) {
-        if (!held) {
-            int result = av1Read(reader, &chunk);
-            CHECK(result >= 0);
-            if (!result) {
-                CHECK(!wcVideoDecoderFlush(decoder, flushed, &stream));
-                flushing = true;
-                return;
-            }
-            held = true;
-        }
+    if (flushing || reading || wcVideoDecoderGetDecodeQueueSize(decoder) >= 6) return;
+    if (held) {
         WCStatus status = wcVideoDecoderDecode(decoder, &chunk);
         if (status == WC_BUSY) return;
         CHECK(status == WC_OK);
         held = false;
     }
+    reading = true;
+    then(av1Read(reader), read_chunk, user);
 }
 static void dequeue(void *user) {
     dequeues++;
     feed(user);
+}
+static void rewound(WebPromise p, void *user) {
+    CHECK(!av1Status(p) && !wcVideoDecoderConfigure(decoder, &config));
+    CHECK(aborts == stream + 1);
+    outputs = dequeues = 0;
+    flushing = held = false;
+    feed(&stream);
+}
+static int64_t actual;
+static void keyframe(WebPromise p, void *user) {
+    CHECK(av1GetChunk(p, &chunk) && chunk.type == WC_KEY && chunk.timestamp == actual);
+    CHECK(!wcVideoDecoderDecode(decoder, &chunk));
+    then(wcVideoDecoderFlush(decoder), aborted, &aborts);
+    CHECK(!wcVideoDecoderReset(decoder) && aborts == stream);
+    then(av1Seek(reader, 0), rewound, NULL);
+}
+static void seeked(WebPromise p, void *user) {
+    actual = (int64_t)webPromiseGetNumber(p);
+    CHECK(!av1Status(p) && llabs(actual - 1000000) < 2000);
+    then(av1Read(reader), keyframe, NULL);
+}
+static void supported(WebPromise p, void *user) {
+    CHECK(!webPromiseGetError(p) && webPromiseGetNumber(p) == (user != NULL));
+}
+static void opened(WebPromise p, void *user) {
+    CHECK(!av1Status(p) && (reader = av1TakeReader(p, &config)));
+    then(wcVideoDecoderIsConfigSupported(&config), supported, &config);
+    config.maxDecodeThreads = 5;
+    then(wcVideoDecoderIsConfigSupported(&config), supported, NULL);
+    config.maxDecodeThreads = stream + 1;
+    config.optimizeForLatency = stream == 1;
+    CHECK(!wcVideoDecoderConfigure(decoder, &config));
+    then(av1Seek(reader, 1400000), seeked, NULL);
 }
 static void begin(void) {
     WCVideoDecoderInit init = {output, error, dequeue, &stream};
@@ -177,34 +239,20 @@ static void begin(void) {
         CHECK(!wcVideoDecoderDecode(decoder, &bad));
         return;
     }
-    WCStatus status = av1Open(files[stream], &reader, &config);
-    if (status) fprintf(stderr, "%s open error %d\n", files[stream], status);
-    CHECK(status == WC_OK && wcVideoDecoderIsConfigSupported(&config));
-    config.maxDecodeThreads = 5;
-    CHECK(!wcVideoDecoderIsConfigSupported(&config));
-    config.maxDecodeThreads = stream + 1;
-    config.optimizeForLatency = stream == 1;
-    CHECK(!wcVideoDecoderConfigure(decoder, &config));
-    int64_t actual;
-    CHECK(!av1Seek(reader, 1400000, &actual) && llabs(actual - 1000000) < 2000);
-    CHECK(av1Read(reader, &chunk) == 1 && chunk.type == WC_KEY && chunk.timestamp == actual);
-    CHECK(!wcVideoDecoderDecode(decoder, &chunk));
-    CHECK(!wcVideoDecoderFlush(decoder, aborted, &aborts));
-    CHECK(!wcVideoDecoderReset(decoder) && aborts == stream + 1);
-    CHECK(!av1Seek(reader, 0, NULL) && !wcVideoDecoderConfigure(decoder, &config));
-    outputs = dequeues = 0;
-    flushing = held = false;
-    feed(&stream);
+    then(av1Open(files[stream]), opened, NULL);
 }
-
+static void broken(WebPromise p, void *untiled) {
+    CHECK(av1Status(p) && !av1TakeReader(p, NULL));
+    if (untiled) CHECK(av1Status(p) == WC_TILES_REQUIRED);
+}
 int main(void) {
-    CHECK(av1Open("untiled.ivf", &reader, &config) == WC_TILES_REQUIRED && !reader);
-    CHECK(!wcVideoDecoderIsConfigSupported(&(WCVideoDecoderConfig){.codec = "av01.0.04M.10"}));
-    CHECK(!wcVideoDecoderIsConfigSupported(&(WCVideoDecoderConfig){.codec = "avc1.64001f"}));
+    then(av1Open("untiled.ivf"), broken, &config);
+    then(wcVideoDecoderIsConfigSupported(&(WCVideoDecoderConfig){.codec = "av01.0.04M.10"}), supported, NULL);
+    then(wcVideoDecoderIsConfigSupported(&(WCVideoDecoderConfig){.codec = "avc1.64001f"}), supported, NULL);
     for (unsigned i = 0; i < 4; i++) {
         char url[24];
         snprintf(url, sizeof url, "broken%u", i);
-        CHECK(av1Open(url, &reader, &config) && !reader);
+        then(av1Open(url), broken, NULL);
     }
     begin();
     return 0;

@@ -1,0 +1,9 @@
+[package]
+name = "zeus-sys"
+version = "0.2.0"
+edition = "2024"
+license = "MIT"
+links = "zeus"
+
+[lib]
+path = "lib.rs"

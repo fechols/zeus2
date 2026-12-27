@@ -3,6 +3,7 @@
 #ifndef ZEUS_WEBCODECS_H
 #define ZEUS_WEBCODECS_H
 #include <stdint.h>
+#include <webpromise.h>
 #include <stdbool.h>
 #include <stddef.h>
 #include <webgpu/webgpu.h>
@@ -65,15 +66,15 @@ typedef struct {
 /* Callbacks run before animation callbacks, after main returns. Output hands
    one owned frame to the game. The error callback closes the decoder. */
 WCVideoDecoder wcVideoDecoderCreate(const WCVideoDecoderInit *init);
-bool wcVideoDecoderIsConfigSupported(const WCVideoDecoderConfig *config);
+WebPromise wcVideoDecoderIsConfigSupported(const WCVideoDecoderConfig *config);
 WCStatus wcVideoDecoderConfigure(WCVideoDecoder decoder, const WCVideoDecoderConfig *config);
 WCCodecState wcVideoDecoderGetState(WCVideoDecoder decoder);
 uint32_t wcVideoDecoderGetDecodeQueueSize(WCVideoDecoder decoder);
 /* Copies one temporal unit. WC_BUSY leaves the chunk with the caller to retry. */
 WCStatus wcVideoDecoderDecode(WCVideoDecoder decoder, const WCEncodedVideoChunk *chunk);
 /* Completion follows all prior output. Send a key chunk after flush.
-   Reset/close cancel outstanding completions with WC_ABORTED before returning. */
-WCStatus wcVideoDecoderFlush(WCVideoDecoder decoder, WCStatusCallback callback, void *userdata);
+   Reset/close cancel outstanding completions with WEB_ABORTED on a later turn. */
+WebPromise wcVideoDecoderFlush(WCVideoDecoder decoder);
 WCStatus wcVideoDecoderReset(WCVideoDecoder decoder);
 void wcVideoDecoderClose(WCVideoDecoder decoder);
 
@@ -83,13 +84,14 @@ void wcVideoFrameClose(WCVideoFrame frame);
 /* WC_NATIVE or the frame's own format: tightly packed Y, U, V (only Y for
    I400). WC_RGBA: opaque RGBA8. Optional layout receives three records. */
 size_t wcVideoFrameAllocationSize(WCVideoFrame frame, WCVideoPixelFormat format);
-WCStatus wcVideoFrameCopyTo(WCVideoFrame frame, void *dst, size_t size,
-                            WCVideoPixelFormat format, WCPlaneLayout layout[3]);
+/* Fulfilled result is an immutable WebBuffer. */
+WebPromise wcVideoFrameCopyTo(WCVideoFrame frame, WCVideoPixelFormat format);
+WCStatus wcVideoFrameLayout(WCVideoFrame frame, WCVideoPixelFormat format, WCPlaneLayout layout[3]);
 /* Zeus extensions: full-frame write at destination origin. COPY_DST usage,
    RGBA8Unorm or RGBA8UnormSrgb for color, R8Unorm for plane 0, 1 or 2. */
-WCStatus wcVideoFrameCopyToTexture(WCVideoFrame frame, WGPUQueue queue,
+WebPromise wcVideoFrameCopyToTexture(WCVideoFrame frame, WGPUQueue queue,
                                    const WGPUTexelCopyTextureInfo *destination);
-WCStatus wcVideoFrameCopyPlaneToTexture(WCVideoFrame frame, uint32_t plane, WGPUQueue queue,
+WebPromise wcVideoFrameCopyPlaneToTexture(WCVideoFrame frame, uint32_t plane, WGPUQueue queue,
                                         const WGPUTexelCopyTextureInfo *destination);
 
 #ifdef __cplusplus

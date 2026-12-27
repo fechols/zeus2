@@ -33,7 +33,10 @@ int Zeus_SDLReady(SDL_Renderer *renderer, Uint64 timeout)
     VULKAN_RenderData *d = (VULKAN_RenderData *)renderer->internal;
     if (!d->pendingAcquisition) return 1;
     Uint64 start = SDL_GetTicksNS();
-    VkResult r = vkWaitForFences(d->device, 1, &d->fences[d->currentCommandBufferIndex], VK_TRUE, timeout);
+    // The preceding submission sampled the game's shared image. The game
+    // may reuse it once the shell has replaced it and this fence has fired.
+    Uint32 previous = (d->currentCommandBufferIndex + d->swapchainImageCount - 1) % d->swapchainImageCount;
+    VkResult r = vkWaitForFences(d->device, 1, &d->fences[previous], VK_TRUE, timeout);
     if (r == VK_TIMEOUT) return 0;
     if (r != VK_SUCCESS) {
         if (r == VK_ERROR_DEVICE_LOST) VULKAN_HandleDeviceLost(renderer);
@@ -55,6 +58,50 @@ int Zeus_SDLReady(SDL_Renderer *renderer, Uint64 timeout)
 }
 
 ]=])
+    # Record a screenshot into the normal presentation command buffer.
+    # Reuse SDL's allocation and layout barriers, without its synchronous
+    # IssueBatch. The caller collects after the same fence as the picture.
+    string(FIND "${code}" "static SDL_Surface *VULKAN_RenderReadPixels(SDL_Renderer *renderer, const SDL_Rect *rect)\n{" capture_start)
+    string(FIND "${code}" "    // We need to issue the command list for the copy to finish" split)
+    string(FIND "${code}" "    // Transition the render target back to a render target" resume)
+    string(FIND "${code}" "    output = SDL_DuplicatePixels(" capture_end)
+    if(capture_start LESS 0 OR split LESS capture_start OR resume LESS split OR capture_end LESS resume)
+        message(FATAL_ERROR "Review Zeus screenshot recording for this version of SDL")
+    endif()
+    math(EXPR count "${split}-${capture_start}")
+    string(SUBSTRING "${code}" ${capture_start} ${count} record)
+    math(EXPR count "${capture_end}-${resume}")
+    string(SUBSTRING "${code}" ${resume} ${count} barrier)
+    string(REPLACE "static SDL_Surface *VULKAN_RenderReadPixels" "void *Zeus_SDLCapture" record "${record}")
+    string(REPLACE "SDL_Surface *output;" "ZeusCapture *shot;" record "${record}")
+    string(REPLACE "    VULKAN_EnsureCommandBuffer(rendererData);" "    if (renderer->RenderPresent != VULKAN_RenderPresent || !SDL_FlushRenderer(renderer)) return NULL;
+    VULKAN_EnsureCommandBuffer(rendererData);" record "${record}")
+    string(REPLACE "    // Make sure the source" "    shot = SDL_malloc(sizeof(*shot));
+    if (!shot) { VULKAN_DestroyBuffer(rendererData, &readbackBuffer); return NULL; }
+    // Make sure the source" record "${record}")
+    string(REPLACE "VK_ACCESS_TRANSFER_WRITE_BIT," "VK_ACCESS_TRANSFER_READ_BIT," barrier "${barrier}")
+    string(APPEND poll "
+typedef struct { VULKAN_Buffer buffer; SDL_PixelFormat format; int w, h, pitch; } ZeusCapture;
+void *Zeus_SDLCapture(SDL_Renderer *renderer, const SDL_Rect *rect);
+bool Zeus_SDLCollect(SDL_Renderer *renderer, void *ticket, unsigned char *rgba);
+${record}${barrier}
+    shot->buffer = readbackBuffer;
+    shot->format = VULKAN_VkFormatToSDLPixelFormat(vkFormat);
+    shot->w = rect->w;
+    shot->h = rect->h;
+    shot->pitch = (int)length;
+    return shot;
+}
+bool Zeus_SDLCollect(SDL_Renderer *renderer, void *ticket, unsigned char *rgba)
+{
+    ZeusCapture *shot = ticket;
+    bool ok = SDL_ConvertPixels(shot->w, shot->h, shot->format, shot->buffer.mappedBufferPtr,
+        shot->pitch, SDL_PIXELFORMAT_RGBA32, rgba, shot->w * 4);
+    VULKAN_DestroyBuffer((VULKAN_RenderData *)renderer->internal, &shot->buffer);
+    SDL_free(shot);
+    return ok;
+}
+")
     set(copy "${CMAKE_CURRENT_BINARY_DIR}/SDL_render_vulkan_zeus.c")
     file(WRITE "${copy}" "// Modified for Zeus 2 input scheduling.\n${before}${poll}${after}")
     set_source_files_properties("${source}" PROPERTIES HEADER_FILE_ONLY TRUE)

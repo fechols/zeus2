@@ -1,0 +1,16 @@
+[build]
+target = "wasm32-wasip1-threads"
+target-dir = "target"
+
+[target.wasm32-wasip1-threads]
+rustflags = [
+  "-Ctarget-feature=+simd128",
+  "-Clink-arg=--max-memory=4294967296",
+  "-Clink-arg=--export=main",
+  "-Clink-arg=--export=__web_frame",
+  "-Clink-arg=--export=__web_start",
+  "-Clink-arg=--export=__web_pending",
+  "-Clink-arg=--export=__web_active",
+  "-Clink-arg=--export=__web_pump",
+  "-Clink-arg=--export-if-defined=wasi_thread_start",
+]

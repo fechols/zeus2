@@ -17,9 +17,15 @@ const PENDING: u64 = 1;
 const ENCODING_ERROR: u64 = 2;
 const QUOTA_EXCEEDED: u64 = 3;
 
+pub(super) struct Encoded(pub Arc<dyn AsRef<[u8]> + Send + Sync>);
+impl AsRef<[u8]> for Encoded {
+    fn as_ref(&self) -> &[u8] {
+        self.0.as_ref().as_ref()
+    }
+}
 struct Job {
     id: u64,
-    data: Vec<u8>,
+    data: Encoded,
 }
 
 struct Promise {
@@ -41,7 +47,7 @@ impl Decodes {
     pub(super) fn cancel_all(&mut self) {
         self.promises.clear();
         for job in self.queue.drain(..) {
-            self.encoded -= job.data.len();
+            self.encoded -= job.data.as_ref().len();
         }
     }
 
@@ -58,7 +64,15 @@ impl Decodes {
             return Err("QuotaExceededError: too many pending audio files".into());
         }
         let owner = guest.0.owner();
-        let data = guest.bytes(addr, bytes)?;
+        let data = Encoded(Arc::new(guest.bytes(addr, bytes)?));
+        self.push(decoder, owner, data)
+    }
+
+    pub(super) fn push(&mut self, decoder: &Decoder, owner: usize, data: Encoded) -> R<u64> {
+        let bytes = data.as_ref().len();
+        if self.promises.len() >= LIMIT || bytes > READ_LIMIT - self.encoded {
+            return Err("QuotaExceededError: too many pending audio files".into());
+        }
         self.next = self
             .next
             .checked_add(1)
@@ -142,12 +156,12 @@ impl Decoder {
                         }
                         state.decodes.queue.pop_front().unwrap()
                     };
-                    let bytes = data.len();
+                    let bytes = data.as_ref().len();
                     // Neither the control nor rendering thread waits on a codec.
-                    let result = catch_unwind(|| {
+                    let result = catch_unwind(std::panic::AssertUnwindSafe(|| {
                         decode::decode(data, SAMPLE_RATE, BUFFER_LIMIT)
                             .map(|channels| AudioBuffer::from(channels, SAMPLE_RATE))
-                    })
+                    }))
                     .ok()
                     .and_then(Result::ok)
                     .ok_or(ENCODING_ERROR);

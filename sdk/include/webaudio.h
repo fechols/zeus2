@@ -11,12 +11,11 @@
  *   kind of node, given another, does nothing.
  * - Where the specification has a function throw, the function does nothing
  *   and returns 0 (the console's log says why).
- * - decodeAudioData has a promise and optional callbacks. Other promises
- *   complete before the C function returns.
+ * - Async methods return WebPromise. Register a callback with webPromiseThen.
  * - Any thread may call. */
 #ifndef WEBAUDIO_H
 #define WEBAUDIO_H
-#include <stdbool.h>
+#include <webpromise.h>
 #include <stddef.h>
 #include <stdint.h>
 #if !defined(__wasm32__)
@@ -62,11 +61,9 @@ void waRelease(void *object);
 /* new AudioContext(): the console has one at a time (NULL while there is
    another), at 48000 Hz, running at once. */
 WAAudioContext waAudioContextCreate(void);
-/* close(), suspend(), resume(): done when they return. A closed context's
-   nodes, buffers and parameters are let go with it. */
-void waAudioContextClose(WAAudioContext context);
-void waAudioContextSuspend(WAAudioContext context);
-void waAudioContextResume(WAAudioContext context);
+WebPromise waAudioContextClose(WAAudioContext context);
+WebPromise waAudioContextSuspend(WAAudioContext context);
+WebPromise waAudioContextResume(WAAudioContext context);
 double waAudioContextGetBaseLatency(WAAudioContext context);
 
 /* ---- BaseAudioContext ---- */
@@ -77,36 +74,8 @@ double waBaseAudioContextGetCurrentTime(WAAudioContext context);
 WAAudioContextState waBaseAudioContextGetState(WAAudioContext context);
 /* 1 to 32 channels; all the buffers together hold at most 256 MiB. */
 WAAudioBuffer waBaseAudioContextCreateBuffer(WAAudioContext context, uint32_t numberOfChannels, uint32_t length, float sampleRate);
-/* decodeAudioData(audioData, successCallback, errorCallback). Pass a whole
-   FLAC, Ogg Vorbis or Ogg Opus file. The input is copied before return.
-   Decoding and resampling to the context rate run on a console worker.
-   Callbacks are optional. The submitting thread settles its promises and
-   runs callbacks between frames, or on waProcessEvents() in a worker loop.
-   errorCallback receives the exception name, e.g. "EncodingError". */
-typedef struct WADecodePromiseImpl *WADecodePromise;
-typedef void (*WADecodeSuccessCallback)(WAAudioBuffer buffer, void *userdata);
-typedef void (*WADecodeErrorCallback)(const char *name, void *userdata);
-typedef enum { WADecodePromise_Pending, WADecodePromise_Fulfilled, WADecodePromise_Rejected } WADecodePromiseState;
-WADecodePromise waBaseAudioContextDecodeAudioDataAsync(WAAudioContext context, const void *audioData,
-    size_t byteLength, WADecodeSuccessCallback successCallback, WADecodeErrorCallback errorCallback, void *userdata);
-void waProcessEvents(void);
-/* The success callback takes ownership of the buffer. Without a callback,
-   take it once from the fulfilled promise. Release the buffer with waRelease.
-   Release the promise separately on its submitting thread. This can be done
-   immediately when using callbacks and never cancels them. NULL on allocation
-   failure. Closing the context rejects outstanding work with AbortError. */
-WADecodePromiseState waDecodePromiseGetState(WADecodePromise promise);
-const char *waDecodePromiseGetError(WADecodePromise promise);
-WAAudioBuffer waDecodePromiseTakeBuffer(WADecodePromise promise);
-void waDecodePromiseRelease(WADecodePromise promise);
-
-/* Compatibility for existing cartridges. The original three-argument call
-   blocks. The six-argument form above follows Web Audio's callback API. */
-WAAudioBuffer waBaseAudioContextDecodeAudioData(WAAudioContext context, const void *audioData, size_t byteLength);
-#define WA_DECODE_OVERLOAD(_1, _2, _3, _4, _5, _6, NAME, ...) NAME
-#define waBaseAudioContextDecodeAudioData(...) \
-    WA_DECODE_OVERLOAD(__VA_ARGS__, waBaseAudioContextDecodeAudioDataAsync, WA_BAD_ARITY, WA_BAD_ARITY, \
-                       waBaseAudioContextDecodeAudioData, WA_BAD_ARITY)(__VA_ARGS__)
+WebPromise waBaseAudioContextDecodeAudioData(WAAudioContext context, WebBuffer encoded);
+WAAudioBuffer webPromiseTakeAudioBuffer(WebPromise promise);
 /* createPeriodicWave(real, imag, {disableNormalization}): `count` terms of
    each (2 to 8192); either may be NULL for all zeros. */
 WAPeriodicWave waBaseAudioContextCreatePeriodicWave(WAAudioContext context, const float *real, const float *imag, size_t count, bool disableNormalization);
@@ -340,6 +309,10 @@ typedef struct WAAudioWorkletNodeOptions {
  * and one output of two channels. */
 WAAudioNode waAudioWorkletNodeCreate(WAAudioContext context, const WAAudioWorkletNodeOptions *options,
                                      WAAudioWorkletProcessCallback process, void *userdata);
+/* Takes ownership on success. Destroys userdata on the processor thread
+   after the final invocation, including when the node is released. */
+WAAudioNode waAudioWorkletNodeCreateOwned(WAAudioContext context, const WAAudioWorkletNodeOptions *options,
+    WAAudioWorkletProcessCallback process, void *userdata, void (*destroy)(void *));
 
 #ifdef __cplusplus
 }

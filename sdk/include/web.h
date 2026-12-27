@@ -2,12 +2,11 @@
  *
  * The web interfaces follow W3C and WHATWG naming. InputTick is a Zeus
  * extension for reading every sample between animation callbacks.
- * Where JavaScript has a promise or an object, C has a return value or a
- * structure. WebGPU is <webgpu/webgpu.h>, Web Audio is <webaudio.h>
+ * Asynchronous operations return WebPromise (WebGPU uses WGPUFuture). WebGPU is <webgpu/webgpu.h>, Web Audio is <webaudio.h>
  * and video decoding is <webcodecs.h>. */
 #ifndef WEB_H
 #define WEB_H
-#include <stdbool.h>
+#include <webpromise.h>
 #include <stddef.h>
 #include <stdint.h>
 #if !defined(__wasm32__)
@@ -37,14 +36,9 @@ size_t navigatorLanguage(char *to, size_t room); /* navigator.language */
 void consoleLog(const char *text);               /* console.log() */
 
 /* ---- Fetch: a file of the cartridge ------------------------------------ */
-/* (await fetch(url)).arrayBuffer(): malloc'd, or NULL if there is none. */
-void *fetchArrayBuffer(const char *url, size_t *byteLength);
-/* The Content-Length of a HEAD: the file's size, or -1 if there is none. */
-int64_t fetchByteLength(const char *url);
-/* A fetch with `Range: bytes=offset-`: at most `room` bytes of the file from
- * `offset` on are copied. Large files are read in verified 1 MiB blocks.
- * How many were copied (0 past the end), or -1 if there is no such file. */
-int64_t fetchRange(const char *url, uint64_t offset, void *to, size_t room);
+WebPromise fetchArrayBuffer(const char *url);
+WebPromise fetchByteLength(const char *url);
+WebPromise fetchRange(const char *url, uint64_t offset, size_t room);
 /* A texture of the manifest (UASTC in KTX2) is one file for every GPU:
  * "name.ktx2?info" fetches this record, and "name.ktx2?level=0&layer=0" one
  * image of it as `format`'s blocks or pixels, ready for wgpuQueueWriteTexture. */
@@ -61,57 +55,31 @@ typedef enum CompressionFormat {
     COMPRESSION_FORMAT_ZSTD /* "zstd" extension. Every frame has a content checksum.
                                Writes up to 1 MiB, accepts up to 8 MiB per frame and window. */
 } CompressionFormat;
-/* Zstd readers release each frame only after its checksum verifies. A missing
- * or bad Zstd checksum or a gzip or zlib checksum mismatch stops the game.
- * Other format errors return -1 from streamRead or NULL from the buffer API. */
-/* new CompressionStream(format): 0 if there are too many (64 at most). */
+/* Stream writes fulfill with the accepted byte count. Reads fulfill
+   with a buffer, empty at EOF. Cancel releases the stream. */
 typedef uint32_t CompressionStream, DecompressionStream;
 CompressionStream compressionStream(CompressionFormat format);
 DecompressionStream decompressionStream(CompressionFormat format);
-/* writer.write(chunk): how much of the chunk the stream took. It takes less
- * than all of it when it is full: read what it has made, then write the rest. */
-size_t streamWrite(uint32_t stream, const void *chunk, size_t size);
-void streamClose(uint32_t stream); /* writer.close(): there is no more */
-/* reader.read(): how many bytes it gave, 0 when it has none (and, once the
- * stream is closed, will have none), or -1 if the data was bad. */
-int64_t streamRead(uint32_t stream, void *to, size_t room);
-void streamCancel(uint32_t stream); /* reader.cancel(): the stream is no more */
-/* new Response(blob.stream().pipeThrough(stream)).arrayBuffer(), all in one:
- * malloc'd, or NULL if the data was bad. */
-void *compressArrayBuffer(CompressionFormat format, const void *data, size_t size, size_t *byteLength);
-void *decompressArrayBuffer(CompressionFormat format, const void *data, size_t size, size_t *byteLength);
+WebPromise streamWrite(uint32_t stream, WebBuffer chunk);
+WebPromise streamClose(uint32_t stream);
+WebPromise streamRead(uint32_t stream, size_t room);
+WebPromise streamCancel(uint32_t stream);
+WebPromise compressArrayBuffer(CompressionFormat format, WebBuffer input);
+WebPromise decompressArrayBuffer(CompressionFormat format, WebBuffer input);
 
-/* ---- File System (Origin Private File System): saves ------------------- */
-/* The file's size, or -1 for a missing path. At most `room` bytes are copied.
- * Zeus verifies this entire named save before copying. Damage stops play. */
-int64_t getFile(const char *path, void *to, size_t room);
-/* False if the write failed, including a write over the 64 MiB quota. */
-bool createWritable(const char *path, const void *data, size_t size);
-/* removeEntry(path, { recursive }): a folder that is not empty only with it. */
-bool removeEntry(const char *path, bool recursive);
-/* getDirectoryHandle(path, { create: true }): the folder its files need
- * ("slots" before "slots/1"). False if its own parent is not there. */
-bool getDirectoryHandle(const char *path);
-/* for await (const name of directory.keys()): each name with its NUL, a
- * folder's ending in '/'. "" is the top. Their size in all, or -1 if there
- * is no such folder. At most `room` bytes are copied. */
-int64_t directoryKeys(const char *path, char *to, size_t room);
-/* navigator.storage.estimate(): the bytes this game's saves take, and may. */
-typedef struct StorageEstimate {
-    uint64_t usage, quota;
-} StorageEstimate;
-StorageEstimate storageEstimate(void);
-
-/* ---- Local Font Access: the console's own fonts ------------------------ */
-/* Index 0 is the common Noto Sans Regular outline. Host fonts stay private. */
-typedef struct FontData {
-    char postscriptName[64], fullName[64], family[64], style[32];
-} FontData;
-/* queryLocalFonts(): how many fonts there are; at most `room` are copied. */
-size_t queryLocalFonts(FontData *fonts, size_t room);
-/* (await font.blob()).slice(offset): the font file's size, or -1. At most
- * `room` bytes from `offset` on are copied. */
-int64_t fontDataBlob(size_t index, uint64_t offset, void *to, size_t room);
+/* Whole-file atomic OPFS saves. Writes fulfill after broker commit. */
+WebPromise getFile(const char *path);
+WebPromise createWritable(const char *path, WebBuffer data);
+WebPromise removeEntry(const char *path, bool recursive);
+WebPromise getDirectoryHandle(const char *path);
+WebPromise directoryKeys(const char *path);
+typedef struct StorageEstimate { uint64_t usage, quota; } StorageEstimate;
+WebPromise storageEstimate(void);
+StorageEstimate webPromiseGetEstimate(WebPromise);
+typedef struct FontData { char postscriptName[64], fullName[64], family[64], style[32]; } FontData;
+/* An array of FontData in a WebBuffer, then each face's bytes. */
+WebPromise queryLocalFonts(void);
+WebPromise fontDataBlob(size_t index);
 
 /* ---- Gamepad ----------------------------------------------------------- */
 typedef struct GamepadButton {
@@ -132,13 +100,14 @@ typedef struct Gamepad {
 } Gamepad;
 enum { GAMEPADS = 4 };
 void navigatorGetGamepads(Gamepad pads[GAMEPADS]);
-/* GamepadHapticActuator.playEffect(type, params). */
+/* playEffect fulfills with 1 on completion or 0 if preempted.
+   A missing or disabled device rejects with WEB_REFUSED. */
 typedef enum { GAMEPAD_EFFECT_DUAL_RUMBLE, GAMEPAD_EFFECT_TRIGGER_RUMBLE } GamepadHapticEffectType;
 typedef struct GamepadEffectParameters {
     double duration; /* milliseconds */
     double strongMagnitude, weakMagnitude, leftTrigger, rightTrigger;
 } GamepadEffectParameters;
-void gamepadPlayEffect(int32_t index, GamepadHapticEffectType type, const GamepadEffectParameters *params);
+WebPromise gamepadPlayEffect(int32_t index, GamepadHapticEffectType type, const GamepadEffectParameters *params);
 
 /* ---- Generic Sensor: Accelerometer and Gyroscope ------------------------ */
 /* The motion sensors of the first controller that has them (or of the
@@ -232,10 +201,7 @@ bool waitInputTick(InputTick *tick); /* sleeps during pause, false on shutdown *
 typedef void (*EventListener)(const Event *event);
 void addEventListener(EventType type, EventListener listener);
 void removeEventListener(EventType type, EventListener listener);
-/* (await navigator.keyboard.getLayoutMap()).get(code): what the key types
- * with this player's layout, for a prompt ("Z" on QWERTY is "W" on AZERTY).
- * Its length, or 0 if the key types nothing or there is no keyboard. */
-size_t keyboardLayoutMapGet(uint32_t code, char *to, size_t room);
+WebPromise keyboardLayoutMapGet(uint32_t code);
 /* navigator.virtualKeyboard: the console's own keyboard, for a player with
  * a pad. It is drawn over the game, which goes on running and meanwhile
  * sees no pad. What is typed arrives as a keyboard's does: compositionend
@@ -249,7 +215,7 @@ typedef struct DOMRect {
     double x, y, width, height;
 } DOMRect;
 DOMRect virtualKeyboardBoundingRect(void);
-void requestPointerLock(void);
+WebPromise requestPointerLock(void);
 void exitPointerLock(void);
 
 /* KeyboardEvent.code, by its W3C name. (The numbers are USB usages.) */

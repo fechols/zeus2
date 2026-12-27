@@ -13,21 +13,6 @@ WAAudioContext waAudioContextCreate(void) {
     return (WAAudioContext)(uintptr_t)__audio_call(WA_CALL_AUDIO_CONTEXT_CREATE, 0, 0);
 }
 
-void waAudioContextClose(WAAudioContext context) {
-    uint64_t a[] = { (uint64_t)(uintptr_t)context };
-    __audio_call(WA_CALL_AUDIO_CONTEXT_CLOSE, a, 1);
-}
-
-void waAudioContextSuspend(WAAudioContext context) {
-    uint64_t a[] = { (uint64_t)(uintptr_t)context };
-    __audio_call(WA_CALL_AUDIO_CONTEXT_SUSPEND, a, 1);
-}
-
-void waAudioContextResume(WAAudioContext context) {
-    uint64_t a[] = { (uint64_t)(uintptr_t)context };
-    __audio_call(WA_CALL_AUDIO_CONTEXT_RESUME, a, 1);
-}
-
 double waAudioContextGetBaseLatency(WAAudioContext context) {
     uint64_t a[] = { (uint64_t)(uintptr_t)context };
     return __wa_to_f64(__audio_call(WA_CALL_AUDIO_CONTEXT_GET_BASE_LATENCY, a, 1));
@@ -61,11 +46,6 @@ WAAudioContextState waBaseAudioContextGetState(WAAudioContext context) {
 WAAudioBuffer waBaseAudioContextCreateBuffer(WAAudioContext context, uint32_t numberOfChannels, uint32_t length, float sampleRate) {
     uint64_t a[] = { (uint64_t)(uintptr_t)context, (uint64_t)numberOfChannels, (uint64_t)length, __wa_f32(sampleRate) };
     return (WAAudioBuffer)(uintptr_t)__audio_call(WA_CALL_BASE_AUDIO_CONTEXT_CREATE_BUFFER, a, 4);
-}
-
-WAAudioBuffer waBaseAudioContextDecodeAudioData(WAAudioContext context, const void *audioData, size_t byteLength) {
-    uint64_t a[] = { (uint64_t)(uintptr_t)context, (uint64_t)(uintptr_t)audioData, (uint64_t)byteLength };
-    return (WAAudioBuffer)(uintptr_t)__audio_call(WA_CALL_BASE_AUDIO_CONTEXT_DECODE_AUDIO_DATA, a, 3);
 }
 
 WAPeriodicWave waBaseAudioContextCreatePeriodicWave(WAAudioContext context, const float *real, const float *imag, size_t count, bool disableNormalization) {

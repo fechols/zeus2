@@ -1,14 +1,8 @@
 /* webgpu.h on the console: the functions that are more than their
  * arguments handed to the GPU device (webgpu_stubs.c has the rest).
  *
- * Callbacks. The console never calls a program by itself. What a function
- * with a callback asks for is either done when the function returns (an
- * adapter, a device, an error scope, a pipeline) or is an event the device
- * gives later (a mapping, a queue's work). Either way the callback waits
- * here as a pending future, and is called where its mode allows:
- * at once (AllowSpontaneous, when the answer is already there), in
- * wgpuInstanceProcessEvents (AllowProcessEvents and AllowSpontaneous), or
- * in wgpuInstanceWaitAny (every mode), on the CPU that calls those.
+ * Futures are always dispatched on later event-loop turns or explicit waits.
+ * Pipeline descriptors are consumed on submission. Compilation runs on the host.
  *
  * Mapped memory. The GPU's memory is not the program's, so a mapped range
  * is memory of the program's own (malloc) that the device fills as the
@@ -21,14 +15,15 @@
 #include <web.h>
 #include <webgpu/webgpu.h>
 #include "webgpu_calls.h"
+#include "promise.h"
 #include "webgpu_layout.h"
 
 /* The console's own calls, after the header's (zeus_gpu::zeus). */
 enum {
     ZEUS_WGPU_REQUEST_ADAPTER = 0x1000, ZEUS_WGPU_REQUEST_DEVICE, ZEUS_WGPU_MAP_ASYNC, ZEUS_WGPU_WORK_DONE,
-    ZEUS_WGPU_POP_ERROR_SCOPE, ZEUS_WGPU_EVENTS, ZEUS_WGPU_MAPPED_READ, ZEUS_WGPU_MAPPED_WRITE,
+    ZEUS_WGPU_POP_ERROR_SCOPE, ZEUS_WGPU_EVENTS, ZEUS_WGPU_MAPPED_READ, ZEUS_WGPU_MAPPED_WRITE, ZEUS_WGPU_RENDER_ASYNC, ZEUS_WGPU_COMPUTE_ASYNC,
     ZEUS_WGPU_EVENT_BYTES = 512,
-    ZEUS_WGPU_EVENT_MAPPED = 1, ZEUS_WGPU_EVENT_WORK_DONE, ZEUS_WGPU_EVENT_ERROR_UNCAPTURED
+    ZEUS_WGPU_EVENT_MAPPED = 1, ZEUS_WGPU_EVENT_WORK_DONE, ZEUS_WGPU_EVENT_ERROR_UNCAPTURED, ZEUS_WGPU_EVENT_PIPELINE, ZEUS_WGPU_EVENT_DEVICE_LOST
 };
 
 #include <pthread.h>
@@ -86,6 +81,11 @@ static void fire(const struct pending *p) {
         case POP_SCOPE: ((WGPUPopErrorScopeCallback)p->callback)(p->status, (WGPUErrorType)p->value, message, p->userdata1, p->userdata2); break;
         case RENDER_PIPELINE: ((WGPUCreateRenderPipelineAsyncCallback)p->callback)(p->status, (WGPURenderPipeline)(uintptr_t)p->value, message, p->userdata1, p->userdata2); break;
         case COMPUTE_PIPELINE: ((WGPUCreateComputePipelineAsyncCallback)p->callback)(p->status, (WGPUComputePipeline)(uintptr_t)p->value, message, p->userdata1, p->userdata2); break;
+        case LOST: {
+            WGPUDevice device = (WGPUDevice)(uintptr_t)p->value;
+            ((WGPUDeviceLostCallback)p->callback)(&device, p->status, message, p->userdata1, p->userdata2);
+            break;
+        }
         case COMPILATION: {
             const WGPUCompilationInfo none = WGPU_COMPILATION_INFO_INIT;
             ((WGPUCompilationInfoCallback)p->callback)(p->status, &none, p->userdata1, p->userdata2);
@@ -107,12 +107,13 @@ static int take(struct pending *p, int waited, struct pending *out) {
 
 /* A future whose answer is known as it is made. */
 static WGPUFuture finished(uint32_t kind, uint32_t mode, void *callback, void *userdata1, void *userdata2, uint32_t status, uint64_t value, const char *message, uint32_t length) {
-    struct pending now;
     lock();
     const uint64_t future = 1ull << 63 | next_future++;
     struct pending *p = pending_new(future, kind, mode, callback, userdata1, userdata2);
     if (!p) {
         unlock();
+        if (kind == ADAPTER && value) wgpuAdapterRelease((WGPUAdapter)(uintptr_t)value);
+        if (kind == DEVICE && value) wgpuDeviceRelease((WGPUDevice)(uintptr_t)value);
         return (WGPUFuture){ 0 };
     }
     p->done = 1;
@@ -122,9 +123,7 @@ static WGPUFuture finished(uint32_t kind, uint32_t mode, void *callback, void *u
         memcpy(p->message, message, length);
         p->length = length;
     }
-    const int go = mode == WGPUCallbackMode_AllowSpontaneous && take(p, 0, &now);
     unlock();
-    if (go) fire(&now);
     return (WGPUFuture){ future };
 }
 
@@ -134,6 +133,8 @@ static WGPUFuture finished(uint32_t kind, uint32_t mode, void *callback, void *u
 static struct {
     WGPUDevice device;
     WGPUUncapturedErrorCallbackInfo errors;
+    uint64_t loss;
+    WGPUDeviceLostReason reason;
 } devices[DEVICES];
 
 /* An event record (zeus_gpu::zeus::EVENT_BYTES). */
@@ -169,10 +170,18 @@ static uint32_t pull(int wait) {
             continue;
         }
         lock();
-        struct pending *p = pending_find(e->future);
+        uint64_t id = e->future;
+        if (e->kind == ZEUS_WGPU_EVENT_DEVICE_LOST)
+            for (int d = 0; d < DEVICES; d++)
+                if ((uintptr_t)devices[d].device == e->device) {
+                    id = devices[d].loss;
+                    devices[d].reason = e->status;
+                }
+        struct pending *p = pending_find(id);
         if (p) {
             p->done = 1;
             p->status = e->status;
+            if (e->kind == ZEUS_WGPU_EVENT_PIPELINE) p->value = e->device;
             if (length && (p->message = malloc(length))) {
                 memcpy(p->message, e->message, length);
                 p->length = length;
@@ -184,21 +193,31 @@ static uint32_t pull(int wait) {
     return n;
 }
 
+int __web_gpu_active(void) {
+    lock();
+    int active=0;
+    for (int i=0;i<PENDING;i++)
+        if (pending[i].future && (pending[i].kind!=LOST || pending[i].done) && pending[i].mode!=WGPUCallbackMode_WaitAnyOnly) { active=1; break; }
+    unlock();
+    return active;
+}
+void __web_gpu_events(void) { wgpuInstanceProcessEvents(NULL); }
 void wgpuInstanceProcessEvents(WGPUInstance instance) {
     (void)instance;
-    while (pull(0) == 4) {}
+    for (int n=0;n<PENDING/4 && pull(0)==4;n++) {}
+    struct pending batch[PENDING];
+    unsigned count=0;
     for (int i = 0; i < PENDING; i++) {
-        struct pending now;
         lock();
-        const int go = take(&pending[i], 0, &now);
+        count += take(&pending[i],0,&batch[count]);
         unlock();
-        if (go) fire(&now);
     }
+    for (unsigned i=0;i<count;i++) fire(&batch[i]);
 }
 
 WGPUWaitStatus wgpuInstanceWaitAny(WGPUInstance instance, size_t futureCount, WGPUFutureWaitInfo *futures, uint64_t timeoutNS) {
     (void)instance;
-    const uint64_t until = (uint64_t)(performanceNow() * 1000) + timeoutNS / 1000;
+    const double start = performanceNow();
     for (;;) {
         pull(0);
         int any = 0;
@@ -215,9 +234,8 @@ WGPUWaitStatus wgpuInstanceWaitAny(WGPUInstance instance, size_t futureCount, WG
             any |= gone || go;
         }
         if (any || !futureCount) return WGPUWaitStatus_Success;
-        if (!timeoutNS || (uint64_t)(performanceNow() * 1000) >= until) return WGPUWaitStatus_TimedOut;
-        /* Let the GPU's work in hand finish. */
-        pull(1);
+        if (!timeoutNS || (performanceNow()-start)*1000000.0 >= (double)timeoutNS) return WGPUWaitStatus_TimedOut;
+        __wgpu_call(ZEUS_WGPU_EVENTS,(uint64_t[]){0,0,2},3);
     }
 }
 
@@ -233,15 +251,27 @@ WGPUFuture wgpuAdapterRequestDevice(WGPUAdapter adapter, WGPUDeviceDescriptor co
     uint64_t a[] = { (uintptr_t)adapter, (uintptr_t)descriptor };
     const uint64_t device = __wgpu_call(ZEUS_WGPU_REQUEST_DEVICE, a, 2);
     static const char none[] = "the adapter gave no device";
-    if (device && descriptor) {
+    WGPUDeviceLostCallbackInfo lost = WGPU_DEVICE_LOST_CALLBACK_INFO_INIT;
+    if (descriptor) lost = descriptor->deviceLostCallbackInfo;
+    if (device) {
         lock();
-        for (int d = 0; d < DEVICES; d++)
-            if (!devices[d].device) {
+        for (int d = 0; d < DEVICES; d++) {
+            if (devices[d].device) continue;
+            uint64_t id = 1ull << 63 | next_future++;
+            struct pending *p = pending_new(id, LOST, lost.callback ? lost.mode : WGPUCallbackMode_WaitAnyOnly,
+                                            lost.callback, lost.userdata1, lost.userdata2);
+            if (p) {
+                p->value = device;
                 devices[d].device = (WGPUDevice)(uintptr_t)device;
-                devices[d].errors = descriptor->uncapturedErrorCallbackInfo;
-                break;
+                devices[d].loss = id;
+                if (descriptor) devices[d].errors = descriptor->uncapturedErrorCallbackInfo;
             }
+            break;
+        }
         unlock();
+    } else if (lost.callback) {
+        finished(LOST, lost.mode, lost.callback, lost.userdata1, lost.userdata2,
+                 WGPUDeviceLostReason_FailedCreation, 0, none, sizeof none - 1);
     }
     return finished(DEVICE, callbackInfo.mode, callbackInfo.callback, callbackInfo.userdata1, callbackInfo.userdata2,
                     device ? WGPURequestDeviceStatus_Success : WGPURequestDeviceStatus_Error, device, none, device ? 0 : sizeof none - 1);
@@ -253,31 +283,43 @@ void wgpuDeviceRelease(WGPUDevice device) {
     if (__wgpu_call(WGPU_CALL_DEVICE_RELEASE, a, 1)) {
         lock();
         for (int d = 0; d < DEVICES; d++)
-            if (devices[d].device == device) devices[d].device = 0;
-        for (int i = 0; i < PENDING; i++)
-            if (pending[i].kind == LOST && pending[i].value == (uintptr_t)device) pending[i].future = 0;
+            if (devices[d].device == device) {
+                struct pending *p = pending_find(devices[d].loss);
+                if (p) {
+                    p->value = 0;
+                    if (!p->done) p->status = WGPUDeviceLostReason_Destroyed;
+                    p->done = 1;
+                    if (!p->callback) p->future = 0;
+                }
+                memset(&devices[d], 0, sizeof devices[d]);
+            }
         unlock();
     }
 }
 
 /* A future the device will finish with an event. */
-static WGPUFuture later(uint32_t kind, uint64_t future, uint32_t mode, void *callback, void *userdata1, void *userdata2) {
+static WGPUFuture later(uint32_t kind, uint32_t operation, uint64_t *words, uint32_t count,
+                        uint32_t mode, void *callback, void *userdata1, void *userdata2) {
+    /* Reserve before submission. Another thread may pull a completion as
+       soon as the host returns, but cannot dispatch it until registration. */
     lock();
-    struct pending *p = future ? pending_new(future, kind, mode, callback, userdata1, userdata2) : 0;
+    struct pending *p = pending_new(UINT64_MAX, kind, mode, callback, userdata1, userdata2);
+    uint64_t future = p ? __wgpu_call(operation, words, count) : 0;
+    if (p) p->future = future;
     unlock();
-    return (WGPUFuture){ p ? future : 0 };
+    return (WGPUFuture){ future };
 }
 
 WGPUFuture wgpuBufferMapAsync(WGPUBuffer buffer, WGPUMapMode mode, size_t offset, size_t size, WGPUBufferMapCallbackInfo callbackInfo) {
     /* The device's "the rest of the buffer" is all 64 bits, whatever a
      * size_t's size. */
     uint64_t a[] = { (uintptr_t)buffer, mode, offset, size == WGPU_WHOLE_MAP_SIZE ? UINT64_MAX : size };
-    return later(MAPPED, __wgpu_call(ZEUS_WGPU_MAP_ASYNC, a, 4), callbackInfo.mode, callbackInfo.callback, callbackInfo.userdata1, callbackInfo.userdata2);
+    return later(MAPPED, ZEUS_WGPU_MAP_ASYNC, a, 4, callbackInfo.mode, callbackInfo.callback, callbackInfo.userdata1, callbackInfo.userdata2);
 }
 
 WGPUFuture wgpuQueueOnSubmittedWorkDone(WGPUQueue queue, WGPUQueueWorkDoneCallbackInfo callbackInfo) {
     uint64_t a[] = { (uintptr_t)queue };
-    return later(WORK_DONE, __wgpu_call(ZEUS_WGPU_WORK_DONE, a, 1), callbackInfo.mode, callbackInfo.callback, callbackInfo.userdata1, callbackInfo.userdata2);
+    return later(WORK_DONE, ZEUS_WGPU_WORK_DONE, a, 1, callbackInfo.mode, callbackInfo.callback, callbackInfo.userdata1, callbackInfo.userdata2);
 }
 
 WGPUFuture wgpuDevicePopErrorScope(WGPUDevice device, WGPUPopErrorScopeCallbackInfo callbackInfo) {
@@ -293,18 +335,14 @@ WGPUFuture wgpuDevicePopErrorScope(WGPUDevice device, WGPUPopErrorScopeCallbackI
     return f;
 }
 
-/* Pipelines are made when asked for: the console makes them before the
- * program starts, so there is nothing to wait for. */
-WGPUFuture wgpuDeviceCreateRenderPipelineAsync(WGPUDevice device, WGPURenderPipelineDescriptor const *descriptor, WGPUCreateRenderPipelineAsyncCallbackInfo callbackInfo) {
-    const WGPURenderPipeline p = wgpuDeviceCreateRenderPipeline(device, descriptor);
-    return finished(RENDER_PIPELINE, callbackInfo.mode, callbackInfo.callback, callbackInfo.userdata1, callbackInfo.userdata2,
-                    p ? WGPUCreatePipelineAsyncStatus_Success : WGPUCreatePipelineAsyncStatus_ValidationError, (uintptr_t)p, 0, 0);
+WGPUFuture wgpuDeviceCreateRenderPipelineAsync(WGPUDevice device, WGPURenderPipelineDescriptor const *descriptor, WGPUCreateRenderPipelineAsyncCallbackInfo info) {
+    uint64_t words[]={(uintptr_t)device,(uintptr_t)descriptor};
+    return later(RENDER_PIPELINE, ZEUS_WGPU_RENDER_ASYNC,words,2,info.mode,info.callback,info.userdata1,info.userdata2);
 }
 
-WGPUFuture wgpuDeviceCreateComputePipelineAsync(WGPUDevice device, WGPUComputePipelineDescriptor const *descriptor, WGPUCreateComputePipelineAsyncCallbackInfo callbackInfo) {
-    const WGPUComputePipeline p = wgpuDeviceCreateComputePipeline(device, descriptor);
-    return finished(COMPUTE_PIPELINE, callbackInfo.mode, callbackInfo.callback, callbackInfo.userdata1, callbackInfo.userdata2,
-                    p ? WGPUCreatePipelineAsyncStatus_Success : WGPUCreatePipelineAsyncStatus_ValidationError, (uintptr_t)p, 0, 0);
+WGPUFuture wgpuDeviceCreateComputePipelineAsync(WGPUDevice device, WGPUComputePipelineDescriptor const *descriptor, WGPUCreateComputePipelineAsyncCallbackInfo info) {
+    uint64_t words[]={(uintptr_t)device,(uintptr_t)descriptor};
+    return later(COMPUTE_PIPELINE, ZEUS_WGPU_COMPUTE_ASYNC,words,2,info.mode,info.callback,info.userdata1,info.userdata2);
 }
 
 /* A module's messages are the console's to show when the cartridge is
@@ -315,21 +353,35 @@ WGPUFuture wgpuShaderModuleGetCompilationInfo(WGPUShaderModule shaderModule, WGP
                     WGPUCompilationInfoRequestStatus_Success, 0, 0, 0);
 }
 
+static bool poll_loss(WebPromise p) {
+    WGPUDeviceLostReason reason = WGPUDeviceLostReason_Destroyed;
+    lock();
+    for (int i = 0; i < DEVICES; i++)
+        if (devices[i].loss == p->id) reason = devices[i].reason;
+    unlock();
+    if (!reason) return false;
+    __web_resolve(p, WEB_OK, reason, NULL);
+    return true;
+}
+WebPromise webDeviceLost(WGPUDevice device) {
+    WGPUFuture future = wgpuDeviceGetLostFuture(device);
+    if (!future.id) return __web_rejected(WEB_INVALID);
+    WebPromise p = __web_new(poll_loss);
+    if (p) {
+        p->id = future.id;
+        p->passive = true;
+    }
+    return p;
+}
+
 /* One loss event per live device, even if the game checks it every frame. */
 WGPUFuture wgpuDeviceGetLostFuture(WGPUDevice device) {
+    WGPUFuture result = { 0 };
     lock();
-    for (int i = 0; i < PENDING; i++) {
-        if (pending[i].future && pending[i].kind == LOST && pending[i].value == (uintptr_t)device) {
-            WGPUFuture existing = { pending[i].future };
-            unlock();
-            return existing;
-        }
-    }
-    const uint64_t future = 1ull << 63 | next_future++;
-    struct pending *p = pending_new(future, LOST, WGPUCallbackMode_WaitAnyOnly, 0, 0, 0);
-    if (p) p->value = (uintptr_t)device;
+    for (int d = 0; d < DEVICES; d++)
+        if (devices[d].device == device) result.id = devices[d].loss;
     unlock();
-    return (WGPUFuture){ p ? future : 0 };
+    return result;
 }
 
 /* ---- Mapped memory ---- */

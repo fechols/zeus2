@@ -281,7 +281,7 @@ mod tests {
     fn program_contract() {
         let check = |body: &str| program(&wat::parse_str(format!(r#"(module {body} (func (export "main")))"#)).unwrap());
         assert!(check(r#"(import "env" "memory" (memory i64 1 10 shared))"#).is_err());
-        assert!(check(r#"(import "web" "asset" (func (param i32 i32 i64 i32 i32) (result i64))) (memory 1)"#).is_ok());
+        assert!(check(r#"(import "web.v2" "operation" (func (param i32 i32 i32 i32 i64 i64) (result i64))) (memory 1)"#).is_ok());
         for body in ["(memory 1)", r#"(import "env" "memory" (memory 1 10 shared))"#] {
             assert!(check(body).is_ok());
         }

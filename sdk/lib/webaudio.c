@@ -8,93 +8,44 @@
 #include <webaudio.h>
 #include "webaudio_calls.h"
 
-/* ---- decodeAudioData -------------------------------------------------- */
-struct WADecodePromiseImpl {
-    WADecodePromise next;
-    uint64_t id;
-    WADecodeSuccessCallback success;
-    WADecodeErrorCallback error;
-    void *userdata;
-    unsigned references;
-    WADecodePromiseState state;
-    WAAudioBuffer buffer;
-    const char *reason;
-};
-
-extern _Thread_local void (*__wa_dispatch)(void);
-static _Thread_local WADecodePromise first, last;
-static _Thread_local bool dispatching;
-
-static void enqueue(WADecodePromise p) {
-    if (last) last->next = p;
-    else first = p;
-    last = p;
-    p->next = NULL;
-    __wa_dispatch = waProcessEvents;
+#include "promise.h"
+WebPromise waAudioContextClose(WAAudioContext c) {
+    return __web_submit(40, (uintptr_t)c, NULL, 0, 0);
 }
-
-WADecodePromise waBaseAudioContextDecodeAudioDataAsync(WAAudioContext context, const void *audioData,
-        size_t byteLength, WADecodeSuccessCallback successCallback, WADecodeErrorCallback errorCallback, void *userdata) {
-    WADecodePromise p = calloc(1, sizeof *p);
-    if (!p) return NULL;
-    const uint64_t a[] = { (uintptr_t)context, (uintptr_t)audioData, byteLength };
-    p->id = __audio_call(WA_CALL_BASE_AUDIO_CONTEXT_DECODE_AUDIO_DATA_ASYNC, a, 3);
-    p->success = successCallback;
-    p->error = errorCallback;
-    p->userdata = userdata;
-    p->references = 2; /* caller and event loop */
-    enqueue(p);
+WebPromise waAudioContextSuspend(WAAudioContext c) {
+    return __web_submit(41, (uintptr_t)c, NULL, 0, 0);
+}
+WebPromise waAudioContextResume(WAAudioContext c) {
+    return __web_submit(42, (uintptr_t)c, NULL, 0, 0);
+}
+static void dropAudio(uintptr_t b) {
+    waRelease((void *)b);
+}
+static bool decodePoll(WebPromise p) {
+    uint64_t v = p->id ? __audio_call(WA_CALL_DECODE_RESULT, &p->id, 1) : 3;
+    if (v == 1)
+        return false;
+    if (v > 3)
+        __web_resolve(p, WEB_OK, v, dropAudio);
+    else
+        __web_resolve(p, v == 2 ? WEB_ENCODING : v == 3 ? WEB_QUOTA : WEB_ABORTED, 0, NULL);
+    return true;
+}
+WebPromise waBaseAudioContextDecodeAudioData(WAAudioContext c, WebBuffer data) {
+    WebPromise p = __web_new(decodePoll);
+    uint64_t a[] = {(uintptr_t)c, data};
+    if (p)
+        p->id = __audio_call(WA_CALL_BASE_AUDIO_CONTEXT_DECODE_AUDIO_DATA_ASYNC, a, 2);
     return p;
 }
-
-WADecodePromiseState waDecodePromiseGetState(WADecodePromise p) { return p->state; }
-const char *waDecodePromiseGetError(WADecodePromise p) { return p->reason; }
-WAAudioBuffer waDecodePromiseTakeBuffer(WADecodePromise p) {
-    WAAudioBuffer buffer = p->buffer;
-    p->buffer = NULL;
-    return buffer;
-}
-void waDecodePromiseRelease(WADecodePromise p) {
-    if (p && !--p->references) {
-        if (p->buffer) waRelease(p->buffer);
-        free(p);
-    }
-}
-
-void waProcessEvents(void) {
-    if (dispatching) return;
-    dispatching = true;
-    /* New submissions, including from a callback, wait for the next turn. */
-    WADecodePromise pending = first;
-    first = last = NULL;
-    __wa_dispatch = NULL;
-    while (pending) {
-        WADecodePromise p = pending;
-        pending = p->next;
-        uint64_t result = p->id ? __audio_call(WA_CALL_DECODE_RESULT, &p->id, 1) : 3;
-        /* See audio/src/worker.rs. Valid buffer handles have a generation. */
-        if (result == 1) {
-            enqueue(p);
-            continue;
-        }
-        if (result <= 3) {
-            p->state = WADecodePromise_Rejected;
-            p->reason = result == 2 ? "EncodingError" : result == 3 ? "QuotaExceededError" : "AbortError";
-            if (p->error) p->error(p->reason, p->userdata);
-        } else {
-            p->state = WADecodePromise_Fulfilled;
-            p->buffer = (WAAudioBuffer)(uintptr_t)result;
-            if (p->success) p->success(waDecodePromiseTakeBuffer(p), p->userdata);
-        }
-        waDecodePromiseRelease(p);
-    }
-    dispatching = false;
+WAAudioBuffer webPromiseTakeAudioBuffer(WebPromise p) {
+    return (WAAudioBuffer)__web_take(p, dropAudio);
 }
 
 /* ---- onended: events, between two frames ------------------------------- */
 enum { EVENTS = 8 };
-static void events(double milliseconds) {
-    (void)milliseconds;
+extern void (*__wa_dispatch)(void);
+static void events(void) {
     uint64_t event[EVENTS][2], count;
     do {
         const uint64_t a[] = { (uint64_t)(uintptr_t)event, EVENTS };
@@ -102,14 +53,12 @@ static void events(double milliseconds) {
         for (uint64_t i = 0; i < count && i < EVENTS; i++)
             ((WAEventHandler)(uintptr_t)event[i][0])((void *)(uintptr_t)event[i][1]);
     } while (count == EVENTS);
-    requestAnimationFrame(events);
 }
 
 void waAudioScheduledSourceNodeSetOnEnded(WAAudioNode node, WAEventHandler onended, void *userdata) {
-    static bool asked;
     const uint64_t a[] = { (uint64_t)(uintptr_t)node, (uint64_t)(uintptr_t)onended, (uint64_t)(uintptr_t)userdata };
     __audio_call(WA_CALL_AUDIO_SCHEDULED_SOURCE_NODE_SET_ON_ENDED, a, 3);
-    if (onended && !__atomic_exchange_n(&asked, true, __ATOMIC_RELAXED)) requestAnimationFrame(events);
+    if (onended) __wa_dispatch = events;
 }
 
 /* ---- AudioWorkletNode: the processor's thread -------------------------- */
@@ -118,6 +67,7 @@ struct worklet {
     WAAudioNode node;
     WAAudioWorkletProcessCallback process;
     void *userdata;
+    void (*destroy)(void *);
     size_t inputs, outputs; /* floats of each in a quantum */
     float samples[];        /* the inputs, then the outputs */
 };
@@ -135,24 +85,30 @@ static void *worklet_main(void *arg) {
         scope.currentTime = (double)scope.currentFrame / scope.sampleRate;
         memset(outputs, 0, w->outputs * sizeof(float));
     } while (w->process(w->samples, outputs, &scope, w->userdata));
+    if (w->destroy) w->destroy(w->userdata);
     free(w);
     return NULL;
 }
 
 WAAudioNode waAudioWorkletNodeCreate(WAAudioContext context, const WAAudioWorkletNodeOptions *options,
                                      WAAudioWorkletProcessCallback process, void *userdata) {
+    return waAudioWorkletNodeCreateOwned(context, options, process, userdata, NULL);
+}
+WAAudioNode waAudioWorkletNodeCreateOwned(WAAudioContext context, const WAAudioWorkletNodeOptions *options,
+    WAAudioWorkletProcessCallback process, void *userdata, void (*destroy)(void *)) {
+    if (!process) return NULL;
     const WAAudioWorkletNodeOptions o = options ? *options : (WAAudioWorkletNodeOptions){ 1, 1, 2, 2 };
     const uint64_t a[] = { (uint64_t)(uintptr_t)context, o.numberOfInputs, o.numberOfOutputs, o.channelCount,
                            o.outputChannelCount };
     const WAAudioNode node = (WAAudioNode)(uintptr_t)__audio_call(WA_CALL_AUDIO_WORKLET_NODE_CREATE, a, 5);
-    if (!node || !process) return node;
+    if (!node) return NULL;
     /* The console has checked the counts: neither product is above 32. */
     const size_t inputs = (size_t)o.numberOfInputs * o.channelCount * QUANTUM;
     const size_t outputs = (size_t)o.numberOfOutputs * o.outputChannelCount * QUANTUM;
     struct worklet *w = calloc(1, sizeof *w + (inputs + outputs) * sizeof(float));
     pthread_t thread;
     if (w) {
-        *w = (struct worklet){ node, process, userdata, inputs, outputs };
+        *w = (struct worklet){ node, process, userdata, destroy, inputs, outputs };
         if (pthread_create(&thread, NULL, worklet_main, w) == 0) {
             pthread_detach(thread);
             return node;

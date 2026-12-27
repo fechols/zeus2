@@ -1,3 +1,4 @@
+static void request_device(void);
 /* Play a cartridge WebM on a texture. Space or the bottom button pauses.
  * Left and right seek by one second. One frame handle per pending picture. */
 #include <av1.h>
@@ -15,13 +16,20 @@ static WGPUQueue queue;
 static WGPURenderPipeline pipeline;
 static WGPUBindGroup group;
 
+#include "../load.h"
 static void on_adapter(WGPURequestAdapterStatus status, WGPUAdapter a, WGPUStringView message, void *u1, void *u2) {
     (void)status, (void)message, (void)u1, (void)u2;
     adapter = a;
+
+    if (!adapter) { webReady(1); return; }
+    request_device();
 }
 static void on_device(WGPURequestDeviceStatus status, WGPUDevice d, WGPUStringView message, void *u1, void *u2) {
     (void)status, (void)message, (void)u1, (void)u2;
     device = d;
+
+    if (!device) { webReady(1); return; }
+    ready_part();
 }
 static void on_error(WGPUDevice const *d, WGPUErrorType type, WGPUStringView message, void *u1, void *u2) {
     (void)d, (void)type, (void)u1, (void)u2;
@@ -29,7 +37,7 @@ static void on_error(WGPUDevice const *d, WGPUErrorType type, WGPUStringView mes
     exit(1);
 }
 static void *fetch(const char *url, size_t *size) {
-    void *data = fetchArrayBuffer(url, size);
+    void *data = take_asset(url, size);
     if (!data) {
         fprintf(stderr, "%s: not in the cartridge\n", url);
         exit(1);
@@ -71,11 +79,48 @@ static void error(WCStatus status, void *user) {
     (void)user;
     check(status);
 }
-static void flushed(WCStatus status, void *user) {
+static bool busy, reposition, uploading;
+static int64_t requested;
+static void then(WebPromise p, WebCallback callback) {
+    if (!webPromiseThen(p, callback, NULL)) exit(1);
+    webPromiseRelease(p);
+}
+static void opened(WebPromise p, void *user) {
     (void)user;
-    if (status == WC_ABORTED) return;
-    check(status);
-    ended = true;
+    check(av1Status(p));
+    movie = av1TakeReader(p, &video);
+    if (!movie) exit(1);
+    ready_part();
+}
+static void flushed(WebPromise p, void *user) {
+    (void)user;
+    if (webPromiseGetError(p) == WEB_ABORTED) return;
+    if (webPromiseGetError(p)) exit(1);
+    if (flushing) ended = true;
+}
+static void read_chunk(WebPromise p, void *user) {
+    (void)user;
+    busy = false;
+    if (reposition) return;
+    check(av1Status(p));
+    held = av1GetChunk(p, &chunk);
+    if (!held) {
+        flushing = true;
+        then(wcVideoDecoderFlush(decoder), flushed);
+    }
+}
+static void seeked(WebPromise p, void *user) {
+    (void)user;
+    busy = false;
+    if (reposition) return;
+    check(av1Status(p));
+    playhead = (int64_t)webPromiseGetNumber(p);
+    check(wcVideoDecoderConfigure(decoder, &video));
+}
+static void uploaded(WebPromise p, void *user) {
+    (void)user;
+    if (webPromiseGetError(p)) exit(1);
+    uploading = false;
 }
 static void output(WCVideoFrame frame, void *user) {
     (void)user;
@@ -91,8 +136,8 @@ static void seek(int64_t target) {
     while (ready) wcVideoFrameClose(pictures[--ready].frame);
     submitted = 0;
     held = flushing = ended = false;
-    check(av1Seek(movie, target, &playhead));
-    check(wcVideoDecoderConfigure(decoder, &video));
+    requested = target;
+    reposition = true;
     seeking = true;
 }
 static void key(const Event *e) {
@@ -119,25 +164,29 @@ static void playback(double ms) {
     last = ms;
     if (paused && !seeking) return;
 
-    while (ready && pictures[0].time <= playhead) {
+    if (reposition) {
+        if (!busy) {
+            busy = true;
+            reposition = false;
+            then(av1Seek(movie, requested), seeked);
+        }
+        return;
+    }
+    if (!uploading && ready && pictures[0].time <= playhead) {
         WGPUTexelCopyTextureInfo to = WGPU_TEXEL_COPY_TEXTURE_INFO_INIT;
         to.texture = texture;
-        check(wcVideoFrameCopyToTexture(pictures[0].frame, queue, &to));
+        uploading = true;
+        then(wcVideoFrameCopyToTexture(pictures[0].frame, queue, &to), uploaded);
         wcVideoFrameClose(pictures[0].frame);
         memmove(pictures, pictures + 1, --ready * sizeof(*pictures));
         seeking = false;
     }
-    if (!ready && ended) seek(0);
-    while (!flushing && ready + submitted < 6) {
+    if (!ready && ended) { seek(0); return; }
+    while (!busy && !flushing && ready + submitted < 6) {
         if (!held) {
-            int result = av1Read(movie, &chunk);
-            if (result < 0) check(-result);
-            if (!result) {
-                check(wcVideoDecoderFlush(decoder, flushed, NULL));
-                flushing = true;
-                break;
-            }
-            held = true;
+            busy = true;
+            then(av1Read(movie), read_chunk);
+            break;
         }
         WCStatus status = wcVideoDecoderDecode(decoder, &chunk);
         if (status == WC_BUSY) break;
@@ -148,7 +197,6 @@ static void playback(double ms) {
 }
 
 static WGPUTextureView picture(void) {
-    check(av1Open("clip.webm", &movie, &video));
     WCVideoDecoderInit init = {.output = output, .error = error};
     decoder = wcVideoDecoderCreate(&init);
     if (!decoder) check(WC_QUOTA_EXCEEDED);
@@ -191,18 +239,27 @@ static void frame(double ms) {
     requestAnimationFrame(frame);
 }
 
-int main(void) {
-    WGPUInstance instance = wgpuCreateInstance(NULL);
+static WGPUInstance instance;
+void webStartup(void) {
+    outstanding=2; /* the device and the movie */
+    then(av1Open("clip.webm"), opened);
+    preload("quad.frag.spv");
+    preload("quad.vert.spv");
+    instance = wgpuCreateInstance(NULL);
     WGPURequestAdapterCallbackInfo adapter_info = WGPU_REQUEST_ADAPTER_CALLBACK_INFO_INIT;
     adapter_info.mode = WGPUCallbackMode_AllowSpontaneous;
     adapter_info.callback = on_adapter;
     wgpuInstanceRequestAdapter(instance, NULL, adapter_info);
+}
+static void request_device(void) {
     WGPUDeviceDescriptor device_desc = WGPU_DEVICE_DESCRIPTOR_INIT;
     device_desc.uncapturedErrorCallbackInfo.callback = on_error;
     WGPURequestDeviceCallbackInfo device_info = WGPU_REQUEST_DEVICE_CALLBACK_INFO_INIT;
     device_info.mode = WGPUCallbackMode_AllowSpontaneous;
     device_info.callback = on_device;
     wgpuAdapterRequestDevice(adapter, &device_desc, device_info);
+}
+static int setup(void) {
     if (!device) return 1;
     queue = wgpuDeviceGetQueue(device);
 
@@ -224,7 +281,10 @@ int main(void) {
     WGPURenderPipelineDescriptor pipeline_desc = WGPU_RENDER_PIPELINE_DESCRIPTOR_INIT;
     pipeline_desc.vertex.module = shader("quad.vert.spv");
     pipeline_desc.fragment = &fragment;
-    pipeline = wgpuDeviceCreateRenderPipeline(device, &pipeline_desc);
+    compile_pipeline(device, &pipeline_desc, &pipeline);
+    return 0;
+}
+static int finish_setup(void) {
 
     WGPUSamplerDescriptor sampler_desc = WGPU_SAMPLER_DESCRIPTOR_INIT;
     sampler_desc.magFilter = WGPUFilterMode_Linear;
@@ -242,5 +302,9 @@ int main(void) {
     group = wgpuDeviceCreateBindGroup(device, &group_desc);
 
     requestAnimationFrame(frame);
+    return 0;
+}
+
+int main(void) {
     return 0;
 }
