@@ -18,7 +18,7 @@ use std::{
 };
 use zeus_runtime::ipc::{Frame, INPUT_HZ, InputTick};
 
-const USAGE: &str = "usage: zeus2 [game.zcart] [--games DIR]... [--data DIR]
+const USAGE: &str = "usage: zeus2 [game.zcart] [--games DIR]... [--data DIR] [--software-gpu]
        zeus2 --version | --help | --license
        zeus2 <game.zcart> [--watch] [--fullscreen] [--copy] [--seconds N] [--report FILE.json]
        zeus2 <game.zcart> [--watch | --headless] --data DIR --dev-saves
@@ -47,6 +47,7 @@ struct Options {
     input: Option<String>,
     games: Vec<PathBuf>,
     shell_script: Option<String>,
+    software_gpu: bool,
 }
 fn options() -> Result<Options> {
     let mut o = Options { frames: 60, ..Default::default() };
@@ -71,6 +72,7 @@ fn options() -> Result<Options> {
             Some("--input") => o.input = Some(value()?.to_str().context(USAGE)?.into()),
             Some("--fullscreen") => o.fullscreen = true,
             Some("--copy") => o.copy = true,
+            Some("--software-gpu") => o.software_gpu = true,
             Some("--watch") => o.watch = true,
             Some("--dev-saves") => o.dev_saves = true,
             Some("--fixed-step") => o.fixed_step = Some(value()?.to_str().context(USAGE)?.parse()?),
@@ -88,6 +90,8 @@ fn options() -> Result<Options> {
             _ => o.cart = Some(arg.into()),
         }
     }
+    // (Also by the environment, for the scripts that run on a machine with no GPU.)
+    o.software_gpu |= std::env::var_os("ZEUS_SOFTWARE_GPU").is_some_and(|v| v == "1");
     ensure!(o.ranks.is_none_or(|n| o.headless && (1..=64).contains(&n)), "--ranks requires --headless and 1 to 64");
     ensure!(o.frames > 0, "--frames must be positive");
     ensure!(o.seconds.is_none_or(|s| s > 0. && Duration::try_from_secs_f64(s).is_ok()), "--seconds must be positive and finite");
@@ -202,7 +206,7 @@ fn execute(opts: Options, report: &mut serde_json::Value) -> Result<()> {
     if opts.headless {
         return headless(opts, root, settings, report);
     }
-    let bench = shell::Bench { copy: opts.copy, fullscreen: opts.fullscreen, seconds: opts.seconds, collect: opts.report.is_some(), watch: opts.watch, dev_saves: opts.dev_saves };
+    let bench = shell::Bench { copy: opts.copy, fullscreen: opts.fullscreen, seconds: opts.seconds, collect: opts.report.is_some(), watch: opts.watch, dev_saves: opts.dev_saves, software_gpu: opts.software_gpu };
     shell::run(opts.cart, opts.games, opts.shell_script, root, settings, bench, report)
 }
 /// Another Zeus 2 has this library open.
@@ -301,6 +305,7 @@ fn headless(opts: Options, root: PathBuf, mut settings: library::Settings, repor
     let mut launch = settings.launch_options();
     launch.ranks = opts.ranks.unwrap_or(64);
     launch.record_pipelines = opts.record_pipelines.is_some();
+    launch.software_gpu = opts.software_gpu;
     if opts.test_input {
         // The scripted keyboard is French: its Q key types "a".
         launch.layout = vec![(20, 'a')]

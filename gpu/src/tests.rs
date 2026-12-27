@@ -59,7 +59,7 @@ impl Memory for Ram {
 
 /// An engine with an instance and a device; None on a host with no GPU.
 fn engine(ram: &Ram) -> Option<(Engine, u64, u64)> {
-    let mut e = Engine::new().ok()?;
+    let mut e = Engine::new(true).ok()?;
     for shader in [vertex_shader(), fragment_shader(Fragment::Colour), compute_shader()] {
         e.prepare_shader(&words_bytes(&shader)).unwrap();
     }
@@ -242,6 +242,46 @@ fn shadow_shader() -> Vec<u32> {
     module(&[head, types(), globals, code].concat())
 }
 
+/// A fragment shader that gives a texture of three dimensions, at binding 0
+/// of group 0, to a function of its own.
+fn passed_texture_shader() -> Vec<u32> {
+    let (colour, image_type, p_image, texture, p_out, helper_type, helper, parameter, helper_label, one, white) = (10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20);
+    let head = vec![named(15, &[4, MAIN], "main", &[colour, texture]), op(16, &[MAIN, 7]), op(71, &[colour, 30, 0]), op(71, &[texture, 34, 0]), op(71, &[texture, 33, 0])];
+    let globals = vec![
+        op(25, &[image_type, FLOAT, 2, 0, 0, 0, 1, 0]),
+        op(32, &[p_image, 0, image_type]),
+        op(32, &[p_out, 3, V4]),
+        op(33, &[helper_type, VOID, p_image]),
+        op(59, &[p_image, texture, 0]),
+        op(59, &[p_out, colour, 3]),
+        op(43, &[FLOAT, one, 1f32.to_bits()]),
+        op(44, &[V4, white, one, one, one, one]),
+    ];
+    let code = [
+        body(vec![op(57, &[VOID, 30, helper, texture]), op(62, &[colour, white])]),
+        vec![op(54, &[VOID, helper, 0, helper_type]), op(55, &[p_image, parameter]), op(248, &[helper_label]), op(253, &[]), op(56, &[])],
+    ]
+    .concat();
+    module(&[head, types(), globals, code].concat())
+}
+
+/// A fragment shader whose colour is a vec4 of immediates (a push constant block).
+fn immediates_shader() -> Vec<u32> {
+    let (colour, block_type, block, p_block, p_member, p_out, zero) = (10, 11, 12, 13, 14, 15, 16);
+    let head = vec![named(15, &[4, MAIN], "main", &[colour, block]), op(16, &[MAIN, 7]), op(71, &[colour, 30, 0]), op(71, &[block_type, 2]), op(72, &[block_type, 0, 35, 0])];
+    let globals = vec![
+        op(30, &[block_type, V4]),
+        op(32, &[p_block, 9, block_type]),
+        op(59, &[p_block, block, 9]),
+        op(43, &[INT, zero, 0]),
+        op(32, &[p_member, 9, V4]),
+        op(32, &[p_out, 3, V4]),
+        op(59, &[p_out, colour, 3]),
+    ];
+    let code = body(vec![op(65, &[p_member, 20, block, zero]), op(61, &[V4, 21, 20]), op(62, &[colour, 21])]);
+    module(&[head, types(), globals, code].concat())
+}
+
 /// For a look with Khronos' tools: `ZEUS_SPIRV_OUT=dir cargo test`, then
 /// `spirv-val --target-env vulkan1.3` on each file.
 #[test]
@@ -251,6 +291,7 @@ fn the_shaders_here_can_be_written_out() {
         ("vertex", vertex_shader()), ("fragment", fragment_shader(Fragment::Colour)),
         ("demote", fragment_shader(Fragment::Demote)), ("terminate", fragment_shader(Fragment::Terminate)),
         ("compute", compute_shader()), ("shadow", shadow_shader()),
+        ("passed", passed_texture_shader()), ("immediates", immediates_shader()),
     ] {
         std::fs::write(format!("{dir}/{name}.spv"), words_bytes(&words)).unwrap();
     }
@@ -380,8 +421,12 @@ fn pipeline_result(e: &mut Engine, memory: &Ram, op: u32, device: u64, desc: u64
 }
 
 fn render_pipeline(e: &mut Engine, ram: &Ram, device: u64, layout: u64, mode: Fragment) -> Result<u64, String> {
+    render_pipeline_of(e, ram, device, layout, &fragment_shader(mode))
+}
+
+fn render_pipeline_of(e: &mut Engine, ram: &Ram, device: u64, layout: u64, fragment: &[u32]) -> Result<u64, String> {
     let vertex = shader_module(e, ram, device, &vertex_shader(), abi::enums::s_type::SHADER_SOURCE_SPIRV);
-    let fragment = shader_module(e, ram, device, &fragment_shader(mode), abi::enums::s_type::SHADER_SOURCE_SPIRV);
+    let fragment = shader_module(e, ram, device, fragment, abi::enums::s_type::SHADER_SOURCE_SPIRV);
     let attribute = ram.put(abi::VertexAttribute { format: abi::enums::vertex_format::FLOAT32X2, ..Default::default() });
     let buffers = ram.put(abi::VertexBufferLayout { step_mode: 1, array_stride: 8, attribute_count: 1, attributes: attribute as u32, ..Default::default() });
     let target = ram.put(abi::ColorTargetState { format: abi::enums::texture_format::RGBA8_UNORM, write_mask: 15, ..Default::default() });
@@ -417,6 +462,9 @@ fn frame(e: &mut Engine, ram: &Ram, instance: u64, device: u64, automatic: bool,
     e.call(ram, call::SURFACE_GET_CURRENT_TEXTURE, &[surface, current]);
     let current: abi::SurfaceTexture = ram.get(current);
     assert_eq!(current.status, abi::enums::surface_get_current_texture_status::SUCCESS_OPTIMAL);
+    // The surface's texture is the console's to end: a game that destroys
+    // it (and with it a picture the console may be opening) still draws on it.
+    e.call(ram, call::TEXTURE_DESTROY, &[u64::from(current.texture)]);
     let view = e.call(ram, call::TEXTURE_CREATE_VIEW, &[u64::from(current.texture), 0]);
 
     let attachment = ram.put(abi::RenderPassColorAttachment {
@@ -571,7 +619,7 @@ fn what_a_cartridge_lists_is_made_before_it_starts() {
     assert_eq!(e.undeclared_pipelines(), 0);
     assert_eq!(e.pipeline_list(), list);
     // A list of pipelines whose shaders it has not makes none.
-    let mut e = Engine::new().unwrap();
+    let mut e = Engine::new(true).unwrap();
     assert_eq!(e.prepare_pipelines(&list, |_, _| {}), 0);
 }
 
@@ -646,6 +694,58 @@ fn what_a_shader_uses_and_a_layout_lacks_is_said_and_wgsl_is_refused() {
     );
     assert_eq!(e.undeclared_pipelines(), 0);
     assert!(e.seen.is_empty() && e.pipelines.is_empty() && e.compute_pipelines.is_empty());
+}
+
+/// The shader goes to the driver as it is, so what it says of a binding
+/// and what the layout says must be the same thing: nothing later compares.
+#[test]
+fn a_layout_that_is_not_what_the_shader_reads_is_refused() {
+    use abi::enums::{texture_sample_type as sample, texture_view_dimension as dimension};
+    // A texture given to a function implies no layout, and still has its shape.
+    let passed = spirv::read(&passed_texture_shader()).unwrap();
+    let b = &passed.bound[0];
+    assert!(b.auto.is_err() && b.passed && passed.entries[0].uses.contains(&b.var));
+    assert_eq!(b.shape.unwrap().texture, [sample::FLOAT, dimension::_3D, 0]);
+    assert_eq!(spirv::read(&immediates_shader()).unwrap().entries[0].immediate_bytes, 16);
+    // An array whose length is computed is of no size the words give.
+    let mut computed = compute_shader();
+    let function = computed.iter().position(|&word| word == (5 << 16 | 54)).unwrap();
+    computed.splice(function..function, [op(52, &[UINT, 40, 128, 15, 15]), op(28, &[41, UINT, 40])].concat());
+    let problem = spirv::read(&computed).unwrap_err();
+    assert!(problem.contains("array's length"), "{problem}");
+
+    let ram = Ram::new();
+    let Some((mut e, _, device)) = engine(&ram) else { return };
+    for shader in [passed_texture_shader(), immediates_shader()] {
+        e.prepare_shader(&words_bytes(&shader)).unwrap();
+    }
+    let fragment = flags::shader_stage::FRAGMENT;
+    let texture_layout = |e: &mut Engine, view_dimension: u32| {
+        let entry = ram.put(abi::BindGroupLayoutEntry {
+            binding: 0,
+            visibility: fragment,
+            texture: abi::TextureBindingLayout { sample_type: sample::FLOAT, view_dimension, ..Default::default() },
+            ..Default::default()
+        });
+        let desc = ram.put(abi::BindGroupLayoutDescriptor { entry_count: 1, entries: entry as u32, ..Default::default() });
+        let group = e.call(&ram, call::DEVICE_CREATE_BIND_GROUP_LAYOUT, &[device, desc]);
+        let desc = ram.put(abi::PipelineLayoutDescriptor { bind_group_layout_count: 1, bind_group_layouts: ram.put(group as u32) as u32, ..Default::default() });
+        e.call(&ram, call::DEVICE_CREATE_PIPELINE_LAYOUT, &[device, desc])
+    };
+    let plane = texture_layout(&mut e, dimension::_2D);
+    let message = render_pipeline_of(&mut e, &ram, device, plane, &passed_texture_shader()).unwrap_err();
+    assert!(message.contains("the texture's dimension"), "{message}");
+    let volume = texture_layout(&mut e, dimension::_3D);
+    render_pipeline_of(&mut e, &ram, device, volume, &passed_texture_shader()).unwrap();
+    // A binding the layout shows only to another stage.
+    let (_, hidden) = layouts(&mut e, &ram, device, 3, flags::shader_stage::VERTEX, abi::enums::buffer_binding_type::UNIFORM);
+    let message = render_pipeline(&mut e, &ram, device, hidden, Fragment::Colour).unwrap_err();
+    assert!(message.contains("does not show to that stage"), "{message}");
+    // More immediates than the layout has (it has none).
+    let (_, none) = layouts(&mut e, &ram, device, 3, fragment, abi::enums::buffer_binding_type::UNIFORM);
+    let message = render_pipeline_of(&mut e, &ram, device, none, &immediates_shader()).unwrap_err();
+    assert!(message.contains("16 bytes of immediates"), "{message}");
+    assert!(e.refusals().is_empty());
 }
 
 #[test]

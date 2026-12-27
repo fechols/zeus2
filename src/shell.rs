@@ -52,6 +52,8 @@ enum Control {
 }
 /// A timed run of one cartridge: `--fullscreen`, `--seconds` and `--report`.
 pub struct Bench {
+    /// The player allowed a GPU that is a program for the games.
+    pub software_gpu: bool,
     pub fullscreen: bool,
     /// Copy each of the game's pictures, even where they could be shared.
     pub copy: bool,
@@ -745,6 +747,7 @@ fn start(mut session: Session, path: &Path, expected: Option<&str>, share: bool,
     }
     let mut launch = settings.launch_options();
     launch.live = true;
+    launch.software_gpu = bench.software_gpu;
     launch.share = ui.gpu.map(|g| g.uuid);
     launch.layout = crate::input::layout();
     let store = settings.play_store(root, &session.digest, &session.manifest.id, bench.dev_saves);

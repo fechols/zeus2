@@ -257,6 +257,7 @@ impl Translator<'_> {
         // load before the native instruction. Register its trap site too.
         self.c.sparse = self.config.sparse || self.config.rom;
         self.c.rom = self.config.rom;
+        self.c.functions = self.m.functions.len() as u32;
         self.c.unguarded = self.config.unguarded;
         self.c.guard_pages = self.config.guard_pages && !self.config.debug;
         if self.config.debug {
@@ -335,6 +336,8 @@ impl Translator<'_> {
             }
             let after = locals + v.operand_stack_height();
             peak = peak.max(after);
+            // (Before any slot of it is addressed: `Code::finish` has the same limit.)
+            ensure!(peak < 1 << 26, "function frame too large");
             if skipped != 0 || dead && !matches!(op, Else | End) {
                 match op {
                     Block { .. } | Loop { .. } | If { .. } | TryTable { .. } => skipped += 1,
@@ -978,7 +981,7 @@ impl Translator<'_> {
                 _ if code == 0xfe => {
                     let mut tail = &bytes[1..];
                     let id = uleb(&mut tail) as u32;
-                    ensure!(id <= 0x4e, "unsupported atomic {id}");
+                    ensure!(id <= 3 || (0x10..=0x4e).contains(&id), "unsupported atomic {id}");
                     let s = if matches!(id, 3 | 0x17..=0x1d) {
                         after
                     } else {
@@ -1079,7 +1082,7 @@ fn uleb(bytes: &mut &[u8]) -> u64 {
         let b = bytes[0];
         *bytes = &bytes[1..];
         n |= ((b & 127) as u64) << shift;
-        if b < 128 {
+        if b < 128 || shift >= 57 {
             return n;
         }
         shift += 7

@@ -67,6 +67,12 @@ impl Code {
                 if call {
                     self.w(0x71000529); // subs w9,w9,#1
                     self.cond(2, 3, bounds);
+                    // What a table holds is a function's number: checked
+                    // here too, so that no value that came to be there
+                    // otherwise is read past the functions' addresses.
+                    self.ai(11, self.functions as u64);
+                    self.w(0x6b0b013f); // cmp w9,w11
+                    self.cond(3, 2, bounds);
                     self.w(0xf940268a); // ldr x10,[x20,#72]
                     self.w(0xb869794a); // ldr w10,[x10,x9,lsl #2]
                     if sig < 4096 {
@@ -102,6 +108,10 @@ impl Code {
                 if call {
                     self.x(&[0x83, 0xe8, 0x01]); // sub eax,1
                     self.cond(2, 3, bounds);
+                    // (As on ARM: no entry is past the functions.)
+                    self.x(&[0x3d]); // cmp eax,imm32
+                    self.w(self.functions);
+                    self.cond(3, 2, bounds);
                     self.x(&[0x48, 0x8b, 0x4d, 0x48]); // mov rcx,[rbp+72]
                     self.x(&[0x81, 0x3c, 0x81]);
                     self.w(sig);

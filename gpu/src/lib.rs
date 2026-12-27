@@ -5,7 +5,7 @@
 //! # The host's side, all of it
 //!
 //! ```ignore
-//! let mut gpu = zeus_gpu::Engine::new()?;             // the host's GPU, or why not
+//! let mut gpu = zeus_gpu::Engine::new(false)?;            // the host's GPU, or why not
 //! gpu.set_vram_budget(gpu.vram_total().unwrap_or(1 << 30) / 10 * 8);
 //! // Before the cartridge starts: its shaders (SPIR-V bytes, little-endian
 //! // words) and its pipeline list, so that none is made while it runs.
@@ -359,6 +359,9 @@ struct Slot {
     /// What it is counted as holding of the GPU's memory (`Engine::hold`):
     /// given back when it is destroyed or released, once.
     bytes: u64,
+    /// The surface's own texture: the console keeps it as long as the
+    /// picture may be shown, so the game's `destroy` does not end it.
+    surface: bool,
 }
 
 /// The most messages kept for the console's log between two askings.
@@ -524,12 +527,13 @@ fn words_bytes(words: &[u32]) -> Vec<u8> {
 
 impl Engine {
     /// The console's GPU on this host. An error if the host has nothing
-    /// that will do.
-    pub fn new() -> Result<Engine, String> {
+    /// that will do. A software GPU does only if `software` allows it
+    /// (`vulkan::adapter`).
+    pub fn new(software: bool) -> Result<Engine, String> {
         let mut desc = wgpu::InstanceDescriptor::new_without_display_handle();
         desc.backends = wgpu::Backends::VULKAN;
         let instance = wgpu::Instance::new(desc);
-        let adapter = vulkan::adapter(&instance)?;
+        let adapter = vulkan::adapter(&instance, software)?;
         let features = adapter.features() & (wgpu::Features::PIPELINE_CACHE | wgpu::Features::IMMEDIATES | wgpu::Features::PASSTHROUGH_SHADERS | conv::FEATURES);
         let mut limits = console_limits().or_worse_values_from(&adapter.limits());
         if features.contains(wgpu::Features::IMMEDIATES) {
@@ -805,13 +809,14 @@ impl Engine {
         let index = self.free.pop().unwrap_or_else(|| {
             // (A call that panics is one refused: `call`.)
             assert!((self.slots.len() as u64) < HANDLE_INDEX, "the console has no more than {HANDLE_INDEX} objects at once");
-            self.slots.push(Slot { object: None, generation: 0, refs: 0, bytes: 0 });
+            self.slots.push(Slot { object: None, generation: 0, refs: 0, bytes: 0, surface: false });
             self.slots.len() - 1
         });
         let slot = &mut self.slots[index];
         slot.generation = if slot.generation >= HANDLE_GENERATIONS { 1 } else { slot.generation + 1 };
         slot.object = Some(object);
         slot.refs = 1;
+        slot.surface = false;
         (slot.generation as u64) << HANDLE_INDEX_BITS | (index as u64 + 1)
     }
 

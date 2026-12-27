@@ -96,6 +96,9 @@ pub(crate) struct Code {
     pub guard_pages: bool,
     pub rom: bool,
     pub sparse: bool,
+    /// How many functions the module has, its imports among them: no
+    /// table's entry calls another.
+    pub functions: u32,
     pub sites: Vec<(u32, u32)>,
     first_site: usize,
     pub locations: bool,
@@ -123,6 +126,7 @@ impl Code {
             guard_pages: false,
             rom: false,
             sparse: false,
+            functions: 0,
             sites: vec![],
             first_site: 0,
             locations: false,

@@ -44,14 +44,26 @@ impl AsRawHandle for Process {
 impl Process {
     /// A handle of the game's process, as one of this process's.
     pub fn adopt(&self, handle: u64) -> io::Result<u64> {
+        use windows_sys::Win32::Storage::FileSystem::{FILE_TYPE_UNKNOWN, GetFileType};
+        // Not a pseudo-handle, which names the game's own process or thread.
+        if handle == 0 || handle as isize >= -6 && (handle as isize) < 0 {
+            return Err(io::Error::other("the game shared what is no picture's memory"));
+        }
         let mut out = std::ptr::null_mut();
         // SAFETY: the process handle is owned; a wrong value only fails.
-        unsafe {
+        let out = unsafe {
             if DuplicateHandle(self.process.as_raw_handle(), handle as HANDLE, GetCurrentProcess(), &mut out, 0, 0, DUPLICATE_SAME_ACCESS) == 0 {
                 return Err(io::Error::last_os_error());
             }
+            OwnedHandle::from_raw_handle(out)
+        };
+        // A GPU driver's memory is no file, pipe or console: the driver is
+        // given no handle of those to open.
+        // SAFETY: a live handle, only asked about.
+        if unsafe { GetFileType(out.as_raw_handle()) } != FILE_TYPE_UNKNOWN {
+            return Err(io::Error::other("the game shared what is no picture's memory"));
         }
-        Ok(out as u64)
+        Ok(std::os::windows::io::IntoRawHandle::into_raw_handle(out) as u64)
     }
     pub fn kill(&mut self) -> io::Result<()> {
         // SAFETY: the job remains owned until the final wait.

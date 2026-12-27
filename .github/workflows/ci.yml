@@ -14,6 +14,10 @@ jobs:
       matrix:
         os: [windows-latest, ubuntu-24.04]
     runs-on: ${{ matrix.os }}
+    # The runners have no GPU: games run on Mesa's software Vulkan, which a
+    # player's console refuses unless it is started with --software-gpu.
+    env:
+      ZEUS_SOFTWARE_GPU: "1"
     steps:
       - uses: actions/checkout@v5
         with:

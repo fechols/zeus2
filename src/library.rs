@@ -198,6 +198,7 @@ impl Settings {
             memory_bytes: *crate::sandbox::MEMORY_LIMIT,
             record_pipelines: false,
             share: None,
+            software_gpu: false,
             layout: vec![],
         }
     }
@@ -474,7 +475,7 @@ pub fn remembered(root: &Path) -> Vec<Item> {
     let list: Vec<Kept> = storage::read(&shelf.join("list.json.zst"), SHELF_LIMIT).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
     list.into_iter()
         .filter_map(|(path, size, modified, digest, meta)| {
-            if digest.len() != 64 || !digest.bytes().all(|b| b.is_ascii_hexdigit()) || meta.version != 3 {
+            if digest.len() != 64 || !digest.bytes().all(|b| b.is_ascii_hexdigit()) || meta.check().is_err() {
                 return None;
             }
             let cover = if meta.cover.is_some() && remaining > 0 {

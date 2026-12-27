@@ -384,7 +384,9 @@ pub(super) fn operation(c: &mut Call<'_>, a: &[u64]) -> Result<u64> {
                 let result = if op == 21 && data.is_none_or(|b| b.len() > ipc::QUOTA) {
                     Value::Error(QUOTA)
                 } else {
-                    store(s, name, path, data.unwrap_or_default())?
+                    // Only a write has bytes for the console: no other
+                    // operation sends it what the game named as a buffer.
+                    store(s, name, path, if op == 21 { data.unwrap_or_default() } else { Default::default() })?
                 };
                 if matches!(op, 21..=23) && matches!(result, Value::Error(_)) && s.jobs.closing.load(Acquire) {
                     s.jobs.save_failed.store(true, Release);

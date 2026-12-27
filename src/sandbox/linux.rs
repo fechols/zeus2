@@ -22,9 +22,13 @@ impl Process {
             let pid = syscall(SYS_pidfd_open, self.0.id(), 0) as i32;
             ok(pid)?;
             let pid = OwnedFd::from_raw_fd(pid);
-            let got = syscall(SYS_pidfd_getfd, pid.as_raw_fd(), fd as i32, 0) as i32;
+            let got = syscall(SYS_pidfd_getfd, pid.as_raw_fd(), i32::try_from(fd).map_err(io::Error::other)?, 0) as i32;
             ok(got)?;
-            Ok(got as u64)
+            let got = OwnedFd::from_raw_fd(got);
+            if !shareable(&got)? {
+                return Err(io::Error::other("the game shared what is no picture's memory"));
+            }
+            Ok(std::os::fd::IntoRawFd::into_raw_fd(got) as u64)
         }
     }
     pub fn kill(&mut self) -> io::Result<()> {
@@ -40,6 +44,19 @@ impl Process {
             .try_wait()
             .map(|s| s.map(|s| s.code().unwrap_or_else(|| 128 + s.signal().unwrap_or(0))))
     }
+}
+/// Whether a descriptor the game named could be a picture's memory: a GPU
+/// driver's is an anonymous file or a device, never a pipe, a socket, a
+/// folder or a file with a name. The driver is given no other to open.
+fn shareable(fd: &OwnedFd) -> io::Result<bool> {
+    // SAFETY: a live descriptor and a structure for the answer.
+    let mut st: stat = unsafe { std::mem::zeroed() };
+    ok(unsafe { fstat(fd.as_raw_fd(), &mut st) })?;
+    Ok(match st.st_mode & S_IFMT {
+        S_IFIFO | S_IFSOCK | S_IFDIR | S_IFLNK | S_IFBLK => false,
+        S_IFREG => st.st_nlink == 0,
+        _ => true,
+    })
 }
 fn ok(n: i32) -> io::Result<()> {
     if n < 0 {
@@ -514,6 +531,19 @@ fn filter() -> io::Result<()> {
             io::Error::last_os_error()
         )))
     }
+}
+#[cfg(test)]
+#[test]
+fn only_what_could_be_a_pictures_memory_is_adopted() -> io::Result<()> {
+    let (read, write) = io::pipe()?;
+    assert!(!shareable(&read.into())? && !shareable(&write.into())?);
+    let named = tempfile::NamedTempFile::new()?;
+    assert!(!shareable(&named.reopen()?.into())?);
+    assert!(!shareable(&fs::File::open("/")?.into())?);
+    // What a driver gives: a file with no name, or a device.
+    assert!(shareable(&tempfile::tempfile()?.into())?);
+    assert!(shareable(&fs::File::open("/dev/null")?.into())?);
+    Ok(())
 }
 pub fn enter() -> io::Result<()> {
     namespaces().map_err(|e| {

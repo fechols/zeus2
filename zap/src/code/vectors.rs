@@ -154,6 +154,10 @@ impl Code {
             _ => id & 3,
         };
         let store = matches!(id, 88..=91);
+        // The checked address stays in a register until the access, and
+        // loading a vector from its slot or register uses no other: one
+        // that came any other way would be loaded over the address.
+        assert!(!matches!(id, 84..=91) || matches!(b, Arg::Slot(_) | Arg::Fp(_)), "a vector operand is in a slot or a vector register");
         let Some(guard) = self.exact_address(offset, 1 << size, a, true, !store) else {
             return;
         };

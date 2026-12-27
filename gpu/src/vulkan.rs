@@ -44,7 +44,10 @@ fn compatible(adapter: &wgpu::Adapter) -> Result<(), String> {
     Ok(())
 }
 
-pub(super) fn adapter(instance: &wgpu::Instance) -> Result<wgpu::Adapter, String> {
+/// `software` allows a GPU that is a program (lavapipe, SwiftShader): there
+/// a cartridge's shaders are this process's own code, with what a shader
+/// does wrong done to this process's memory, so it is the player's to allow.
+pub(super) fn adapter(instance: &wgpu::Instance, software: bool) -> Result<wgpu::Adapter, String> {
     let mut adapters = pollster::block_on(instance.enumerate_adapters(wgpu::Backends::VULKAN));
     adapters.sort_by_key(|a| match a.get_info().device_type {
         wgpu::DeviceType::DiscreteGpu => 0,
@@ -55,6 +58,10 @@ pub(super) fn adapter(instance: &wgpu::Instance) -> Result<wgpu::Adapter, String
     });
     let mut reasons = Vec::new();
     for adapter in adapters {
+        if !software && adapter.get_info().device_type == wgpu::DeviceType::Cpu {
+            reasons.push(format!("{}: a software GPU, which runs a game's shaders as the console's own code: start Zeus 2 with --software-gpu to allow it", adapter.get_info().name));
+            continue;
+        }
         match compatible(&adapter) {
             Ok(()) => return Ok(adapter),
             Err(reason) => reasons.push(format!("{}: {reason}", adapter.get_info().name)),

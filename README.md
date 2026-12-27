@@ -69,7 +69,7 @@ Zeus 2 is a **retro game console for Windows, Linux and Raspberry Pi 5**. Each g
 | Linux | x86-64-v3 | **6.00 MB** |
 | Raspberry Pi 5 | Cortex-A76, 64-bit Linux | **5.42 MB** |
 
-All three builds require a **Vulkan 1.3 driver** for games and include SDL3. Windowed games require synchronized Vulkan presentation (FIFO), including with `--copy`. A software renderer can still show the library and settings. The Windows and Linux players need a processor with AVX2, FMA and BMI2 (x86-64-v3: Intel Haswell or AMD Excavator and later); on an older one Zeus 2 says so and exits. The standalone Windows executable also includes the C runtime. Linux and Pi 5 use the system C and C++ runtimes (`libstdc++.so.6`).
+All three builds require a **Vulkan 1.3 driver** for games and include SDL3. Windowed games require synchronized Vulkan presentation (FIFO), including with `--copy`. A software renderer can still show the library and settings. Games need a hardware GPU: on a software Vulkan driver (Mesa's lavapipe, as under WSL) they start only with `--software-gpu` or `ZEUS_SOFTWARE_GPU=1`, because a game's shaders then run as code on the processor (see [Security](SECURITY.md)). The Windows and Linux players need a processor with AVX2, FMA and BMI2 (x86-64-v3: Intel Haswell or AMD Excavator and later); on an older one Zeus 2 says so and exits. The standalone Windows executable also includes the C runtime. Linux and Pi 5 use the system C and C++ runtimes (`libstdc++.so.6`).
 
 Sizes are in decimal MB for the [internal async SDK builds](MEASUREMENTS.md#async-sdk-readiness). The player unpacks itself in memory at launch. On the earlier Pi 5 build at `3e635b0`, this added about **59 ms per process**, once for the console and again for each game worker.
 

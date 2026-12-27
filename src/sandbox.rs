@@ -265,7 +265,7 @@ impl Session {
         let (c, replies) = bounded(1);
         thread::spawn(move || {
             let meta = (|| -> Result<_> {
-                let json = ipc::read::<String>(&mut rx, 1 << 20)?;
+                let json = ipc::read::<String>(&mut rx, 512 << 10)?;
                 let raw: Option<(u32, u32, serde_bytes::ByteBuf)> =
                     ipc::read(&mut rx, (4 << 20) + 32)?;
                 let cover = if let Some((w, h, data)) = raw {
@@ -279,7 +279,11 @@ impl Session {
                 } else {
                     None
                 };
-                Ok((serde_json::from_str::<Manifest>(&json)?, cover))
+                // Checked here as the game's own process checked it: that
+                // process is trusted no more than the game it has read.
+                let manifest = serde_json::from_str::<Manifest>(&json)?;
+                manifest.check()?;
+                Ok((manifest, cover))
             })();
             if a.send(meta).is_err() {
                 return;

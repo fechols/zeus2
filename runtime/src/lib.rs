@@ -366,7 +366,7 @@ pub fn play(
         }
         video
     };
-    let mut gpu = zeus_gpu::Engine::new().map_err(|e| anyhow::anyhow!("WebGPU: {e}"))?;
+    let mut gpu = zeus_gpu::Engine::new(launch.software_gpu).map_err(|e| anyhow::anyhow!("WebGPU: {e}"))?;
     gpu.share_budget(Ram(budget.clone()));
     // A cart may hold exactly 80% of the adapter's video memory.
     if let Some(total) = gpu.vram_total() {

@@ -20,6 +20,8 @@ pub struct Launch {
     /// The console draws with the GPU of this id and can open pictures
     /// shared with it: none are copied if the cart's GPU is the same.
     pub share: Option<[u8; 16]>,
+    /// The player allowed a GPU that is a program (`--software-gpu`).
+    pub software_gpu: bool,
     /// What each writing-system key types with the player's keyboard
     /// layout: the key's `KeyCode` in `web.h`, and its character.
     pub layout: Vec<(u32, char)>,

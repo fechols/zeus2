@@ -65,6 +65,34 @@ impl Manifest {
             None => (&self.title, &self.description),
         }
     }
+    /// What the console holds of any manifest before it shows or keeps it:
+    /// the version, an id of letters, a rating, and texts it has room for.
+    /// The console checks this again in its own process: what a game's
+    /// process says of its manifest is not trusted more than the game.
+    pub fn check(&self) -> Result<()> {
+        let m = self;
+        ensure!(m.version == 3, "expected manifest version 3, repack with zeus-cart");
+        ensure!(
+            m.age <= 18
+                && !m.id.is_empty()
+                && m.id.len() <= 128
+                && m.id
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b".-_".contains(&b))
+                && !m.title.trim().is_empty(),
+            "invalid version, id, title or age"
+        );
+        let texts = std::iter::once((&m.title, &m.description)).chain(m.translations.values().map(|t| (&t.title, &t.description)));
+        ensure!(
+            texts.into_iter().all(|(title, description)| shown(title, 100, false) && shown(description, 2000, true))
+                && m.content.len() <= 16
+                && m.content.iter().all(|c| shown(c, 40, false))
+                && m.translations.len() <= 64
+                && m.translations.keys().all(|k| shown(k, 16, false)),
+            "a title of 100 characters, a description of 2000 and 16 content notes of 40 at most, with no control characters"
+        );
+        Ok(())
+    }
 }
 /// Text the console draws on its shelf: of a length it has room for, and
 /// with nothing in it that moves or hides what is beside it (a control
@@ -150,26 +178,7 @@ impl<B: AsRef<[u8]>> Cart<B> {
         let get = |name: &str| archive.file(name);
         let json = get(MANIFEST)?;
         let m: Manifest = serde_json::from_slice(&json).context("invalid manifest.json")?;
-        ensure!(m.version == 3, "expected manifest version 3, repack with zeus-cart");
-        ensure!(
-            m.age <= 18
-                && !m.id.is_empty()
-                && m.id.len() <= 128
-                && m.id
-                    .bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || b".-_".contains(&b))
-                && !m.title.trim().is_empty(),
-            "invalid version, id, title or age"
-        );
-        let texts = std::iter::once((&m.title, &m.description)).chain(m.translations.values().map(|t| (&t.title, &t.description)));
-        ensure!(
-            texts.into_iter().all(|(title, description)| shown(title, 100, false) && shown(description, 2000, true))
-                && m.content.len() <= 16
-                && m.content.iter().all(|c| shown(c, 40, false))
-                && m.translations.len() <= 64
-                && m.translations.keys().all(|k| shown(k, 16, false)),
-            "a title of 100 characters, a description of 2000 and 16 content notes of 40 at most, with no control characters"
-        );
+        m.check()?;
         ensure!(m.entry.ends_with(".wasm"), "expected a .wasm entry");
         let memory = program(&get(&m.entry)?).with_context(|| format!("invalid program {}", m.entry))?;
         if m.turbo {
@@ -303,6 +312,18 @@ mod tests {
             r#"(import "wasi_snapshot_preview1" "fd_write" (func))(memory 1)"#,
         ] { assert!(check(body).is_err(), "{body}"); }
         assert!(program(&wat::parse_str(r#"(module (memory 1) (func (export "_start")))"#).unwrap()).is_err());
+    }
+    #[test]
+    fn a_manifest_the_console_would_not_show_is_refused() {
+        let manifest = |id: &str, title: &str| serde_json::from_value::<Manifest>(serde_json::json!({"version": 3, "id": id, "title": title, "entry": "main.wasm", "age": 0})).unwrap();
+        manifest("game-1", "A Game").check().unwrap();
+        // Text that turns around what is beside it, an id too long, and a rating there is not.
+        assert!(manifest("game", "A \u{202e}emaG").check().is_err());
+        assert!(manifest(&"a".repeat(129), "A Game").check().is_err());
+        assert!(manifest("../game", "A Game").check().is_err());
+        let mut adult = manifest("game", "A Game");
+        adult.age = 19;
+        assert!(adult.check().is_err());
     }
     #[test]
     fn paths() {

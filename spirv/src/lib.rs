@@ -86,6 +86,14 @@ pub struct Bound {
     /// Its entry in a layout the shader implies, with no visibility yet;
     /// or why the shader does not say enough for one.
     pub auto: R<Binding>,
+    /// What the shader itself says of a texture's, a storage texture's or a
+    /// sampler's shape, as a layout's entry: a layout that says otherwise
+    /// is not one the shader may be used with. (A storage texture of a
+    /// format WebGPU has not has format 0 here.)
+    pub shape: Option<Binding>,
+    /// It is given to a function, so whether it is compared against a
+    /// depth is not known from the words.
+    pub passed: bool,
 }
 
 /// An entry point.
@@ -103,6 +111,9 @@ pub struct Entry {
     pub uses: HashSet<u32>,
     /// Whether it uses immediates (a push constant block).
     pub immediates: bool,
+    /// The bytes of immediates it may read: the end of its push constant
+    /// block. A pipeline's layout must have as many.
+    pub immediate_bytes: u32,
 }
 
 #[derive(Clone, Debug)]
@@ -180,6 +191,11 @@ pub fn read(words: &[u32]) -> R<Module> {
     // Ids decorated NonWritable and NonReadable, and a structure's members so.
     let (mut no_write, mut no_read) = (HashSet::new(), HashSet::new());
     let mut members_no_write: HashMap<u32, HashSet<u32>> = HashMap::new();
+    // A structure's members' offsets and matrix strides, and array strides.
+    let mut offsets: HashMap<(u32, u32), u32> = HashMap::new();
+    let mut matrix_strides: HashMap<(u32, u32), u32> = HashMap::new();
+    let mut array_strides: HashMap<u32, u32> = HashMap::new();
+    let mut array_lengths = Vec::new();
     let mut types: HashMap<u32, Ty> = HashMap::new();
     let mut constants: HashMap<u32, u32> = HashMap::new();
     let mut composites: HashMap<u32, Vec<u32>> = HashMap::new();
@@ -217,6 +233,7 @@ pub fn read(words: &[u32]) -> R<Module> {
             71 => match w(2) {
                 2 => drop(block.insert(w(1))),
                 3 => drop(buffer_block.insert(w(1))),
+                6 => drop(array_strides.insert(w(1), w(3))),
                 11 => drop(builtin.insert(w(1), w(3))),
                 24 => drop(no_write.insert(w(1))),
                 25 => drop(no_read.insert(w(1))),
@@ -227,6 +244,8 @@ pub fn read(words: &[u32]) -> R<Module> {
             },
             // OpMemberDecorate NonWritable
             72 if w(3) == 24 => drop(members_no_write.entry(w(1)).or_default().insert(w(2))),
+            72 if w(3) == 35 => drop(offsets.insert((w(1), w(2)), w(4))),
+            72 if w(3) == 7 => drop(matrix_strides.insert((w(1), w(2)), w(4))),
             20 => drop(types.insert(w(1), Ty::Bool)),
             21 => drop(types.insert(w(1), Ty::Int(w(2), w(3) != 0))),
             22 => drop(types.insert(w(1), Ty::Float(w(2)))),
@@ -235,7 +254,10 @@ pub fn read(words: &[u32]) -> R<Module> {
             25 => drop(types.insert(w(1), Ty::Image([w(2), w(3), w(4), w(5), w(6), w(7), w(8)]))),
             26 => drop(types.insert(w(1), Ty::Sampler)),
             27 => drop(types.insert(w(1), Ty::SampledImage)),
-            28 => drop(types.insert(w(1), Ty::Array(w(2), w(3)))),
+            28 => {
+                array_lengths.push(w(3));
+                types.insert(w(1), Ty::Array(w(2), w(3)));
+            }
             29 => drop(types.insert(w(1), Ty::RuntimeArray)),
             30 => drop(types.insert(w(1), Ty::Struct(rest(2).to_vec()))),
             32 => drop(types.insert(w(1), Ty::Pointer(w(3)))),
@@ -279,6 +301,11 @@ pub fn read(words: &[u32]) -> R<Module> {
         }
     })?;
 
+    // Sizes are summed from array lengths: one that is computed (a
+    // specialization's operation) is not a number the words give.
+    if array_lengths.iter().any(|length| !constants.contains_key(length)) {
+        return Err("an array's length is not a constant: give it a fixed length".into());
+    }
     // The textures and samplers sampled against a depth.
     let mut depth = HashSet::new();
     for id in compared {
@@ -299,7 +326,7 @@ pub fn read(words: &[u32]) -> R<Module> {
         let ty = pointee(pointer).and_then(|t| types.get(&t).cloned().map(|ty| (t, ty)));
         let what = format!("binding {number} of group {group}");
         let mut entry = Binding { binding: number, ..Default::default() };
-        let mut auto = Ok(());
+        let mut auto: R<()> = Ok(());
         let read_only = |t: u32| {
             no_write.contains(&id)
                 || matches!(types.get(&t), Some(Ty::Struct(m)) if !m.is_empty() && members_no_write.get(&t).is_some_and(|n| n.len() == m.len()))
@@ -331,10 +358,10 @@ pub fn read(words: &[u32]) -> R<Module> {
                     Some(Ty::Int(_, false)) => t::UINT,
                     _ => t::FLOAT,
                 };
-                match view_dimension(dim, arrayed) {
-                    Ok(dimension) => entry.texture = [sample_type, dimension, (multisampled != 0) as u32],
-                    Err(why) => auto = Err(why),
-                }
+                // The driver is given the shader as it is: a view of a
+                // dimension WebGPU has not is one no layout can promise.
+                let dimension = view_dimension(dim, arrayed).map_err(|why| format!("its {what} {why}"))?;
+                entry.texture = [sample_type, dimension, (multisampled != 0) as u32];
                 Kind::Texture
             }
             (0, Some((_, Ty::Image([_, dim, _, arrayed, _, 2, format])))) => {
@@ -344,10 +371,11 @@ pub fn read(words: &[u32]) -> R<Module> {
                     (_, true) => a::WRITE_ONLY,
                     _ => a::READ_WRITE,
                 };
-                match (view_dimension(dim, arrayed), image_format(format)) {
-                    (Ok(dimension), format) if format != 0 => entry.storage = [access, format, dimension],
-                    (Err(why), _) => auto = Err(why),
-                    _ => auto = Err("is a storage image whose format the shader does not say, or WebGPU has not".into()),
+                let dimension = view_dimension(dim, arrayed).map_err(|why| format!("its {what} {why}"))?;
+                let format = image_format(format);
+                entry.storage = [access, format, dimension];
+                if format == 0 {
+                    auto = Err("is a storage image whose format the shader does not say, or WebGPU has not".into());
                 }
                 Kind::StorageTexture
             }
@@ -355,11 +383,13 @@ pub fn read(words: &[u32]) -> R<Module> {
             _ => return Err(format!("its {what} is no kind of binding WebGPU has")),
         };
         // What a function was given, it may have sampled against a depth.
-        if matches!(kind, Kind::Sampler | Kind::Texture) && passed.contains(&id) {
+        let given = matches!(kind, Kind::Sampler | Kind::Texture) && passed.contains(&id);
+        if given {
             auto = Err("is passed to a function, so how it is sampled is not known".into());
         }
+        let shape = matches!(kind, Kind::Sampler | Kind::Texture | Kind::StorageTexture).then_some(entry);
         let auto = auto.map(|()| entry).map_err(|why| format!("the shader's {what} {why}: give the pipeline a layout"));
-        bound.push(Bound { at, var: id, group, binding: number, kind, auto });
+        bound.push(Bound { at, var: id, group, binding: number, kind, auto, shape, passed: given });
     }
 
     // Sizes: a vertex input's locations, and workgroup memory's bytes.
@@ -386,6 +416,52 @@ pub fn read(words: &[u32]) -> R<Module> {
             _ => 0,
         }
     }
+    // Where a type laid out in a block ends, at most: None if the words do
+    // not say (a stride or an offset is missing).
+    struct Layouts<'a> {
+        types: &'a HashMap<u32, Ty>,
+        constants: &'a HashMap<u32, u32>,
+        offsets: &'a HashMap<(u32, u32), u32>,
+        matrix_strides: &'a HashMap<(u32, u32), u32>,
+        array_strides: &'a HashMap<u32, u32>,
+    }
+    impl Layouts<'_> {
+        /// `within` is the structure and member the type is laid out in.
+        fn extent(&self, ty: u32, within: Option<(u32, u32)>, depth: u32) -> Option<u64> {
+            if depth > 32 {
+                return None;
+            }
+            match self.types.get(&ty)? {
+                Ty::Bool => None,
+                Ty::Int(width, _) | Ty::Float(width) => Some(u64::from(*width) / 8),
+                Ty::Vector(of, n) => Some(u64::from(*n) * self.extent(*of, None, depth + 1)?),
+                Ty::Matrix(column, columns) => {
+                    let rows = match self.types.get(column)? {
+                        Ty::Vector(_, rows) => *rows,
+                        _ => return None,
+                    };
+                    // Whichever way its vectors lie, no more than this.
+                    Some(u64::from(*self.matrix_strides.get(&within?)?) * u64::from((*columns).max(rows)))
+                }
+                Ty::Array(element, length) => {
+                    let stride = u64::from(*self.array_strides.get(&ty)?);
+                    let last = self.extent(*element, within, depth + 1)?;
+                    Some(stride.checked_mul(u64::from(*self.constants.get(length)?))?.max(last))
+                }
+                Ty::Struct(members) => {
+                    let mut end = 0u64;
+                    for (i, member) in members.iter().enumerate() {
+                        let place = (ty, i as u32);
+                        let size = self.extent(*member, Some(place), depth + 1)?;
+                        end = end.max(u64::from(*self.offsets.get(&place)?).checked_add(size)?);
+                    }
+                    Some(end)
+                }
+                _ => None,
+            }
+        }
+    }
+    let layouts = Layouts { types: &types, constants: &constants, offsets: &offsets, matrix_strides: &matrix_strides, array_strides: &array_strides };
     // What an entry point reaches: its function and those it calls.
     let reach = |start: u32| {
         let mut named: HashSet<u32> = HashSet::new();
@@ -440,8 +516,15 @@ pub fn read(words: &[u32]) -> R<Module> {
                 }
             }
         }
+        let mut immediate_bytes = 0u32;
+        for &(id, pointer, class) in &variables {
+            if class == 9 && uses.contains(&id) {
+                let end = pointee(pointer).and_then(|t| layouts.extent(t, None, 0)).and_then(|end| u32::try_from(end).ok());
+                immediate_bytes = immediate_bytes.max(end.ok_or("the size of its push constant block is not known: decorate each member's offset and stride")?);
+            }
+        }
         let immediates = variables.iter().any(|&(id, _, class)| class == 9 && uses.contains(&id));
-        entries.push(Entry { stage, name, inputs, workgroup_size, workgroup_bytes, uses, immediates });
+        entries.push(Entry { stage, name, inputs, workgroup_size, workgroup_bytes, uses, immediates, immediate_bytes });
     }
     if entries.is_empty() { return Err("expected a shader entry point".into()); }
     Ok(Module { bound, entries, subgroups, clip_distance })

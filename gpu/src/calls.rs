@@ -235,7 +235,11 @@ impl Calls for Engine {
                 let mut out: abi::SurfaceTexture = g.get(a(1)?)?;
                 let (texture, status) = match self.surface.texture.clone() {
                     _ if self.surface.blocked() => (0, enums::surface_get_current_texture_status::TIMEOUT),
-                    Some(texture) => (self.insert(Object::Texture(texture)), enums::surface_get_current_texture_status::SUCCESS_OPTIMAL),
+                    Some(texture) => {
+                        let handle = self.insert(Object::Texture(texture));
+                        self.slot(handle)?.surface = true;
+                        (handle, enums::surface_get_current_texture_status::SUCCESS_OPTIMAL)
+                    }
                     None => (0, enums::surface_get_current_texture_status::ERROR),
                 };
                 // (A handle is 32 bits wide at most: `slot`.)
@@ -510,7 +514,12 @@ impl Calls for Engine {
                 Ok(self.insert_held(Object::Texture(texture), bytes))
             }
             call::TEXTURE_DESTROY => {
-                self.texture(a(0)?)?.destroy();
+                // A shared picture's handle may be on its way to the console,
+                // which opens it: only the surface ends its own textures.
+                let texture = self.texture(a(0)?)?;
+                if !self.slot(a(0)?)?.surface {
+                    texture.destroy();
+                }
                 self.let_go(a(0)?)?;
                 Ok(0)
             }
