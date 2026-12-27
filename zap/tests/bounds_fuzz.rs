@@ -386,6 +386,140 @@ fn random_accesses_at_every_edge_trap_or_stay_inside() {
     }
 }
 
+/// One step of a function that makes several accesses through one local.
+#[derive(Clone, Copy, Debug)]
+enum Step {
+    /// A load of so many bytes at the local plus an offset.
+    Load(u64, u64),
+    /// A store of so many bytes of the value there.
+    Store(u64, u64),
+    /// The local moves by so much.
+    Move(i32),
+    /// Two paths that meet again.
+    Label,
+}
+
+/// Several accesses through one local: where an access shows that the
+/// memory reaches so far from the local, the compiler leaves a later
+/// store's own check of its last byte out, and it keeps the local's
+/// address. Each such function is a random run of loads, stores, moves
+/// of the local and labels, called at the edge of the memory: the first
+/// access outside must trap, with what the stores before it wrote in the
+/// memory and nothing of the store that trapped.
+#[test]
+fn runs_of_accesses_through_one_local_trap_or_stay_inside() {
+    let cases = std::env::var("ZAP_FUZZ_CASES").ok().and_then(|v| v.parse().ok()).unwrap_or(40u64);
+    let seed = std::env::var("ZAP_FUZZ_SEED").ok().and_then(|v| v.parse().ok()).unwrap_or(0x5e_ed0f_2e05u64);
+    for way in ways().into_iter().filter(|w| !w.shared) {
+        let mut rng = Rng(seed | 1);
+        let engine = Engine::new((way.config)()).unwrap();
+        let (mut inside, mut trapped) = (0u64, 0u64);
+        for case in 0..cases {
+            let pages = 1 + rng.below(2);
+            let mut text = format!("(module (memory {pages})\n");
+            let mut functions = vec![];
+            for n in 0..16 {
+                let mut steps = vec![];
+                for _ in 0..4 + rng.below(4) {
+                    let bytes = rng.pick(&[1u64, 2, 4, 4, 8, 8]);
+                    let off = match rng.below(8) {
+                        0..=2 => 0,
+                        3..=5 => rng.below(24),
+                        6 => 240 + rng.below(32),
+                        _ => 4080 + rng.below(32),
+                    };
+                    steps.push(match rng.below(10) {
+                        0..=3 => Step::Load(bytes, off),
+                        4..=7 => Step::Store(bytes, off),
+                        8 => Step::Move(rng.below(25) as i32 - 8),
+                        _ => Step::Label,
+                    });
+                }
+                let mut body = String::from("(local.set $p (local.get $a))\n");
+                for step in &steps {
+                    let width = |n: u64| match n {
+                        8 => String::new(),
+                        n => format!("{}", n * 8),
+                    };
+                    body += &match *step {
+                        Step::Load(8, off) => format!("(local.set $r (i64.xor (i64.rotl (local.get $r) (i64.const 7)) (i64.load offset={off} (local.get $p))))\n"),
+                        Step::Load(n, off) => format!("(local.set $r (i64.xor (i64.rotl (local.get $r) (i64.const 7)) (i64.load{}_u offset={off} (local.get $p))))\n", width(n)),
+                        Step::Store(n, off) => format!("(i64.store{} offset={off} (local.get $p) (local.get $x))\n", width(n)),
+                        Step::Move(by) => format!("(local.set $p (i32.add (local.get $p) (i32.const {by})))\n"),
+                        Step::Label => "(block (br_if 0 (i64.eqz (local.get $x))) (local.set $r (i64.add (local.get $r) (i64.const 1))))\n".to_string(),
+                    };
+                }
+                // (In a loop every local used is kept in a register.)
+                let body = if n % 2 == 0 { format!("(loop {body})") } else { body };
+                text += &format!("(func (export \"f{n}\") (param $a i32) (param $x i64) (result i64) (local $p i32) (local $r i64)\n{body} (local.get $r))\n");
+                functions.push(steps);
+            }
+            text += ")";
+            let wasm = wat::parse_str(&text).unwrap_or_else(|e| panic!("{e}\n{text}"));
+            let compiled = engine.compile(&wasm).unwrap_or_else(|e| panic!("{}: {e:?}\n{text}", way.name));
+            let mut i = Linker::<()>::new().instantiate(&compiled, ()).unwrap();
+            let mut memory = vec![0u8; (pages * PAGE) as usize];
+            for step in 0..300 {
+                let n = rng.below(functions.len() as u64) as usize;
+                let steps = &functions[n];
+                // At the end of the memory as one of its accesses sees it.
+                let off = match steps[rng.below(steps.len() as u64) as usize] {
+                    Step::Load(_, off) | Step::Store(_, off) => off,
+                    _ => 0,
+                };
+                let a = match rng.below(6) {
+                    0 => rng.below(memory.len() as u64),
+                    _ => (memory.len() as u64 - off + rng.below(40)).wrapping_sub(28) as u32 as u64,
+                };
+                let x = if rng.below(8) == 0 { 0 } else { rng.next() | 1 };
+                let got = i.call::<_, u64>(&format!("f{n}"), (a as u32, x));
+                let (mut p, mut r, mut want) = (a as u32, 0u64, true);
+                for s in steps {
+                    let at = |n: u64, off: u64| {
+                        let start = p as u64 + off;
+                        (start + n <= memory.len() as u64).then_some(start as usize)
+                    };
+                    match *s {
+                        Step::Load(n, off) => match at(n, off) {
+                            Some(at) => r = r.rotate_left(7) ^ le(&memory[at..at + n as usize]),
+                            None => want = false,
+                        },
+                        Step::Store(n, off) => match at(n, off) {
+                            Some(at) => memory[at..at + n as usize].copy_from_slice(&x.to_le_bytes()[..n as usize]),
+                            None => want = false,
+                        },
+                        Step::Move(by) => p = p.wrapping_add(by as u32),
+                        Step::Label => r = r.wrapping_add((x != 0) as u64),
+                    }
+                    if !want {
+                        break;
+                    }
+                }
+                let what = || format!("{}, seed {seed}, module {case}, f{n}({a:#x}, {x:#x}), memory of {:#x} bytes\n  {steps:?}", way.name, memory.len());
+                match (&got, want) {
+                    (Ok(got), true) => {
+                        assert_eq!(*got, r, "{}", what());
+                        inside += 1;
+                    }
+                    (Err(_), false) => trapped += 1,
+                    (Ok(got), false) => panic!("an access outside the memory did not trap (it gave {got:#x}): {}", what()),
+                    (Err(e), true) => panic!("an access inside the memory trapped ({e:?}): {}", what()),
+                }
+                // The end of the memory is the model's after every call,
+                // and all of it now and then.
+                let from = if step % 53 == 0 || step == 299 { 0 } else { memory.len() - 8192 };
+                let mut bytes = vec![0u8; memory.len() - from];
+                i.memory().read(from as u64, &mut bytes).unwrap();
+                if let Some(at) = (0..bytes.len()).find(|&at| bytes[at] != memory[from + at]) {
+                    panic!("the memory is not the model's at {:#x} ({:#x}, not {:#x}) after: {}", from + at, bytes[at], memory[from + at], what());
+                }
+            }
+        }
+        println!("{:42} {inside:7} inside, {trapped:7} trapped", way.name);
+        assert!(inside > cases * 20 && trapped > cases * 20, "{}: {inside} inside, {trapped} trapped", way.name);
+    }
+}
+
 /// A module whose one function is `body` (with its locals), of type
 /// (i32) -> (), with a memory of one page.
 fn with_body(body: &[u8]) -> Vec<u8> {

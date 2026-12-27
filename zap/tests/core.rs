@@ -654,6 +654,48 @@ fn float_branches_selects_lanes_and_jump_tables() -> Result<()> {
                   local.get 2 {ty}.const 0 local.get 0 local.get 1 {ty}.{op} select)
                 (func (export "{ty}{op}c") (param {ty} {ty} {ty}) (result {ty})
                   local.get 2 {ty}.const 3 local.get 0 local.get 1 {ty}.{op} select)
+                (func (export "{ty}{op}m") (param {ty} {ty} {ty}) (result {ty})
+                  local.get 0 local.get 1 local.get 0 local.get 1 {ty}.{op} select)
+                (func (export "{ty}{op}ml") (param {ty} {ty} {ty} i32) (result {ty}) (local {ty})
+                  loop
+                    local.get 0 local.get 1 local.get 0 local.get 1 {ty}.{op} select local.set 4
+                    local.get 3 i32.const 1 i32.sub local.tee 3 br_if 0 end
+                  local.get 4)
+                (func (export "{ty}{op}x") (param {ty} {ty} {ty}) (result {ty})
+                  local.get 1 local.get 0 local.get 0 local.get 1 {ty}.{op} select)
+                (func (export "{ty}{op}xl") (param {ty} {ty} {ty} i32) (result {ty}) (local {ty})
+                  loop
+                    local.get 1 local.get 0 local.get 0 local.get 1 {ty}.{op} select local.set 4
+                    local.get 3 i32.const 1 i32.sub local.tee 3 br_if 0 end
+                  local.get 4)
+                (func (export "{ty}{op}mc") (param {ty} {ty} {ty}) (result {ty})
+                  local.get 0 {ty}.const 1 local.get 0 {ty}.const 1 {ty}.{op} select)
+                (func (export "{ty}{op}mcl") (param {ty} {ty} {ty} i32) (result {ty}) (local {ty})
+                  loop
+                    local.get 0 {ty}.const 1 local.get 0 {ty}.const 1 {ty}.{op} select local.set 4
+                    local.get 3 i32.const 1 i32.sub local.tee 3 br_if 0 end
+                  local.get 4)
+                (func (export "{ty}{op}xc") (param {ty} {ty} {ty}) (result {ty})
+                  {ty}.const 1 local.get 0 local.get 0 {ty}.const 1 {ty}.{op} select)
+                (func (export "{ty}{op}xcl") (param {ty} {ty} {ty} i32) (result {ty}) (local {ty})
+                  loop
+                    {ty}.const 1 local.get 0 local.get 0 {ty}.const 1 {ty}.{op} select local.set 4
+                    local.get 3 i32.const 1 i32.sub local.tee 3 br_if 0 end
+                  local.get 4)
+                (func (export "{ty}{op}o") (param {ty} {ty} {ty}) (result {ty})
+                  {ty}.const 3 local.get 2 local.get 0 local.get 1 {ty}.{op} select)
+                (func (export "{ty}{op}ol") (param {ty} {ty} {ty} i32) (result {ty}) (local {ty})
+                  loop
+                    {ty}.const 3 local.get 2 local.get 0 local.get 1 {ty}.{op} select local.set 4
+                    local.get 3 i32.const 1 i32.sub local.tee 3 br_if 0 end
+                  local.get 4)
+                (func (export "{ty}{op}p") (param {ty} {ty} {ty}) (result {ty})
+                  local.get 2 {ty}.const 3 local.get 0 local.get 1 {ty}.{op} select)
+                (func (export "{ty}{op}pl") (param {ty} {ty} {ty} i32) (result {ty}) (local {ty})
+                  loop
+                    local.get 2 {ty}.const 3 local.get 0 local.get 1 {ty}.{op} select local.set 4
+                    local.get 3 i32.const 1 i32.sub local.tee 3 br_if 0 end
+                  local.get 4)
                 (func (export "{ty}{op}sl") (param {ty} {ty} {ty} i32) (result {ty}) (local {ty} {ty})
                   loop
                     local.get 2 {ty}.const 0 local.get 0 local.get 1 {ty}.{op} select local.set 4
@@ -745,6 +787,166 @@ fn float_branches_selects_lanes_and_jump_tables() -> Result<()> {
             local.get 4 local.get 1 local.get 3 i32.const 1 i32.and select local.set 0
             local.get 3 i32.const 1 i32.sub local.tee 3 br_if 0 end
           local.get 0 local.get 4 f64.add)
+        (func (export "i32eqpick") (param i32 i32 i32 i32) (result i32)
+          local.get 2 local.get 3 local.get 0 local.get 1 i32.eq select)
+        (func (export "i32eqpickc") (param i32 i32) (result i32) (local i32)
+          loop
+            local.get 0 i32.const 7 i32.add i32.const 0 local.get 0 local.get 1 i32.eq select local.set 2
+            local.get 2 local.get 1 local.get 1 i32.const 5 i32.eq select local.set 2
+            i32.const 0 br_if 0 end
+          local.get 2)
+        (func (export "i32nepick") (param i32 i32 i32 i32) (result i32)
+          local.get 2 local.get 3 local.get 0 local.get 1 i32.ne select)
+        (func (export "i32nepickc") (param i32 i32) (result i32) (local i32)
+          loop
+            local.get 0 i32.const 7 i32.add i32.const 0 local.get 0 local.get 1 i32.ne select local.set 2
+            local.get 2 local.get 1 local.get 1 i32.const 5 i32.ne select local.set 2
+            i32.const 0 br_if 0 end
+          local.get 2)
+        (func (export "i32lt_spick") (param i32 i32 i32 i32) (result i32)
+          local.get 2 local.get 3 local.get 0 local.get 1 i32.lt_s select)
+        (func (export "i32lt_spickc") (param i32 i32) (result i32) (local i32)
+          loop
+            local.get 0 i32.const 7 i32.add i32.const 0 local.get 0 local.get 1 i32.lt_s select local.set 2
+            local.get 2 local.get 1 local.get 1 i32.const 5 i32.lt_s select local.set 2
+            i32.const 0 br_if 0 end
+          local.get 2)
+        (func (export "i32lt_upick") (param i32 i32 i32 i32) (result i32)
+          local.get 2 local.get 3 local.get 0 local.get 1 i32.lt_u select)
+        (func (export "i32lt_upickc") (param i32 i32) (result i32) (local i32)
+          loop
+            local.get 0 i32.const 7 i32.add i32.const 0 local.get 0 local.get 1 i32.lt_u select local.set 2
+            local.get 2 local.get 1 local.get 1 i32.const 5 i32.lt_u select local.set 2
+            i32.const 0 br_if 0 end
+          local.get 2)
+        (func (export "i32gt_spick") (param i32 i32 i32 i32) (result i32)
+          local.get 2 local.get 3 local.get 0 local.get 1 i32.gt_s select)
+        (func (export "i32gt_spickc") (param i32 i32) (result i32) (local i32)
+          loop
+            local.get 0 i32.const 7 i32.add i32.const 0 local.get 0 local.get 1 i32.gt_s select local.set 2
+            local.get 2 local.get 1 local.get 1 i32.const 5 i32.gt_s select local.set 2
+            i32.const 0 br_if 0 end
+          local.get 2)
+        (func (export "i32gt_upick") (param i32 i32 i32 i32) (result i32)
+          local.get 2 local.get 3 local.get 0 local.get 1 i32.gt_u select)
+        (func (export "i32gt_upickc") (param i32 i32) (result i32) (local i32)
+          loop
+            local.get 0 i32.const 7 i32.add i32.const 0 local.get 0 local.get 1 i32.gt_u select local.set 2
+            local.get 2 local.get 1 local.get 1 i32.const 5 i32.gt_u select local.set 2
+            i32.const 0 br_if 0 end
+          local.get 2)
+        (func (export "i32le_spick") (param i32 i32 i32 i32) (result i32)
+          local.get 2 local.get 3 local.get 0 local.get 1 i32.le_s select)
+        (func (export "i32le_spickc") (param i32 i32) (result i32) (local i32)
+          loop
+            local.get 0 i32.const 7 i32.add i32.const 0 local.get 0 local.get 1 i32.le_s select local.set 2
+            local.get 2 local.get 1 local.get 1 i32.const 5 i32.le_s select local.set 2
+            i32.const 0 br_if 0 end
+          local.get 2)
+        (func (export "i32le_upick") (param i32 i32 i32 i32) (result i32)
+          local.get 2 local.get 3 local.get 0 local.get 1 i32.le_u select)
+        (func (export "i32le_upickc") (param i32 i32) (result i32) (local i32)
+          loop
+            local.get 0 i32.const 7 i32.add i32.const 0 local.get 0 local.get 1 i32.le_u select local.set 2
+            local.get 2 local.get 1 local.get 1 i32.const 5 i32.le_u select local.set 2
+            i32.const 0 br_if 0 end
+          local.get 2)
+        (func (export "i32ge_spick") (param i32 i32 i32 i32) (result i32)
+          local.get 2 local.get 3 local.get 0 local.get 1 i32.ge_s select)
+        (func (export "i32ge_spickc") (param i32 i32) (result i32) (local i32)
+          loop
+            local.get 0 i32.const 7 i32.add i32.const 0 local.get 0 local.get 1 i32.ge_s select local.set 2
+            local.get 2 local.get 1 local.get 1 i32.const 5 i32.ge_s select local.set 2
+            i32.const 0 br_if 0 end
+          local.get 2)
+        (func (export "i32ge_upick") (param i32 i32 i32 i32) (result i32)
+          local.get 2 local.get 3 local.get 0 local.get 1 i32.ge_u select)
+        (func (export "i32ge_upickc") (param i32 i32) (result i32) (local i32)
+          loop
+            local.get 0 i32.const 7 i32.add i32.const 0 local.get 0 local.get 1 i32.ge_u select local.set 2
+            local.get 2 local.get 1 local.get 1 i32.const 5 i32.ge_u select local.set 2
+            i32.const 0 br_if 0 end
+          local.get 2)
+        (func (export "i64eqpick") (param i64 i64 i64 i64) (result i64)
+          local.get 2 local.get 3 local.get 0 local.get 1 i64.eq select)
+        (func (export "i64eqpickc") (param i64 i64) (result i64) (local i64)
+          loop
+            local.get 0 i64.const 7 i64.add i64.const 0 local.get 0 local.get 1 i64.eq select local.set 2
+            local.get 2 local.get 1 local.get 1 i64.const 5 i64.eq select local.set 2
+            i64.const 0 i32.wrap_i64 br_if 0 end
+          local.get 2)
+        (func (export "i64nepick") (param i64 i64 i64 i64) (result i64)
+          local.get 2 local.get 3 local.get 0 local.get 1 i64.ne select)
+        (func (export "i64nepickc") (param i64 i64) (result i64) (local i64)
+          loop
+            local.get 0 i64.const 7 i64.add i64.const 0 local.get 0 local.get 1 i64.ne select local.set 2
+            local.get 2 local.get 1 local.get 1 i64.const 5 i64.ne select local.set 2
+            i64.const 0 i32.wrap_i64 br_if 0 end
+          local.get 2)
+        (func (export "i64lt_spick") (param i64 i64 i64 i64) (result i64)
+          local.get 2 local.get 3 local.get 0 local.get 1 i64.lt_s select)
+        (func (export "i64lt_spickc") (param i64 i64) (result i64) (local i64)
+          loop
+            local.get 0 i64.const 7 i64.add i64.const 0 local.get 0 local.get 1 i64.lt_s select local.set 2
+            local.get 2 local.get 1 local.get 1 i64.const 5 i64.lt_s select local.set 2
+            i64.const 0 i32.wrap_i64 br_if 0 end
+          local.get 2)
+        (func (export "i64lt_upick") (param i64 i64 i64 i64) (result i64)
+          local.get 2 local.get 3 local.get 0 local.get 1 i64.lt_u select)
+        (func (export "i64lt_upickc") (param i64 i64) (result i64) (local i64)
+          loop
+            local.get 0 i64.const 7 i64.add i64.const 0 local.get 0 local.get 1 i64.lt_u select local.set 2
+            local.get 2 local.get 1 local.get 1 i64.const 5 i64.lt_u select local.set 2
+            i64.const 0 i32.wrap_i64 br_if 0 end
+          local.get 2)
+        (func (export "i64gt_spick") (param i64 i64 i64 i64) (result i64)
+          local.get 2 local.get 3 local.get 0 local.get 1 i64.gt_s select)
+        (func (export "i64gt_spickc") (param i64 i64) (result i64) (local i64)
+          loop
+            local.get 0 i64.const 7 i64.add i64.const 0 local.get 0 local.get 1 i64.gt_s select local.set 2
+            local.get 2 local.get 1 local.get 1 i64.const 5 i64.gt_s select local.set 2
+            i64.const 0 i32.wrap_i64 br_if 0 end
+          local.get 2)
+        (func (export "i64gt_upick") (param i64 i64 i64 i64) (result i64)
+          local.get 2 local.get 3 local.get 0 local.get 1 i64.gt_u select)
+        (func (export "i64gt_upickc") (param i64 i64) (result i64) (local i64)
+          loop
+            local.get 0 i64.const 7 i64.add i64.const 0 local.get 0 local.get 1 i64.gt_u select local.set 2
+            local.get 2 local.get 1 local.get 1 i64.const 5 i64.gt_u select local.set 2
+            i64.const 0 i32.wrap_i64 br_if 0 end
+          local.get 2)
+        (func (export "i64le_spick") (param i64 i64 i64 i64) (result i64)
+          local.get 2 local.get 3 local.get 0 local.get 1 i64.le_s select)
+        (func (export "i64le_spickc") (param i64 i64) (result i64) (local i64)
+          loop
+            local.get 0 i64.const 7 i64.add i64.const 0 local.get 0 local.get 1 i64.le_s select local.set 2
+            local.get 2 local.get 1 local.get 1 i64.const 5 i64.le_s select local.set 2
+            i64.const 0 i32.wrap_i64 br_if 0 end
+          local.get 2)
+        (func (export "i64le_upick") (param i64 i64 i64 i64) (result i64)
+          local.get 2 local.get 3 local.get 0 local.get 1 i64.le_u select)
+        (func (export "i64le_upickc") (param i64 i64) (result i64) (local i64)
+          loop
+            local.get 0 i64.const 7 i64.add i64.const 0 local.get 0 local.get 1 i64.le_u select local.set 2
+            local.get 2 local.get 1 local.get 1 i64.const 5 i64.le_u select local.set 2
+            i64.const 0 i32.wrap_i64 br_if 0 end
+          local.get 2)
+        (func (export "i64ge_spick") (param i64 i64 i64 i64) (result i64)
+          local.get 2 local.get 3 local.get 0 local.get 1 i64.ge_s select)
+        (func (export "i64ge_spickc") (param i64 i64) (result i64) (local i64)
+          loop
+            local.get 0 i64.const 7 i64.add i64.const 0 local.get 0 local.get 1 i64.ge_s select local.set 2
+            local.get 2 local.get 1 local.get 1 i64.const 5 i64.ge_s select local.set 2
+            i64.const 0 i32.wrap_i64 br_if 0 end
+          local.get 2)
+        (func (export "i64ge_upick") (param i64 i64 i64 i64) (result i64)
+          local.get 2 local.get 3 local.get 0 local.get 1 i64.ge_u select)
+        (func (export "i64ge_upickc") (param i64 i64) (result i64) (local i64)
+          loop
+            local.get 0 i64.const 7 i64.add i64.const 0 local.get 0 local.get 1 i64.ge_u select local.set 2
+            local.get 2 local.get 1 local.get 1 i64.const 5 i64.ge_u select local.set 2
+            i64.const 0 i32.wrap_i64 br_if 0 end
+          local.get 2)
         (func (export "f32w") (param f32 f32 i32) (result f32)
           loop local.get 0 local.get 1 local.get 0 local.get 1 f32.add local.tee 0
             f32.mul f32.sub local.set 1
@@ -840,6 +1042,37 @@ fn float_branches_selects_lanes_and_jump_tables() -> Result<()> {
                 assert_eq!(i.call::<_, f32>(&format!("f32{op}z"), (x, y, 7f32))?, if yes { 7. } else { 0. }, "{at}");
                 assert_eq!(i.call::<_, f64>(&format!("f64{op}c"), (a, b, 7f64))?, if yes { 7. } else { 3. }, "{at}");
                 assert_eq!(i.call::<_, f32>(&format!("f32{op}c"), (x, y, 7f32))?, if yes { 7. } else { 3. }, "{at}");
+                // The shapes of a minimum, a maximum and a clamp, and a
+                // constant on either side: bit for bit, NaNs and zeros
+                // of either sign included.
+                let one = holds(op, a, 1.);
+                let shapes = [
+                    ("m", if yes { a } else { b }),
+                    ("x", if yes { b } else { a }),
+                    ("mc", if one { a } else { 1. }),
+                    ("xc", if one { 1. } else { a }),
+                    ("o", if yes { 3. } else { -7.5 }),
+                    ("p", if yes { -7.5 } else { 3. }),
+                ];
+                for (shape, want) in shapes {
+                    // (The narrow result is picked from the narrow values.)
+                    let narrow = match shape {
+                        "m" => if yes { x } else { y },
+                        "x" => if yes { y } else { x },
+                        "mc" => if one { x } else { 1. },
+                        "xc" => if one { 1. } else { x },
+                        _ => want as f32,
+                    };
+                    let at = format!("{at}, shape {shape}");
+                    let got = i.call::<_, f64>(&format!("f64{op}{shape}"), (a, b, -7.5f64))?;
+                    assert_eq!(got.to_bits(), want.to_bits(), "{at}");
+                    let got = i.call::<_, f64>(&format!("f64{op}{shape}l"), (a, b, -7.5f64, 2))?;
+                    assert_eq!(got.to_bits(), want.to_bits(), "{at}, in a loop");
+                    let got = i.call::<_, f32>(&format!("f32{op}{shape}"), (x, y, -7.5f32))?;
+                    assert_eq!(got.to_bits(), narrow.to_bits(), "{at}");
+                    let got = i.call::<_, f32>(&format!("f32{op}{shape}l"), (x, y, -7.5f32, 2))?;
+                    assert_eq!(got.to_bits(), narrow.to_bits(), "{at}, in a loop");
+                }
                 assert_eq!(i.call::<_, f64>(&format!("f64{op}sl"), (a, b, 7f64, 3))?, both, "{at}");
                 assert_eq!(i.call::<_, f32>(&format!("f32{op}sl"), (x, y, 7f32, 3))?, both as f32, "{at}");
             }
@@ -919,6 +1152,56 @@ fn float_branches_selects_lanes_and_jump_tables() -> Result<()> {
         whole.1 = old - whole.1 * whole.0;
     }
     assert_eq!(i.call::<_, f64>("f64w", (1.5f64, 0.25f64, 3))?, model.0 + model.1);
+    // An integer comparison that decides a `select`.
+    let names = ["eq", "ne", "lt_s", "lt_u", "gt_s", "gt_u", "le_s", "le_u", "ge_s", "ge_u"];
+    let edge = [0i64, 1, 5, -1, -5, i64::MIN, i64::MAX, 0x7fff_ffff, 0x8000_0000, 0xffff_ffff];
+    for (n, name) in names.into_iter().enumerate() {
+        for a in edge {
+            for b in edge {
+                let wide = |a: i64, b: i64| match n {
+                    0 => a == b,
+                    1 => a != b,
+                    2 => a < b,
+                    3 => (a as u64) < b as u64,
+                    4 => a > b,
+                    5 => a as u64 > b as u64,
+                    6 => a <= b,
+                    7 => a as u64 <= b as u64,
+                    8 => a >= b,
+                    _ => a as u64 >= b as u64,
+                };
+                let narrow = |a: i32, b: i32| match n & 1 {
+                    _ if n < 2 => wide(a as i64, b as i64),
+                    0 => wide(a as i64, b as i64),
+                    _ => wide(a as u32 as i64, b as u32 as i64),
+                };
+                let (x, y) = (a as i32, b as i32);
+                let at = format!("{name} of {a} and {b}");
+                assert_eq!(
+                    i.call::<_, i64>(&format!("i64{name}pick"), (a, b, 11i64, 22i64))?,
+                    if wide(a, b) { 11 } else { 22 },
+                    "{at}"
+                );
+                assert_eq!(
+                    i.call::<_, i32>(&format!("i32{name}pick"), (x, y, 11, 22))?,
+                    if narrow(x, y) { 11 } else { 22 },
+                    "{at}"
+                );
+                let first = if wide(a, b) { a.wrapping_add(7) } else { 0 };
+                assert_eq!(
+                    i.call::<_, i64>(&format!("i64{name}pickc"), (a, b))?,
+                    if wide(b, 5) { first } else { b },
+                    "{at}"
+                );
+                let first = if narrow(x, y) { x.wrapping_add(7) } else { 0 };
+                assert_eq!(
+                    i.call::<_, i32>(&format!("i32{name}pickc"), (x, y))?,
+                    if narrow(y, 5) { first } else { y },
+                    "{at}"
+                );
+            }
+        }
+    }
     // A float `select` on an integer condition.
     for cond in [0, 1, -1, 256] {
         let pick = |a: f64, b: f64| if cond != 0 { a } else { b };
@@ -1077,5 +1360,228 @@ fn a_stack_walk_passes_functions_that_save_float_registers() -> Result<()> {
     for frames in seen.iter() {
         assert!(frames.ends_with(callers), "{frames:x?} does not end with {callers:x?}");
     }
+    Ok(())
+}
+
+/// A conditional branch forward over more than a megabyte of native
+/// code, which is past what one AArch64 instruction reaches: the function
+/// is compiled for every target, and here it runs.
+#[test]
+fn a_branch_over_a_megabyte_of_code() -> Result<()> {
+    let many = 120_000;
+    let mut wat = String::from(
+        "(module (func (export \"far\") (param i32 i32) (result i32)
+          block local.get 1 br_if 0\n",
+    );
+    for _ in 0..many {
+        wat += "local.get 0 i32.const 0x12345 i32.add local.set 0\n";
+    }
+    wat += "end local.get 0))";
+    let wasm = wat::parse_str(&wat)?;
+    for target in [Target::Aarch64Linux, Target::X64Linux, Target::X64Windows] {
+        let engine = Engine::new(Config { target, threads: 1, ..Default::default() })?;
+        let module = engine.compile(&wasm)?;
+        if target == Target::Aarch64Linux {
+            assert!(module.stats().code_bytes > 1 << 20);
+        }
+    }
+    let mut i = instance(&wat)?;
+    assert_eq!(i.call::<_, i32>("far", (7, 1))?, 7);
+    assert_eq!(i.call::<_, i32>("far", (7, 0))?, 7i32.wrapping_add(many * 0x12345));
+    Ok(())
+}
+
+/// A float written to a local in the frame with `local.tee` and used
+/// again: from the register it was made in, also where the local is set
+/// to something else before the use, or a label or a call lies between.
+#[test]
+fn a_float_teed_to_the_frame_is_used_from_its_register() -> Result<()> {
+    let mut wat = String::from("(module (func $id (param f64) (result f64) local.get 0)\n");
+    for ty in ["f32", "f64"] {
+        wat += &format!(
+            r#"(func (export "{ty}twice") (param {ty} {ty}) (result {ty}) (local {ty})
+              local.get 0 local.get 1 {ty}.mul local.tee 2 local.get 2 {ty}.add local.get 2 {ty}.mul)
+            (func (export "{ty}reset") (param {ty} {ty} {ty}) (result {ty}) (local {ty})
+              local.get 0 local.get 1 {ty}.mul local.tee 3
+              local.get 2 local.set 3
+              local.get 3 {ty}.sub)
+            (func (export "{ty}label") (param {ty} {ty} i32) (result {ty}) (local {ty})
+              local.get 0 local.get 1 {ty}.sub local.tee 3
+              block local.get 2 br_if 0 local.get 0 local.set 3 end
+              local.get 3 {ty}.mul)
+            (func (export "{ty}call") (param {ty} {ty}) (result {ty}) (local {ty})
+              local.get 0 local.get 1 {ty}.div local.tee 2
+              f64.const 3 call $id drop
+              local.get 2 {ty}.add
+              local.get 0 {ty}.sqrt local.tee 2 {ty}.add local.get 2 {ty}.add)
+            (func (export "{ty}chain") (param {ty} {ty}) (result {ty}) (local {ty} {ty} {ty} {ty} {ty})
+              local.get 0 local.get 1 {ty}.add local.tee 2
+              local.get 0 local.get 1 {ty}.sub local.tee 3
+              local.get 0 local.get 1 {ty}.mul local.tee 4
+              local.get 0 local.get 1 {ty}.div local.tee 5
+              local.get 2 local.get 3 {ty}.mul local.tee 6
+              {ty}.add {ty}.sub {ty}.mul {ty}.sub
+              local.get 2 {ty}.add local.get 3 {ty}.add local.get 4 {ty}.add
+              local.get 5 {ty}.add local.get 6 {ty}.add)
+            "#
+        );
+    }
+    wat += ")";
+    let mut i = instance(&wat)?;
+    for (a, b) in [(1.5f64, 0.25f64), (-7.0, 3.0), (0.1, 1e10), (9.0, -0.0)] {
+        let chain = |a: f64, b: f64| {
+            let (l2, l3, l4, l5) = (a + b, a - b, a * b, a / b);
+            let l6 = l2 * l3;
+            l2 - l3 * (l4 - (l5 + l6)) + l2 + l3 + l4 + l5 + l6
+        };
+        let chain32 = |a: f32, b: f32| {
+            let (l2, l3, l4, l5) = (a + b, a - b, a * b, a / b);
+            let l6 = l2 * l3;
+            l2 - l3 * (l4 - (l5 + l6)) + l2 + l3 + l4 + l5 + l6
+        };
+        let (x, y) = (a as f32, b as f32);
+        assert_eq!(i.call::<_, f64>("f64twice", (a, b))?, (a * b + a * b) * (a * b));
+        assert_eq!(i.call::<_, f32>("f32twice", (x, y))?, (x * y + x * y) * (x * y));
+        assert_eq!(i.call::<_, f64>("f64reset", (a, b, 5f64))?, a * b - 5.);
+        assert_eq!(i.call::<_, f32>("f32reset", (x, y, 5f32))?, x * y - 5.);
+        for taken in [0, 1] {
+            let other = if taken != 0 { a - b } else { a };
+            assert_eq!(i.call::<_, f64>("f64label", (a, b, taken))?, (a - b) * other);
+            let other = if taken != 0 { x - y } else { x };
+            assert_eq!(i.call::<_, f32>("f32label", (x, y, taken))?, (x - y) * other);
+        }
+        let bits = |v: f64| v.to_bits();
+        assert_eq!(bits(i.call::<_, f64>("f64call", (a, b))?), bits(a / b + a / b + a.sqrt() + a.sqrt()));
+        assert_eq!(
+            i.call::<_, f32>("f32call", (x, y))?.to_bits(),
+            (x / y + x / y + x.sqrt() + x.sqrt()).to_bits()
+        );
+        assert_eq!(bits(i.call::<_, f64>("f64chain", (a, b))?), bits(chain(a, b)));
+        assert_eq!(i.call::<_, f32>("f32chain", (x, y))?.to_bits(), chain32(x, y).to_bits());
+    }
+    Ok(())
+}
+
+/// Globals read and written without a frame slot, a function's result
+/// left where its caller reads it, and memory used after a call with the
+/// memory's address still in its register: also when the function called
+/// grew the memory, and when it threw after it did.
+#[test]
+fn globals_results_and_memory_after_calls() -> Result<()> {
+    let mut i = instance(
+        r#"(module (memory 1 4) (tag $t)
+        (global $i (mut i32) (i32.const 5)) (global $l (mut i64) (i64.const -6))
+        (global $f (mut f32) (f32.const 1.5)) (global $d (mut f64) (f64.const -2.5))
+        (func (export "sets") (param i32 i64 f32 f64)
+          local.get 0 global.set $i local.get 1 global.set $l
+          local.get 2 global.set $f local.get 3 global.set $d)
+        (func (export "made") (param i32 i64 f32 f64) (local i32)
+          loop
+            local.get 0 i32.const 3 i32.add global.set $i
+            local.get 1 local.get 1 i64.mul global.set $l
+            local.get 2 local.get 2 f32.add global.set $f
+            local.get 3 f64.sqrt global.set $d
+            i32.const 0 br_if 0 end)
+        (func (export "constants")
+          i32.const -77 global.set $i i64.const 0x123456789a global.set $l
+          f32.const 0.25 global.set $f f64.const 1e100 global.set $d)
+        (func (export "geti") (result i32) global.get $i)
+        (func (export "getl") (result i64) global.get $l)
+        (func (export "getf") (result f32) global.get $f)
+        (func (export "getd") (result f64) global.get $d)
+        (func (export "sum") (param i32) (result i64) (local i32 i64 i64)
+          loop
+            global.get $i local.set 1
+            global.get $l local.set 2
+            local.get 3 local.get 1 i64.extend_i32_s i64.add local.get 2 i64.add
+            global.get $i i64.extend_i32_u i64.add local.set 3
+            local.get 1 i32.const 1 i32.add global.set $i
+            local.get 0 i32.const 1 i32.sub local.tee 0 br_if 0 end
+          local.get 3)
+
+        (func (export "r_reg") (param i32 i32) (result i32) (local i32)
+          loop local.get 0 local.get 1 i32.add local.set 2 i32.const 0 br_if 0 end
+          local.get 2 i32.const 1 i32.add)
+        (func (export "r_const") (param i32) (result i64) (local i64) i64.const 0x1234567890)
+        (func (export "r_local") (param f32 i32) (result f32) (local f32) local.get 0)
+        (func (export "r_none") (result i32) i32.const 9 i32.const 4 i32.sub)
+        (func (export "r_return") (param i32 i32) (result i32) (local i32)
+          local.get 0 if local.get 1 i32.const 7 i32.mul return end
+          local.get 1 i32.const 1 i32.sub)
+        (func (export "r_br") (param i32 i32) (result i32) (local i32)
+          block local.get 1 i32.const 2 i32.shl local.get 0 br_if 1 drop end
+          local.get 1 i32.const 100 i32.add local.tee 2 br 0)
+        (func (export "r_table") (param i32 i32) (result i32) (local i32)
+          block (result i32)
+            block (result i32)
+              local.get 1 i32.const 5 i32.add local.get 0 br_table 0 1 2 0
+            end
+            i32.const 1000 i32.add return
+          end
+          i32.const 2000 i32.add)
+        (func (export "r_two") (param i32 i64) (result i64 i32) (local i32)
+          local.get 1 i64.const 1 i64.add local.get 0 i32.const 2 i32.mul)
+        (func (export "r_float") (param f64 f64) (result f64) (local f64)
+          loop local.get 0 local.get 1 f64.mul local.set 2 i32.const 0 br_if 0 end
+          local.get 2 local.get 0 f64.add)
+
+        (func $id (param i32) (result i32) local.get 0)
+        (func $grow (param i32) (result i32) local.get 0 memory.grow)
+        (func $grow_throw (param i32) local.get 0 memory.grow drop throw $t)
+        (func (export "after") (param i32 i32) (result i32) (local i32)
+          local.get 0 local.get 1 i32.store
+          local.get 0 call $id local.set 2
+          local.get 2 i32.load local.get 0 i32.load offset=0 i32.add)
+        (func (export "grown") (param i32) (result i32) (local i32)
+          i32.const 16 i32.const 41 i32.store
+          i32.const 1 call $grow local.set 1
+          local.get 0 i32.const 0x01020304 i32.store
+          local.get 0 i32.load i32.const 16 i32.load i32.add local.get 1 i32.add)
+        (func (export "thrown") (param i32) (result i32)
+          i32.const 16 i32.const 43 i32.store
+          block
+            try_table (catch $t 0) i32.const 1 call $grow_throw end
+            i32.const -1 return
+          end
+          local.get 0 i32.const 0x0a0b0c0d i32.store
+          local.get 0 i32.load i32.const 16 i32.load i32.add memory.size i32.add))"#,
+    )?;
+    let globals = |i: &mut Instance<()>| -> Result<(i32, i64, f32, f64)> {
+        Ok((i.call("geti", ())?, i.call("getl", ())?, i.call("getf", ())?, i.call("getd", ())?))
+    };
+    assert_eq!(globals(&mut i)?, (5, -6, 1.5, -2.5));
+    i.call::<_, ()>("sets", (-1, i64::MIN, -0.5f32, 8.25f64))?;
+    assert_eq!(globals(&mut i)?, (-1, i64::MIN, -0.5, 8.25));
+    i.call::<_, ()>("made", (i32::MAX, 1i64 << 33, 0.75f32, 9f64))?;
+    assert_eq!(globals(&mut i)?, (i32::MIN + 2, 0, 1.5, 3.));
+    i.call::<_, ()>("constants", ())?;
+    assert_eq!(globals(&mut i)?, (-77, 0x12_3456_789a, 0.25, 1e100));
+    // (Each round adds the counter twice, as signed and as unsigned.)
+    let mut want = 0i64;
+    for n in -77..-74i64 {
+        want += n + 0x12_3456_789a + (n as u32 as i64);
+    }
+    assert_eq!(i.call::<_, i64>("sum", 3)?, want);
+    assert_eq!(i.call::<_, i32>("geti", ())?, -74);
+
+    assert_eq!(i.call::<_, i32>("r_reg", (40, 2))?, 43);
+    assert_eq!(i.call::<_, i64>("r_const", 1)?, 0x12_3456_7890);
+    assert_eq!(i.call::<_, f32>("r_local", (2.5f32, 1))?, 2.5);
+    assert_eq!(i.call::<_, i32>("r_none", ())?, 5);
+    assert_eq!(i.call::<_, i32>("r_return", (1, 6))?, 42);
+    assert_eq!(i.call::<_, i32>("r_return", (0, 6))?, 5);
+    assert_eq!(i.call::<_, i32>("r_br", (1, 6))?, 24);
+    assert_eq!(i.call::<_, i32>("r_br", (0, 6))?, 106);
+    assert_eq!(i.call::<_, i32>("r_table", (0, 1))?, 1006);
+    assert_eq!(i.call::<_, i32>("r_table", (1, 1))?, 2006);
+    assert_eq!(i.call::<_, i32>("r_table", (2, 1))?, 6);
+    assert_eq!(i.call::<_, i32>("r_table", (9, 1))?, 1006);
+    assert_eq!(i.call::<_, (i64, i32)>("r_two", (21, 9i64))?, (10, 42));
+    assert_eq!(i.call::<_, f64>("r_float", (1.5f64, 4f64))?, 7.5);
+
+    assert_eq!(i.call::<_, i32>("after", (64, 21))?, 42);
+    // (An address in the page that the call adds.)
+    assert_eq!(i.call::<_, i32>("grown", 65536 + 8)?, 0x0102_0304 + 41 + 1);
+    assert_eq!(i.call::<_, i32>("thrown", 2 * 65536 + 8)?, 0x0a0b_0c0d + 43 + 3);
     Ok(())
 }

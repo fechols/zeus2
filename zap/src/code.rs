@@ -21,7 +21,8 @@
 //! | Float and vector results waiting for their use | xmm2 to xmm5 | v24 to v31 |
 //! | Float and vector locals | xmm6 to xmm15 on Windows, xmm2 to xmm5 on Linux | v2 to v5, v16 to v23, d8 to d15 |
 //! | The frame, the instance and the memory | rbx, rbp, rsi | x19, x20, x8 |
-//! | Never | rdi on Windows, xmm6 to xmm15 on Linux | x17, x18, x29 |
+//! | The address in memory that one integer local points to | | x17 |
+//! | Never | rdi on Windows, xmm6 to xmm15 on Linux | x18, x29 |
 //!
 //! - A lowering writes the registers of the first row and the register it
 //!   was given for its result. It may read an operand from any other, and
@@ -32,7 +33,19 @@
 //! - rsi/x8 holds the address of the memory, which never changes. On
 //!   Windows every callee keeps rsi. On Linux and AArch64 a call does
 //!   not, and passes an argument in it besides: `Code::returned` loads
-//!   it again after each one, and nothing else writes it.
+//!   it again after each call of the runtime, and nothing else writes it.
+//!   A compiled function returns with it loaded when it returns `OK`, so
+//!   `Code::call` does not load it again; where a call fails, the code
+//!   that follows calls the runtime before it reads memory.
+//! - On AArch64 a local's register may be the destination of a vector
+//!   result: the sequence then reads its other operands before it writes
+//!   the result (`Translator::vector_target`).
+//! - x17 is written by `Code::address` alone, and `Code::near` says which
+//!   local's address it holds and how far from it the memory is known to
+//!   reach. A label, a call and `Code::forget`, which `local.set` and
+//!   `local.tee` of that local call, end what it says: a way to write a
+//!   local's register that passes none of them makes a store go to the
+//!   local's old address, or go unchecked.
 //! - On Windows a function saves the registers among xmm6 to xmm15 that
 //!   hold its locals, and rsi, in its prologue, and `unwind.rs` describes
 //!   those bytes to the system. A change to one is a change to the other.
@@ -64,6 +77,16 @@ pub(crate) const THROWN: u32 = 5;
 mod scalar;
 mod state;
 mod vectors;
+
+/// The local in integer register `reg` (x21..x28) points to memory that
+/// is in bounds for `end` bytes, and with `held` x17 is the address it
+/// points to.
+#[derive(Clone, Copy)]
+struct Near {
+    reg: u32,
+    end: u64,
+    held: bool,
+}
 
 #[derive(Default, Clone, Copy)]
 pub(crate) struct Cpu {
@@ -152,6 +175,13 @@ pub(crate) struct Code {
     /// Where a branch's offset goes, its target, and whether the branch is
     /// the far half of a conditional pair on AArch64 (see `finish`).
     fixups: Vec<(usize, Label, bool)>,
+    /// AArch64 conditional branches forward in their one-instruction
+    /// form, and where each goes.
+    shorts: Vec<(usize, Label)>,
+    /// Write such branches in the form that reaches any distance.
+    pub long: bool,
+    /// The function just finished had one that did not reach.
+    pub far: bool,
     /// The entries of jump tables: where one is, its target, and where
     /// its table starts, which the entry counts from.
     entries: Vec<(usize, Label, usize)>,
@@ -159,7 +189,15 @@ pub(crate) struct Code {
     /// instruction, each by its label and its targets' place in `cases`.
     tables: Vec<(Label, usize)>,
     cases: Vec<Label>,
+    /// On AArch64, what the accesses so far in this straight run have
+    /// shown of the memory at one local.
+    near: Option<Near>,
+    /// The register that `address` left the address in for `memory`,
+    /// and whether the access is to add its offset itself.
+    via: u32,
+    scaled: bool,
     pub exit: Label,
+    pub done: Label,
     pub bounds: Label,
     stack: Label,
     frame_patch: usize,
@@ -204,10 +242,17 @@ impl Code {
             bytes: Vec::new(),
             labels: vec![],
             fixups: vec![],
+            shorts: vec![],
+            long: false,
+            far: false,
             entries: vec![],
             tables: vec![],
             cases: vec![],
+            near: None,
+            via: 10,
+            scaled: false,
             exit: 0,
+            done: 0,
             bounds: 0,
             stack: 0,
             frame_patch: 0,
@@ -280,6 +325,7 @@ impl Code {
     }
     pub fn bind(&mut self, l: Label) {
         self.top = None;
+        self.near = None;
         self.labels[l] = self.bytes.len()
     }
     fn rel(&mut self, l: Label) {
@@ -301,6 +347,15 @@ impl Code {
                 && delta <= 1 << 20
             {
                 self.w(0x54000000 | ((0u32.wrapping_sub(delta as u32) >> 2 & 0x7ffff) << 5) | a);
+                return;
+            }
+            // Forward, one conditional instruction reaches a megabyte,
+            // which is further than nearly every function is long. One
+            // where it does not reach is compiled again with `long`: a
+            // branch over an unconditional one.
+            if !self.long {
+                self.shorts.push((self.bytes.len(), l));
+                self.w(0x54000000 | a);
                 return;
             }
             self.w(0x54000040 | (a ^ 1));
@@ -376,16 +431,36 @@ impl Code {
         }
         self.top = None;
     }
+    /// A constant in the fewest moves: the first sets every other
+    /// sixteen bits to zeros (MOVZ) or to ones (MOVN), whichever leaves
+    /// fewer to fill in.
     fn ai(&mut self, reg: u32, v: u64) {
-        if !v <= 65535 {
-            self.w(0x92800000 | ((!v as u32) << 5) | reg);
-            return;
+        let part = |v: u64, i: u32| ((v >> (i * 16)) & 65535) as u32;
+        // (A value of 32 bits with ones in one half: MOVN to the low
+        // word, which clears the high one.)
+        if v <= u32::MAX as u64 && v > 65535 {
+            let low = !v & 0xffff_ffff;
+            if let Some(i) = (0..2).find(|i| part(low, 1 - *i) == 0) {
+                self.w(0x12800000 | (i << 21) | (part(low, i) << 5) | reg);
+                return;
+            }
         }
-        self.w(0xd2800000 | (((v as u32) & 65535) << 5) | reg);
-        for i in 1..4 {
-            let part = ((v >> (i * 16)) & 65535) as u32;
-            if part != 0 {
-                self.w(0xf2800000 | (i << 21) | (part << 5) | reg)
+        let zeros = (0..4).filter(|i| part(v, *i) == 0).count();
+        let ones = (0..4).filter(|i| part(v, *i) == 65535).count();
+        let inverted = ones > zeros;
+        let fill = if inverted { !v } else { v };
+        let mut first = true;
+        for i in 0..4 {
+            let p = part(fill, i);
+            if p == 0 && !(first && i == 3) {
+                continue;
+            }
+            if first {
+                let ins = if inverted { 0x92800000 } else { 0xd2800000 };
+                self.w(ins | (i << 21) | (p << 5) | reg);
+                first = false
+            } else {
+                self.w(0xf2800000 | (i << 21) | (part(v, i) << 5) | reg)
             }
         }
     }
@@ -503,15 +578,20 @@ impl Code {
         self.vectors = [u32::MAX; 12];
         self.labels.clear();
         self.fixups.clear();
+        self.shorts.clear();
+        self.far = false;
         self.entries.clear();
         self.tables.clear();
         self.cases.clear();
+        self.near = None;
+        self.via = 10;
         self.top = None;
         self.dest = None;
         self.direct = false;
         self.fdest = None;
         self.first_site = self.sites.len();
         self.exit = self.label();
+        self.done = self.label();
         self.bounds = self.label();
         self.stack = self.label();
         // Preserve register pairs selected for integer locals across calls.
@@ -596,7 +676,8 @@ impl Code {
         } else {
             self.xi(0, value as u64)
         }
-        self.jump(self.exit)
+        // (Success goes past the exit's look at the status.)
+        self.jump(if value == 0 { self.done } else { self.exit })
     }
     pub fn finish(&mut self, slots: u32) -> Result<()> {
         ensure!(slots < 1 << 26, "function frame too large");
@@ -610,6 +691,7 @@ impl Code {
         }
         if self.sites.len() != self.first_site
             || self.fixups.iter().any(|&(_, label, _)| label == self.bounds)
+            || self.shorts.iter().any(|&(_, label)| label == self.bounds)
         {
             for (_, landing) in &mut self.sites[self.first_site..] {
                 *landing = u32::try_from(self.bytes.len())?;
@@ -633,7 +715,7 @@ impl Code {
         // Keep the successful return path free of host calls. On a fault
         // propagate each guest frame while the native stack unwinds.
         if let Some(index) = self.function {
-            let done = self.label();
+            let done = self.done;
             self.catch(done);
             if self.arm() {
                 self.w(0xaa0003e1); // x1 = status
@@ -674,6 +756,8 @@ impl Code {
                 self.xm(2, 0, crate::helpers::TRACE * 8)
             }
             self.bind(done);
+        } else {
+            self.bind(self.done)
         }
         if self.arm() {
             self.w(0xf9400bfe);
@@ -719,6 +803,18 @@ impl Code {
             let addr = self.labels[l];
             ensure!(addr != usize::MAX, "unresolved branch");
             self.patch(pos, i32::try_from(addr as i64 - table as i64)? as u32)
+        }
+        for i in 0..self.shorts.len() {
+            let (pos, l) = self.shorts[i];
+            let addr = self.labels[l];
+            ensure!(addr != usize::MAX, "unresolved branch");
+            let delta = addr as i64 - pos as i64;
+            if !(0..1 << 20).contains(&delta) {
+                self.far = true;
+                anyhow::bail!("a conditional branch does not reach")
+            }
+            let word = u32::from_le_bytes(self.bytes[pos..pos + 4].try_into().unwrap());
+            self.patch(pos, word | ((delta >> 2) as u32) << 5)
         }
         for i in 0..self.fixups.len() {
             let (pos, l, paired) = self.fixups[i];
@@ -964,6 +1060,39 @@ impl Code {
             self.xm(0, if to { 0 } else { 3 }, b * 16);
         }
     }
+    /// An integer global to the result register, as `store` then puts
+    /// it where it goes: past the frame slot that `global` goes through.
+    pub fn global_get(&mut self, g: u32, s: u32) {
+        self.top = None;
+        if self.arm() {
+            self.w(0xf9400a8a); // ldr x10,[x20,#16]
+            let rd = self.out();
+            self.amem(0xf9400000, rd, 10, g * 16, 3)
+        } else {
+            self.x(&[0x48, 0x8b, 0x45, 16, 0x48, 0x8b]); // mov rax,[rbp+16]; mov rax,[rax+..]
+            self.xm(0, 0, g * 16)
+        }
+        self.store(s)
+    }
+    /// A scalar that is not in a vector register to a global: eight
+    /// bytes, as `global` writes one.
+    pub fn global_set(&mut self, g: u32, v: Arg) {
+        if self.arm() {
+            let r = match v {
+                Arg::Reg(r) => Self::gpr(r),
+                _ => {
+                    self.load(0, v);
+                    9
+                }
+            };
+            self.w(0xf9400a8a); // ldr x10,[x20,#16]
+            self.amem(0xf9000000, r, 10, g * 16, 3)
+        } else {
+            self.load(0, v);
+            self.x(&[0x48, 0x8b, 0x4d, 16, 0x48, 0x89]); // mov rcx,[rbp+16]; mov [rcx+..],rax
+            self.xm(0, 1, g * 16)
+        }
+    }
     fn args(&mut self, slot: u32) {
         self.top = None;
         if self.arm() {
@@ -991,6 +1120,7 @@ impl Code {
             );
         }
         self.spill(true);
+        self.near = None;
         self.args(slot);
         if self.arm() {
             self.ai(2, imm);
@@ -1009,6 +1139,7 @@ impl Code {
     }
     pub fn call(&mut self, f: Option<u32>, slot: u32, fail: Label) {
         self.spill(true);
+        self.near = None;
         self.args(slot);
         // A table of immutable native addresses gives constant-size relocations,
         // including across the ARM BL range. Indirect calls already have the checked address in x9/rax.
@@ -1024,7 +1155,11 @@ impl Code {
         } else {
             self.x(&[0xff, 0xd0])
         }
-        self.returned();
+        // The memory's address is still in its register: compiled code
+        // returns success with it there, having loaded it again after
+        // whatever it called outside. After a failure nothing reads
+        // memory before a call to the runtime, which loads it.
+        self.spill(false);
         self.status(fail)
     }
     /// After a call: what it did not preserve is loaded again.
@@ -1047,6 +1182,37 @@ impl Code {
 
 impl Code {
     pub fn cmp(&mut self, op: u8, a: Arg, b: Arg, branch: Option<Label>) {
+        let (x, arm) = self.compare(op, a, b);
+        if let Some(l) = branch {
+            self.cond(x, arm, l)
+        } else if self.arm() {
+            let rd = self.out();
+            self.w(0x1a9f07e0 | rd | ((arm ^ 1) << 12))
+        } else {
+            self.x(&[15, 0x90 + x, 0xc0, 15, 0xb6, 0xc0])
+        }
+    }
+    /// An integer comparison and the `select` after it: the select reads
+    /// the comparison's flags, and no 0 or 1 is made. The result goes
+    /// where `store` puts it.
+    pub fn cmp_select(&mut self, op: u8, a: Arg, b: Arg, yes: Arg, no: Arg, s: u32) {
+        let (x, arm) = self.compare(op, a, b);
+        // (Neither a load nor a constant changes the flags.)
+        if self.arm() {
+            let rn = self.arm_src(yes, 0);
+            let rm = self.arm_src(no, 1);
+            let rd = self.out();
+            self.w(0x9a800000 | (rm << 16) | (arm << 12) | (rn << 5) | rd) // csel
+        } else {
+            self.load(0, yes);
+            self.load(1, no);
+            self.x(&[0x48, 15, 0x40 | (x ^ 1), 0xc1]) // cmov(not) rax,rcx
+        }
+        self.store(s)
+    }
+    /// The flags of an integer comparison, and the x64 and AArch64
+    /// condition codes that read them as true.
+    fn compare(&mut self, op: u8, a: Arg, b: Arg) -> (u8, u32) {
         let wide = op >= 0x50;
         let k = (op - if wide { 0x50 } else { 0x45 }) as usize;
         let x = [4, 4, 5, 12, 2, 15, 7, 14, 6, 13, 3][k];
@@ -1103,14 +1269,7 @@ impl Code {
             }
         }
         self.top = None;
-        if let Some(l) = branch {
-            self.cond(x, arm, l)
-        } else if self.arm() {
-            let rd = self.out();
-            self.w(0x1a9f07e0 | rd | ((arm ^ 1) << 12))
-        } else {
-            self.x(&[15, 0x90 + x, 0xc0, 15, 0xb6, 0xc0])
-        }
+        (x, arm)
     }
     /// If the second operand is still in the result register, move it to
     /// its own (x10/rcx) before the first operand is loaded over it.
@@ -1452,6 +1611,25 @@ impl Code {
     // end of the access and use a negative displacement in the instruction.
     // With `fold` a guarded access may be left to add the memory's address
     // itself: `index` then names the register that holds the rest.
+    /// An access through the local in register `index` (x21..x28) is
+    /// about to reach `end` bytes from it: what comes after in the same
+    /// straight run and reaches no further is in bounds too.
+    fn reached(&mut self, index: u32, end: u64) {
+        if !(21..=28).contains(&index) {
+            return;
+        }
+        self.near = Some(match self.near {
+            Some(n) if n.reg == index => Near { end: n.end.max(end), ..n },
+            _ => Near { reg: index, end, held: false },
+        })
+    }
+    /// The local in integer register `r` is set: what was known of the
+    /// memory it pointed to is not known of its new value.
+    pub fn forget(&mut self, r: u8) {
+        if matches!(self.near, Some(n) if n.reg == Self::gpr(r)) {
+            self.near = None
+        }
+    }
     #[allow(clippy::too_many_arguments)]
     fn address(
         &mut self,
@@ -1464,6 +1642,7 @@ impl Code {
         fold: bool,
     ) -> Option<bool> {
         self.index = None;
+        self.scaled = false;
         if offset > u32::MAX as u64 {
             self.jump(self.bounds);
             return None;
@@ -1544,20 +1723,51 @@ impl Code {
                 && (read || bytes == 1 && !matches!(index, 9 | 10))
             {
                 // The access adds the index itself: [x8,w<index>,uxtw].
-                self.index = Some(index)
+                self.index = Some(index);
+                self.reached(index, bytes)
             } else if guarded {
-                self.w(0x8b20410a | (index << 16)); // add x10,x8,w<index>,uxtw
+                // The address of a local in a register stays in x17 for
+                // the accesses that follow, until the local is set, a
+                // label or a call.
+                let local = fold && (21..=28).contains(&index);
+                let mut base = 10;
+                if local {
+                    base = 17;
+                    if !matches!(self.near, Some(n) if n.reg == index && n.held) {
+                        self.w(0x8b204111 | (index << 16)); // add x17,x8,w<index>,uxtw
+                        let end = match self.near {
+                            Some(n) if n.reg == index => n.end,
+                            _ => 0,
+                        };
+                        self.near = Some(Near { reg: index, end, held: true })
+                    }
+                } else {
+                    self.w(0x8b20410a | (index << 16)) // add x10,x8,w<index>,uxtw
+                }
+                // (An offset that is a multiple of the access's width
+                // goes into the access itself, in its scaled form.)
+                let scaled = fold && offset > 255 && offset.is_multiple_of(bytes) && offset + bytes <= 4096;
                 if offset >= 4096 {
                     self.ai(11, offset);
-                    self.w(0x8b0b014a); // add x10,x10,x11
-                } else if offset > 255 {
-                    self.w(0x9100014a | ((offset as u32) << 10));
+                    self.w(0x8b0b000a | (base << 5)); // add x10,x<base>,x11
+                    base = 10
+                } else if offset > 255 && !scaled {
+                    self.w(0x9100000a | ((offset as u32) << 10) | (base << 5));
+                    base = 10
                 }
-                if !read && bytes > 1 {
-                    let last = if offset <= 255 { offset } else { 0 } + bytes - 1;
+                // (No read of the last byte if an access before this one
+                // reached as far from the same local: memory is one run.)
+                let reached = local && matches!(self.near, Some(n) if n.end >= offset + bytes);
+                if !read && bytes > 1 && !reached {
+                    let last = if offset <= 255 || scaled { offset } else { 0 } + bytes - 1;
                     self.memory_site(true);
-                    self.w(0x3940014b | ((last as u32) << 10)); // ldrb w11,[x10,#last]
+                    self.w(0x3940000b | ((last as u32) << 10) | (base << 5)); // ldrb w11,[x<base>,#last]
                 }
+                if local {
+                    self.reached(index, offset + bytes)
+                }
+                self.via = base;
+                self.scaled = scaled
             } else {
                 self.w(0x8b09010a); // add x10,x8,x9
             }
@@ -1706,7 +1916,13 @@ impl Code {
                 } else {
                     512 - bytes
                 };
-                self.w(ins | ((displacement as u32) << 12) | (10 << 5) | reg)
+                let base = std::mem::replace(&mut self.via, 10);
+                if std::mem::take(&mut self.scaled) {
+                    // The unsigned offset form: [x<base>,#offset].
+                    self.w(ins | 1 << 24 | (((offset / bytes) as u32) << 10) | (base << 5) | reg)
+                } else {
+                    self.w(ins | ((displacement as u32) << 12) | (base << 5) | reg)
+                }
             }
         } else {
             // A float in a register is stored from there (movss / movsd).
@@ -2110,26 +2326,49 @@ impl Code {
                 | (lhs << 5)
                 | dst as u32);
         } else {
-            let op = [0x58, 0x5c, 0x59, 0x5e][k];
-            // The first operand, in a register: the three-operand form
-            // reads it there and writes the result where it is wanted.
-            let lhs = if self.cpu.avx { self.scalar_src(a, 0) as u8 } else {
-                self.fload(0, a);
-                0
-            };
-            let rhs = if matches!(b, Arg::Slot(_) | Arg::Fp(_)) {
-                b
-            } else {
-                self.vload(1, b);
-                Arg::Fp(1)
-            };
-            if self.cpu.avx {
-                self.vex(if double { 3 } else { 2 }, op, dst, lhs, rhs)
-            } else {
-                self.xmm_op(if double { 0xf2 } else { 0xf3 }, op, 0, rhs);
-                self.vload(dst, Arg::Fp(0))
-            }
+            self.fp_binary(double, [0x58, 0x5c, 0x59, 0x5e][k], a, b, dst)
         }
+    }
+    /// On x64, the scalar SSE operation `op` of `a` and `b` to `dst`.
+    fn fp_binary(&mut self, double: bool, op: u8, a: Arg, b: Arg, dst: u8) {
+        // The first operand, in a register: the three-operand form
+        // reads it there and writes the result where it is wanted.
+        let lhs = if self.cpu.avx { self.scalar_src(a, 0) as u8 } else {
+            self.fload(0, a);
+            0
+        };
+        let rhs = if matches!(b, Arg::Slot(_) | Arg::Fp(_)) {
+            b
+        } else {
+            self.vload(1, b);
+            Arg::Fp(1)
+        };
+        if self.cpu.avx {
+            self.vex(if double { 3 } else { 2 }, op as u32, dst, lhs, rhs)
+        } else {
+            self.xmm_op(if double { 0xf2 } else { 0xf3 }, op as u32, 0, rhs);
+            self.vload(dst, Arg::Fp(0))
+        }
+    }
+    /// Whether two operands are the same value: one local, one register
+    /// or one constant.
+    pub fn same(x: Arg, y: Arg) -> bool {
+        match (x, y) {
+            (Arg::Slot(i), Arg::Slot(j)) => i == j,
+            (Arg::Fp(i), Arg::Fp(j)) => i == j,
+            (Arg::Imm(i), Arg::Imm(j)) => i == j,
+            _ => false,
+        }
+    }
+    /// Whether `fp_select` on x64 takes a comparison of `a` and `b` that
+    /// picks `yes` or `no` when `no` is a constant other than zero: as a
+    /// minimum or maximum, or with SSE4.1 if one of the two is not a
+    /// constant.
+    pub fn selects(&self, op: u8, a: Arg, b: Arg, yes: Arg, no: Arg) -> bool {
+        let k = (op - 0x5b) % 6;
+        let crossed = Self::same(yes, b) && Self::same(no, a);
+        (k == 2 || k == 3) && (Self::same(yes, a) && Self::same(no, b) || crossed)
+            || self.cpu.sse41 && !matches!(yes, Arg::Imm(_))
     }
 
     /// A float comparison and the branch on it in one: to `l` if it
@@ -2207,14 +2446,25 @@ impl Code {
         self.store(slot)
     }
     pub fn select_scalar(&mut self, s: u32, a: Arg, b: Arg, cond: Arg) {
-        self.load(2, cond);
-        self.load(1, b);
-        self.load(0, a);
         if self.arm() {
-            self.w(0x7100017f);
+            // Each from the register it is in. (The condition first: it
+            // may be in x9, which the others are loaded through.)
+            let c = match cond {
+                Arg::Reg(r) => Self::gpr(r),
+                _ => {
+                    self.load(2, cond);
+                    11
+                }
+            };
+            let rm = self.arm_src(b, 1);
+            let rn = self.arm_src(a, 0);
+            self.w(0x7100001f | (c << 5)); // cmp w<c>,#0
             let rd = self.out();
-            self.w(0x9a8a1120 | rd)
+            self.w(0x9a801000 | (rm << 16) | (rn << 5) | rd) // csel rd,rn,rm,ne
         } else {
+            self.load(2, cond);
+            self.load(1, b);
+            self.load(0, a);
             self.x(&[0x85, 0xd2, 0x48, 15, 0x44, 0xc1])
         }
         self.store(s)
@@ -2345,6 +2595,23 @@ impl Code {
                 | ((double as u32) << 22)
                 | dst as u32)
         } else {
+            // `a < b ? a : b` is what MINSS computes of a and b, NaNs
+            // and zeros of either sign included (the second operand,
+            // unless the first is less), and `a > b ? a : b` is MAXSS.
+            // The other way round they are each other, of b and a.
+            let straight = Self::same(yes, a) && Self::same(no, b);
+            if (k == 2 || k == 3) && (straight || Self::same(yes, b) && Self::same(no, a)) {
+                let (first, second) = if straight { (a, b) } else { (b, a) };
+                let min = (k == 2) == straight;
+                return self.fp_binary(double, if min { 0x5d } else { 0x5f }, first, second, dst);
+            }
+            // With SSE4.1 one blend picks by the mask in xmm0: the value
+            // that is in a register or a slot over the other one, which
+            // may be a constant. (For `no` over `yes` the comparison is
+            // the negated one, which a NaN makes differ from its
+            // opposite.)
+            let blend = self.cpu.sse41 && !matches!(no, Arg::Imm(0));
+            let over = blend && matches!(yes, Arg::Imm(_));
             self.fload(0, x);
             self.fload(1, y);
             self.x(&[
@@ -2352,8 +2619,14 @@ impl Code {
                 15,
                 0xc2,
                 0xc1,
-                if k >= 4 { 2 } else { 1 },
+                if k >= 4 { 2 } else { 1 } | if over { 4 } else { 0 },
             ]);
+            if blend {
+                let (under, top) = if over { (yes, no) } else { (no, yes) };
+                self.fload(1, under);
+                self.xmm_op(0x66, if double { 0x115 } else { 0x114 }, 1, top); // blendvps xmm1,top
+                return self.vload(dst, Arg::Fp(1));
+            }
             if matches!(no, Arg::Imm(0)) {
                 // (Zero where the mask is clear is the mask's own doing.)
                 let yes = self.scalar_src(yes, 1);

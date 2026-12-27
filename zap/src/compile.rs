@@ -38,6 +38,10 @@ struct Translator<'a> {
     pending: Vec<(u32, Arg)>,
     // Whether each local of the function at hand is a v128.
     vector_locals: Vec<bool>,
+    /// On x64, the next instruction is a `local.tee` of a local in the
+    /// frame: a float result for it is made in a register that it can
+    /// wait in, and not in the scratch one.
+    tee: bool,
     validation: FuncValidatorAllocations,
     reader: OperatorsReaderAllocations,
 }
@@ -70,6 +74,7 @@ impl Batch {
             blocks: vec![],
             pending: vec![],
             vector_locals: vec![],
+            tee: false,
             validation: Default::default(),
             reader: Default::default(),
         };
@@ -77,11 +82,36 @@ impl Batch {
         let mut starts = Vec::with_capacity(jobs.len());
         t.c.bytes
             .reserve(jobs.iter().map(|j| j.1.as_bytes().len() * 5).sum());
+        let arm = config.target == Target::Aarch64Linux;
         for Job(f, b) in jobs {
-            starts.push(u32::try_from(t.c.bytes.len())?);
+            let start = t.c.bytes.len();
+            starts.push(u32::try_from(start)?);
             let index = f.index;
-            t.function(f, b)
-                .with_context(|| format!("function {index}"))?;
+            // (On AArch64 a function may have to be compiled twice.)
+            let again = arm.then(|| {
+                let again = FuncToValidate {
+                    resources: f.resources.clone(),
+                    index: f.index,
+                    ty: f.ty,
+                    features: f.features,
+                };
+                (again, b.clone(), t.c.sites.len(), t.lines.len())
+            });
+            let mut done = t.function(f, b);
+            // A conditional branch reaches a megabyte forward. In a
+            // function where one would have to go further, each is
+            // written as a branch over an unconditional one.
+            if let (true, Some((f, b, sites, lines))) = (done.is_err() && t.c.far, again) {
+                t.c.bytes.truncate(start);
+                t.c.sites.truncate(sites);
+                t.lines.truncate(lines);
+                t.blocks.clear();
+                t.pending.clear();
+                t.c.long = true;
+                done = t.function(f, b);
+                t.c.long = false
+            }
+            done.with_context(|| format!("function {index}"))?;
         }
         Ok(Self {
             bytes: t.c.bytes,
@@ -94,6 +124,12 @@ impl Batch {
 
 impl Translator<'_> {
     fn flush(&mut self) {
+        self.settle(true)
+    }
+    /// Writes every waiting value to its slot. With `through`, the last
+    /// goes by way of the result register, where the branch that often
+    /// follows looks for its condition; a call does not look there.
+    fn settle(&mut self, through: bool) {
         // A pending vector result lives in the copy scratch register.
         // Spill it before copying any deferred local reads.
         if let Some(&(s, Arg::Fp(0))) = self.pending.last() {
@@ -113,7 +149,7 @@ impl Translator<'_> {
                 }
                 // (Only a local's slot is ever pending.)
                 Arg::Slot(i) => self.c.copy(i, s, self.vector_locals.get(i as usize).is_none_or(|&v| v)),
-                Arg::Reg(r) if n != last => self.c.save(r, s),
+                Arg::Reg(r) if n != last || !through => self.c.save(r, s),
                 // The last one goes through the result register, where
                 // the branch that often follows looks for its condition.
                 _ => {
@@ -247,6 +283,23 @@ impl Translator<'_> {
             0
         }
     }
+    /// As `vector_destination`, for a vector that the next instruction
+    /// sets to the local in register `assigned`: that register, on
+    /// AArch64, unless a value still to be used is in it. `others` are
+    /// the operands after the first, which a lowering of more than one
+    /// instruction may read after it has written its result.
+    fn vector_target(&self, assignment: bool, assigned: Option<u8>, others: [Arg; 2]) -> u8 {
+        match assigned {
+            Some(r)
+                if self.c.target == Target::Aarch64Linux
+                    && !others.iter().any(|a| matches!(a, Arg::Fp(x) if *x == r))
+                    && !self.pending.iter().any(|&(_, a)| matches!(a, Arg::Fp(x) if x == r)) =>
+            {
+                r
+            }
+            _ => self.vector_destination(assignment),
+        }
+    }
     /// As `vector_destination`, for a float: the register of the local
     /// that the next instruction sets, if a call keeps that register and
     /// no value still to be used is in it. On x64 otherwise a free scratch
@@ -255,7 +308,7 @@ impl Translator<'_> {
         match assigned {
             Some(r) if !self.pending.iter().any(|&(_, a)| matches!(a, Arg::Fp(x) if x == r)) => r,
             _ if self.c.target == Target::Aarch64Linux => self.vector_destination(assignment),
-            _ if assignment => 0,
+            _ if assignment && !self.tee => 0,
             _ => self.xmm().unwrap_or(0),
         }
     }
@@ -322,8 +375,11 @@ impl Translator<'_> {
         let kept = if arm { 8 } else if win { 10 } else { 0 };
         // This cheap hint only decides whether saving callee-saved registers
         // is worthwhile. A coincidental byte pattern is harmless.
-        if !instrument && locals > 0 && data.len() >= 24 && data.windows(2).any(|b| b == [3, 0x40])
-        {
+        // (Without a loop a local is worth a register that the prologue
+        // saves only if it is used several times over.)
+        let looped = data.windows(2).any(|b| b == [3, 0x40]);
+        let least = if looped { 1 } else { 4 };
+        if !instrument && locals > 0 && data.len() >= 24 {
             // Count likely one-byte local indices. This is only a priority
             // estimate; every index used for codegen comes from the validator.
             let mut heat = [0u32; 256];
@@ -344,7 +400,7 @@ impl Translator<'_> {
                     continue;
                 }
                 let mut candidate = i;
-                if heat[i as usize] == 0 {
+                if heat[i as usize] < least {
                     continue;
                 }
                 for reg in registers.iter_mut() {
@@ -362,7 +418,7 @@ impl Translator<'_> {
                 // than once: a call leaves these registers as they are, so
                 // the function's size and its calls do not count against them.
                 for i in 0..locals.min(256) {
-                    if heat[i as usize] < 2
+                    if heat[i as usize] < least.max(2)
                         || !match v.get_local_type(i) {
                             Some(wasmparser::ValType::F32 | wasmparser::ValType::F64) => true,
                             Some(wasmparser::ValType::V128) => win,
@@ -402,7 +458,7 @@ impl Translator<'_> {
             // (The count is another pass over the function: about a
             // twentieth more compile time for AArch64 on a PC, and none
             // that shows on a Pi 5.)
-            if !win && (0..locals.min(256)).any(wanted) {
+            if !win && looped && (0..locals.min(256)).any(wanted) {
                 let (uses, calls) = weigh(&body)?;
                 for i in (0..locals.min(256)).filter(|&i| wanted(i)) {
                     if uses[i as usize] <= 2 * calls {
@@ -469,8 +525,10 @@ impl Translator<'_> {
             );
         }
         let end = self.c.label();
+        // (A branch out of the function copies its results straight to
+        // where the caller reads them.)
         self.blocks.push(crate::compile::Block {
-            base: locals,
+            base: 0,
             args: sig.results().len() as u32,
             vectors: vectors_of(sig.results()),
             target: end,
@@ -511,6 +569,7 @@ impl Translator<'_> {
         let mut skipped = 0u32;
         let mut fused = false;
         let mut selected = None;
+        let mut picked = false;
         let mut shifted = None;
         let mut canonical = 0;
         while !ops.eof() {
@@ -624,9 +683,12 @@ impl Translator<'_> {
             let assignment = matches!(next.first(), Some(0x21 | 0x22));
             // The register of the local that the next instruction sets.
             let set = set_local(next);
+            self.tee = !arm && next.first() == Some(&0x22) && matches!(set.map(local), Some(Arg::Slot(_)));
             let (assigned, float_assigned) = match set.map(local) {
                 Some(Arg::Reg(r)) => (Some(r), None),
-                Some(Arg::Fp(r)) if r >= first_kept => (None, Some(r)),
+                // (On AArch64 no waiting result is ever in a local's
+                // register, whichever it is.)
+                Some(Arg::Fp(r)) if arm || r >= first_kept => (None, Some(r)),
                 _ => (None, None),
             };
             // Whether this instruction leaves an integer: one can wait in
@@ -639,6 +701,24 @@ impl Translator<'_> {
             match op {
                 LocalGet { local_index } => {
                     self.pending.push((before, local(local_index)));
+                    continue;
+                }
+                // An integer global comes and goes without a frame slot:
+                // a function with a stack frame reads and writes the
+                // stack pointer on its way in and out.
+                GlobalGet { global_index } if integer => {
+                    let dest = self.destination(assigned);
+                    self.c.dest = dest;
+                    self.c.global_get(global_index, before);
+                    self.kept(before, dest);
+                    continue;
+                }
+                GlobalSet { global_index }
+                    if !self.m.vector_globals.get(global_index as usize).is_none_or(|&v| v)
+                        && !matches!(self.pending.last(), Some(&(i, Arg::Fp(_))) if i == before - 1) =>
+                {
+                    let value = self.operand(before - 1, true);
+                    self.c.global_set(global_index, value);
                     continue;
                 }
                 LocalSet { local_index } | LocalTee { local_index } => {
@@ -675,7 +755,12 @@ impl Translator<'_> {
                     let vector = v.get_local_type(local_index) == Some(wasmparser::ValType::V128);
                     let src = self.operand(before - 1, !vector);
                     match dst {
-                        Arg::Reg(r) => self.c.cache(r, src),
+                        Arg::Reg(r) => {
+                            // (Also when the value was made in the
+                            // register and nothing is left to move.)
+                            self.c.forget(r);
+                            self.c.cache(r, src)
+                        }
                         Arg::Fp(r) if vector => self.c.vload(r, src),
                         Arg::Fp(r) => self.c.fload(r, src),
                         _ if vector => match src {
@@ -693,7 +778,15 @@ impl Translator<'_> {
                         },
                     }
                     if code == 0x22 {
-                        self.pending.push((before - 1, dst))
+                        match (src, dst) {
+                            // A float written to the frame from a register
+                            // that it can wait in is used from there.
+                            (Arg::Fp(r), Arg::Slot(_)) if !arm && !vector && (2..6).contains(&r) => {
+                                self.claim(r, before - 1);
+                                self.pending.push((before - 1, src))
+                            }
+                            _ => self.pending.push((before - 1, dst)),
+                        }
                     }
                     continue;
                 }
@@ -723,6 +816,8 @@ impl Translator<'_> {
                     self.operand(before - 1, false);
                     continue;
                 }
+                // (The integer comparison before it made the result.)
+                Select if take(&mut picked) => continue,
                 Select if selected.is_some() => {
                     let dst = selected.take().unwrap_or(0);
                     self.vector_result(after - 1, assignment, dst);
@@ -748,7 +843,7 @@ impl Translator<'_> {
                     let address = self.operand(s, true);
                     let memory = self.m.memory.unwrap();
                     if k == 0xfc {
-                        let dst = self.vector_destination(assignment);
+                        let dst = self.vector_target(assignment, float_assigned, [Arg::Imm(0); 2]);
                         self.c.memory(k, memory, off, s, address, Arg::Fp(dst));
                         self.simd_result(s, assignment, dst, next)
                     } else if matches!(k, 0x2a | 0x2b) {
@@ -835,7 +930,18 @@ impl Translator<'_> {
                             } else {
                                 wasmparser::ValType::F64
                             }))
-                        && !matches!(self.pending.last(),Some((i,Arg::Imm(n))) if *i==before-3 && *n != 0 && !arm)
+                        // (On x64 a constant other than zero for the
+                        // second value is taken only in some forms.)
+                        && (arm
+                            || !matches!(self.pending.last(), Some((i, Arg::Imm(n))) if *i == before - 3 && *n != 0)
+                            || {
+                                let no = self.pending[self.pending.len() - 1].1;
+                                let yes = match self.pending.len().checked_sub(2).map(|p| self.pending[p]) {
+                                    Some((i, x)) if i == before - 4 => x,
+                                    _ => Arg::Slot(before - 4),
+                                };
+                                self.c.selects(code, a, b, yes, no)
+                            })
                     {
                         let no = self.operand(before - 3, false);
                         let yes = self.operand(before - 4, false);
@@ -960,6 +1066,30 @@ impl Translator<'_> {
                     self.operand(before - 1, false)
                 };
                 let a = self.operand(after - 1, true);
+                // A comparison that only decides a `select` between two
+                // integers: the select reads its flags.
+                if !instrument
+                    && !matches!(code, 0x45 | 0x50)
+                    && next.first() == Some(&0x1b)
+                    && before >= locals + 4
+                    && matches!(
+                        v.get_operand_type(1),
+                        Some(Some(wasmparser::ValType::I32 | wasmparser::ValType::I64))
+                    )
+                {
+                    let no = self.operand(before - 3, false);
+                    let yes = self.operand(before - 4, false);
+                    let to = match set_local(&next[1..]).map(local) {
+                        Some(Arg::Reg(r)) => Some(r),
+                        _ => None,
+                    };
+                    let dest = self.destination(to);
+                    self.c.dest = dest;
+                    self.c.cmp_select(code, a, b, yes, no, before - 4);
+                    self.kept(before - 4, dest);
+                    picked = true;
+                    continue;
+                }
                 // (Values still pending are above the target block's base:
                 // the branch taken leaves them behind, and the `br_if`
                 // writes them out on the path that falls through.)
@@ -1037,14 +1167,14 @@ impl Translator<'_> {
                 {
                     self.pending.pop();
                     let a = self.operand(before - 2, false);
-                    let dst = self.vector_destination(assignment);
+                    let dst = self.vector_target(assignment, float_assigned, [Arg::Imm(0); 2]);
                     self.c.shift_i32x4(id, a, n as u32, dst);
                     self.simd_result(after - 1, assignment, dst, next);
                     continue;
                 }
                 if arm && matches!(id,0x0f..=0x14|0x87..=0x8a|0xa7..=0xaa|0xc7..=0xca) {
                     let a = self.operand(before - 1, true);
-                    let dst = self.vector_destination(assignment);
+                    let dst = self.vector_target(assignment, float_assigned, [Arg::Imm(0); 2]);
                     self.c.arm_vector_unary(id, a, dst);
                     self.simd_result(after - 1, assignment, dst, next);
                     continue;
@@ -1060,7 +1190,7 @@ impl Translator<'_> {
                         }
                         self.simd_result(after - 1, assignment, 0, next);
                     } else {
-                        let dst = self.vector_destination(assignment);
+                        let dst = self.vector_target(assignment, float_assigned, [Arg::Imm(0); 2]);
                         self.c.vector_op(id, a, b, dst);
                         self.simd_result(after - 1, assignment, dst, next);
                     }
@@ -1088,7 +1218,7 @@ impl Translator<'_> {
                     } else {
                         (0, if (21..=34).contains(&id) { tail[0] } else { 0 })
                     };
-                    let dst = self.vector_destination(assignment);
+                    let dst = self.vector_target(assignment, float_assigned, [b, c]);
                     // (A lane or a mask taken out as an integer.)
                     let dest = if integer && !store { self.destination(assigned) } else { None };
                     self.c.dest = dest;
@@ -1102,7 +1232,20 @@ impl Translator<'_> {
                     continue;
                 }
             }
-            self.flush();
+            // A function's one result, if it waits in a register or is a
+            // local, goes straight to the slot the caller reads it from.
+            let mut placed = false;
+            if matches!(op, End)
+                && self.blocks.len() == 1
+                && sig.results().len() == 1
+                && locals > 0
+                && let Some(last) = self.pending.last_mut()
+                && last.0 == locals
+            {
+                last.0 = 0;
+                placed = true
+            }
+            self.settle(!matches!(op, Call { .. } | End | Br { .. } | Return));
             match op {
                 Nop => {}
                 Unreachable => self.c.ret(TRAP),
@@ -1188,10 +1331,13 @@ impl Translator<'_> {
                     if let Some(s) = b.otherwise {
                         self.c.bind(s)
                     }
-                    self.c.bind(b.end);
-                    if self.blocks.is_empty() {
+                    if !self.blocks.is_empty() {
+                        self.c.bind(b.end)
+                    } else {
+                        // (Falling off the end: a branch here has put
+                        // the results in place itself.)
                         for i in 0..b.args {
-                            if locals == 0 {
+                            if locals == 0 || placed {
                                 break;
                             }
                             if sig.results()[i as usize] == wasmparser::ValType::V128 {
@@ -1201,6 +1347,7 @@ impl Translator<'_> {
                                 self.c.store(i)
                             }
                         }
+                        self.c.bind(b.end);
                         if self.config.debug {
                             self.c.helper(LEAVE, 0, 0, Some(self.c.exit));
                         }

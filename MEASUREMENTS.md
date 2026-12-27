@@ -166,11 +166,83 @@ Chopper 2's physics `main.wasm` (9,434 functions, 6,782,157 bytes of function bo
 - **A constant pool for x64 float constants** (one load in place of a move through an integer register): no change in any kernel.
 - **Float `select` on an integer condition in vector registers on x64:** `vec` went from 370 to 390 ms. The integer form with `cmov` stays.
 
+### Third round: locals in registers everywhere, stores, selects and calls
+
+Later on December 27, 2026, on top of `c94b2c6`, and compared with that commit. A profile of Chopper 2's physics cartridge on the Pi 5 (`perf`, 3 kHz, 4,911 samples in generated code outside two small functions that its worker threads wait in) ordered the work. Its largest shares were building constants (13%), frame slot loads and stores (22% together), integer operations (13%), the call sequence with prologue and epilogue (12%), address arithmetic (7%), branches (6%), store checks (4%) and the `nop` after forward branches (3.5%). Float and vector operations were 4%, and divides 0.1%.
+
+**Chopper 2's physics step lost another 13 to 20% on the Pi 5 and 10 to 20% on Windows. Compile speed did not change, and Chopper 2's native code is 20% smaller on AArch64 and 4% smaller on x64.** The kernels' geometric mean went from 1.68 to 1.56 times the host compiler's time on the Pi and from 1.73 to 1.56 on Windows.
+
+- **Register locals in functions without a loop.** A local used four times or more gets a register there too. Before, only functions with a loop had any. This made the code smaller (6% on AArch64) with no measurable change in speed by itself.
+- **One address for several accesses on AArch64.** The address that an integer local in a register points to is kept in x17 for the accesses that follow in the same straight run. A store whose bytes an access before it already reached leaves out the read of its last byte, and an offset up to 4 KiB that is a multiple of the access's width goes into the access. A store through a local was three instructions and is one or two.
+- **Calls.** An integer `global.get` or `global.set` (the stack pointer of every Rust function that has a frame) no longer passes through a frame slot. A function's result is written once, where its caller reads it. A successful return skips the test of its own status. The memory's address is not loaded again after a call of compiled code. The last value written before a call goes straight from its register.
+- **Compare and `select`.** An integer comparison that only decides a `select` leaves its flags to it: one `csel` or `cmov` where there were a `cset`, a compare and a select. On x64 a float `select(a, b, a < b)` is one `minss` or `maxss`, which gives the same result for NaNs and zeros of either sign, and other float compare and `select` pairs use one `blendvps` with SSE4.1.
+- **Constants on AArch64** take the fewest moves (`movz` with a shift or `movn` first). `0x10000` and `-16` were two instructions each.
+- **Forward conditional branches on AArch64** are one instruction with no `nop` after it. A function with a branch of more than 1 MiB is compiled a second time with the long form.
+- **Vector results on AArch64** are computed in the register of the local they are assigned to. `nbody`'s inner loop went from 31 to 28 instructions.
+- **A float written to a frame local with `local.tee` on x64** stays in a register for its next use.
+
+#### Chopper 2, third round
+
+Mean of Chopper 2's own `Rapier3D` step timing in microseconds for its three scenes, players built from each tree, interleaved in one session.
+
+| Machine | Runs | Last commit | Now |
+| --- | --- | --- | --- |
+| Pi 5 | first three | 29 to 54 / 25 to 27 / 55 to 56 | 23 to 25 / 21 to 23 / 48 to 49 |
+| Pi 5 | three more, final tree | 29 to 33 / 29 to 32 / 55 to 57 | 22 to 24 / 21 to 28 / 48 to 61 |
+| Windows | three, PC idle | 12 to 13 / 13 to 14 / 29 to 30 | 9 to 11 / 10 to 11 / 23 to 26 |
+| Windows | seven, PC in use | 11 to 15 / 12 to 19 / 27 to 32 | 10 to 17 / 9 to 11 / 24 to 25 |
+
+- **Outliers:** one Pi run of the new player gave 28 and 61 for the second and third scene, and two Windows runs gave 22 and 51, and 33. The Windows runs of the idle PC were of the tree before the `local.tee` change, which did not change these figures.
+- **Same results:** the physics cartridge's own checks pass on both machines. The integration cartridge prints the same aircraft samples and renders the same final image as the last commit's player on Windows (`82b0642a…`) and on the Pi (`8547cc4f…`, three runs), and Stress renders the same final image on Windows (`7b985d09…`).
+- **Compile time** as the player reports it: 128 to 136 ms before and 128 to 136 ms now on the Pi, 54 to 60 ms before and 55 to 59 ms now on Windows.
+
+#### Kernels, third round
+
+Milliseconds for one call, the two compilers run in turn in one session on Windows, and the ratio to the host compiler's time now.
+
+| Kernel | Pi 5 before | Pi 5 now | Change | Ratio | Windows before | Windows now | Change | Ratio |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| mix | 64.7 | 63.2 | −2% | 1.30 | 38.0 | 37.9 | 0% | 1.21 |
+| sieve | 458.6 | 458.3 | 0% | 1.75 | 129.9 | 134.5 | +4% | 1.90 |
+| sort | 93.5 | 87.3 | −7% | 1.12 | 44.5 | 36.5 | −18% | 0.85 |
+| hash | 153.1 | 153.5 | 0% | 2.16 | 67.2 | 67.5 | 0% | 1.59 |
+| crc | 92.3 | 92.3 | 0% | 1.29 | 47.0 | 47.0 | 0% | 1.15 |
+| matmul | 199.2 | 199.0 | 0% | 1.21 | 127.8 | 126.0 | −1% | 1.53 |
+| nbody | 296.4 | 243.9 | −18% | 2.29 | 76.9 | 75.3 | −2% | 1.37 |
+| saxpy | 238.7 | 234.0 | −2% | 2.04 | 75.1 | 75.1 | 0% | 1.89 |
+| vec | 731.6 | 693.3 | −5% | 1.46 | 383.4 | 257.6 | −33% | 1.66 |
+| aabb | 432.0 | 342.8 | −21% | 1.38 | 135.9 | 143.3 | +5% | 1.59 |
+| interp | 215.3 | 199.9 | −7% | 1.37 | 288.2 | 244.2 | −15% | 3.43 |
+| calls | 166.6 | 135.0 | −19% | 1.91 | 79.1 | 71.1 | −10% | 1.68 |
+| Geometric mean of the ratios | 1.68 | 1.56 | | | 1.73 | 1.56 | | |
+
+- **The Pi's "before" column** is the last commit's figure from the second round's session; it was not measured again in this one.
+- **`sieve` and `aabb` on Windows** have the same instructions in their loops before and now, at other addresses: these two changes, and `interp`'s, are effects of where the loop lands.
+- **The `nop` after branches, the store checks and the kept address** changed no kernel on the Pi by more than the noise. They show in Chopper 2's step and in its code size.
+
+#### Compile speed and code size, third round
+
+Chopper 2's physics `main.wasm`, 16 workers on the PC, six runs each.
+
+| Target | Last commit | Now | Code at last commit | Code now |
+| --- | ---: | ---: | ---: | ---: |
+| AArch64 | 38.1 to 39.9 ms | 38.1 to 39.4 ms | 17,533,144 bytes | 13,971,768 bytes |
+| Windows x64 | 38.2 to 41.6 ms | 39.1 to 40.2 ms | 18,575,223 bytes | 17,740,393 bytes |
+| Linux x64 | 40.8 to 42.1 ms | 39.9 to 44.0 ms | 20,409,601 bytes | 19,625,578 bytes |
+
+#### Looked at and left
+
+- **Divide by a constant.** x64 already multiplied by a reciprocal. On AArch64 the reciprocal needs up to four instructions for its constant before the multiply, against a divide of 5 to 12 cycles on the Pi 5's cores, and integer divides are 0.1% of the profile and 904 of Chopper 2's 3.1 million instructions.
+- **Relaxing the float rules** (ignoring NaNs and the sign of zero). The instructions where exact Wasm results cost anything are float `eq` and `ne`, `min` and `max` and float to integer conversions, on x64 only: 7,300 of Chopper 2's 3.1 million instructions, each a branch or a few instructions longer. Fast math is a matter for the compiler that builds the game.
+- **Arguments and results in registers.** Not done: it changes the calling convention for the host entry, indirect calls, exceptions and thread start. The call sequence, prologue and epilogue were 12% of the Pi profile before this round's changes to them, and `calls` is still 1.7 to 1.9 times native. The profile was not taken again after the changes.
+
 ### What is still slow
 
-- **`vec` on x64 (2.5 times native).** `min`, `max` and clamps with a constant take a compare, two masks and an or through XMM0 and XMM1, and a function with more than ten float locals keeps the rest in the frame.
-- **Float code on the Pi: `nbody` 2.8, `saxpy` 2.1.** Float values still pass through frame slots at block boundaries, and a loop's exit test and index arithmetic are not combined with the access.
-- **`hash` and `calls` (2.2 to 2.4 on the Pi).** Arguments and results of a call travel through the frame, and every call goes through the address table.
+- **Calls (`calls` 1.9 on the Pi, 1.7 on Windows).** Arguments and results travel through the frame, and every call loads its target from the address table, which takes up to four instructions on AArch64.
+- **Float loops on the Pi: `nbody` 2.3, `saxpy` 2.0.** Their loops are now close to one instruction for each Wasm instruction. What remains is the host compiler's work on the whole loop: it unrolls and vectorises them, and keeps constants in registers across iterations where Zap builds them again each time.
+- **`hash` (2.2 on the Pi).** It makes no calls: its loop builds three 32-bit constants each time round, divides by a constant, and stores through addresses that are computed and not held in a local, so each store keeps its check.
+- **`vec` on x64 (1.7).** A float `select` on an integer condition goes through the integer registers, and a function with more than ten float locals keeps the rest in the frame.
+- **x64 has four registers for integer locals.** `aabb` and `sieve` keep loop counters and addresses in the frame.
 - **`interp` on x64** depends on where the indirect jump lands, as above.
 
 ## Async GPU and Web Audio preparation
