@@ -5,7 +5,9 @@ use std::{fs, process::Command};
 fn capture(script: &str) -> anyhow::Result<Vec<u8>> {
     let dir = tempfile::tempdir()?;
     let path = dir.path().join("output.raw");
-    let output = Command::new(env!("CARGO_BIN_EXE_zeus2"))
+    // On cross-built test runs the player is staged on the target.
+    let player = std::env::var_os("CARGO_BIN_EXE_zeus2").unwrap_or_else(|| env!("CARGO_BIN_EXE_zeus2").into());
+    let output = Command::new(player)
         .env("SDL_VIDEO_DRIVER", "dummy")
         .env("SDL_RENDER_DRIVER", "software")
         .env("SDL_AUDIO_DRIVER", "disk")

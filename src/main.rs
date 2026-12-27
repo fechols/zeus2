@@ -141,7 +141,9 @@ fn alert(message: &str) {
 }
 
 fn main() -> Result<()> {
-    let worker = std::env::args_os().nth(1).is_some_and(|a| a == "--zeus-worker");
+    let role = std::env::args_os().nth(1);
+    let inspect = role.as_deref() == Some(std::ffi::OsStr::new("--zeus-inspect"));
+    let worker = inspect || role.as_deref() == Some(std::ffi::OsStr::new("--zeus-worker"));
     #[cfg(target_arch = "x86_64")]
     if !processor_is_v3() {
         let message = "Zeus 2 needs a 64-bit x86 processor with AVX2 (x86-64-v3: Intel Haswell of 2013, AMD Excavator of 2015, or later).";
@@ -157,7 +159,7 @@ fn main() -> Result<()> {
         std::process::exit(1);
     }
     if worker {
-        return sandbox::worker();
+        return sandbox::worker(inspect);
     }
     let opts = options()?;
     let path = opts.report.clone();
@@ -434,6 +436,7 @@ fn headless(opts: Options, root: PathBuf, mut settings: library::Settings, repor
     let elapsed = start.map_or(Duration::ZERO, |s| s.elapsed());
     let final_image = picture.as_ref().filter(|_| presented > 1).map(|(_, _, pixels)| digest_frame(pixels.clone()));
     let log = player.log.clone();
+    if play.is_err() { player.abort(); }
     let (guest_exit, stop) = player.stop();
     let (log, log_cut) = log.lock().map(|l| l.clone()).unwrap_or_default();
     let save = settings.account(&root, elapsed.as_secs(), &mut charged, true);

@@ -11,6 +11,9 @@ const BADF: u64 = 8;
 const NOSYS: u64 = 52;
 
 pub(crate) fn import(ns: &str, name: &str) -> Option<Host> {
+    if ns == "wasi_snapshot_preview1" && !zeus_cart::knows_wasi(name) {
+        return None;
+    }
     Some(match (ns, name) {
         ("web", "now") => now,
         ("web", "log") => log,
@@ -80,16 +83,14 @@ pub(crate) fn import(ns: &str, name: &str) -> Option<Host> {
         },
         // stdio's descriptors are all there is: no file is ever open.
         ("wasi_snapshot_preview1", n) if n.starts_with("fd_") || n.starts_with("path_") => |_, _| Ok(BADF),
-        ("wasi_snapshot_preview1", n) if !n.starts_with("sock_") => |_, _| Ok(NOSYS),
+        ("wasi_snapshot_preview1", _) => |_, _| Ok(NOSYS),
         _ => return None,
     })
 }
 
 fn bytes(c: &Call<'_>, at: u64, len: u64) -> Result<Vec<u8>> {
     ensure!(len <= ipc::QUOTA as u64, "too long");
-    let mut v = vec![0; len as usize];
-    c.memory.read(at, &mut v)?;
-    Ok(v)
+    c.memory.snapshot(at, len as usize)
 }
 pub(super) fn text(c: &Call<'_>, at: u64, len: u64) -> Result<String> {
     ensure!(len <= 4096, "name too long");
@@ -160,6 +161,9 @@ fn event(c: &mut Call<'_>, a: &[u64]) -> Result<u64> {
 }
 /// `GamepadHapticActuator.playEffect`: (pad, milliseconds, then four doubles).
 fn effect(c: &mut Call<'_>, a: &[u64]) -> Result<u64> {
+    if a[0] >= 4 || a[2..6].iter().any(|v| !f64::from_bits(*v).is_finite()) {
+        return Ok(0);
+    }
     let f = |i: usize| f64::from_bits(a[i]).clamp(0., 1.) as f32;
     if c.data.preview.load(Acquire) {
         return Ok(c.data.jobs.device(c.data.rank, false) as u64);
@@ -174,7 +178,7 @@ fn effect(c: &mut Call<'_>, a: &[u64]) -> Result<u64> {
         list.push(ipc::Effect {
             id,
             index: a[0] as u32,
-            duration: a[1] as u32,
+            duration: a[1].min(5000) as u32,
             strong: f(2),
             weak: f(3),
             left: f(4),
@@ -244,7 +248,8 @@ fn show_after_hide_has_a_new_generation() {
 /// Every `webgpu.h` function: (its number, its arguments, how many).
 fn wgpu(c: &mut Call<'_>, a: &[u64]) -> Result<u64> {
     let mut words = [0u64; 16];
-    let n = (a[2] as usize).min(words.len());
+    let n = a[2] as usize;
+    ensure!(n <= words.len(), "too many host arguments");
     for (i, w) in words[..n].iter_mut().enumerate() {
         let mut b = [0; 8];
         c.memory.read(a[1] + 8 * i as u64, &mut b)?;
@@ -263,7 +268,8 @@ fn wgpu(c: &mut Call<'_>, a: &[u64]) -> Result<u64> {
 /// so nothing is locked around it.
 fn audio(c: &mut Call<'_>, a: &[u64]) -> Result<u64> {
     let mut words = [0u64; 16];
-    let n = (a[2] as usize).min(words.len());
+    let n = a[2] as usize;
+    ensure!(n <= words.len(), "too many host arguments");
     for (i, w) in words[..n].iter_mut().enumerate() {
         let mut b = [0; 8];
         c.memory.read(a[1] + 8 * i as u64, &mut b)?;
@@ -370,8 +376,7 @@ struct Guest<'a>(&'a zap::SharedMemory, usize);
 impl zeus_gpu::Memory for Guest<'_> {
     fn owner(&self) -> usize { self.1 }
     fn read(&self, addr: u64, len: usize) -> Option<Vec<u8>> {
-        let mut v = vec![0; len];
-        self.0.read(addr, &mut v).ok().map(|()| v)
+        self.0.snapshot(addr, len).ok()
     }
     fn write(&self, addr: u64, bytes: &[u8]) -> bool {
         self.0.write(addr, bytes).is_ok()
@@ -418,6 +423,7 @@ fn random(c: &mut Call<'_>, a: &[u64]) -> Result<u64> {
     // All of what was asked for, a piece at a time: a caller told of
     // success takes every byte to be random.
     let (mut at, mut left) = (a[0], a[1]);
+    ensure!(at.checked_add(left).is_some_and(|end| end <= c.memory.len() as u64), "random buffer out of bounds");
     let mut v = [0; 4096];
     while left > 0 {
         let n = left.min(v.len() as u64) as usize;

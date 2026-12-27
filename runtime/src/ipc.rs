@@ -18,24 +18,41 @@ pub struct Launch {
     pub available_bytes: u64,
     /// Report every pipeline the cart makes, for its pipeline list.
     pub record_pipelines: bool,
-    /// The console draws with the GPU of this id and can open pictures
-    /// shared with it: none are copied if the cart's GPU is the same.
-    pub share: Option<[u8; 16]>,
-    /// The player allowed a GPU that is a program (`--software-gpu`).
     pub software_gpu: bool,
+    /// Physical device and driver UUIDs. No sharing in headless or copy mode.
+    pub share: Option<([u8; 16], [u8; 16])>,
     /// What each writing-system key types with the player's keyboard
     /// layout: the key's `KeyCode` in `web.h`, and its character.
     pub layout: Vec<(u32, char)>,
 }
-/// A picture of the cart's surface that the console can open: an RGBA8
-/// Vulkan image on memory of the cart's process (`zeus_gpu::share`).
+/// An untrusted request for a fixed-format four-image ring.
 #[derive(Serialize, Deserialize, Clone, Copy, Debug)]
-pub struct Picture {
+pub struct Surface {
     pub width: u32,
     pub height: u32,
     pub mutable: bool,
+}
+impl Surface {
+    pub fn valid(self) -> bool {
+        let sizes = 1..=zeus_gpu::share::LARGEST;
+        sizes.contains(&self.width) && sizes.contains(&self.height)
+    }
+}
+
+/// Only the parent can send a grant. Unix descriptors travel separately.
+#[derive(Serialize, Deserialize, Debug)]
+pub struct Grant {
+    pub generation: u64,
     pub bytes: u64,
-    pub handle: u64,
+    pub memory_type: u32,
+    #[cfg(windows)]
+    pub handles: [u64; zeus_gpu::share::SLOTS],
+}
+
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Picture {
+    pub generation: u64,
+    pub slot: u32,
 }
 #[derive(Serialize, Deserialize)]
 pub struct Frame {
@@ -127,11 +144,8 @@ pub struct Output {
     pub readback_us: u64,
     #[serde(skip)]
     pub rgba: Vec<u8>,
-    /// The surface's shared pictures, when the cart has (re)made them:
-    /// they replace any before, and `picture` counts among them.
-    pub pictures: Vec<Picture>,
-    /// The shared picture to show from now on, in place of `rgba`.
-    pub picture: Option<u32>,
+    /// A slot in a ring issued to this session. Never a platform handle.
+    pub picture: Option<Picture>,
     #[serde(with = "serde_bytes")]
     pub audio: Vec<u8>,
     pub effects: Vec<Effect>,
@@ -153,18 +167,45 @@ pub struct Effect {
     pub left: f32,
     pub right: f32,
 }
-#[derive(Serialize, Deserialize)]
-pub struct Request {
-    pub op: String,
+#[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Debug)]
+pub enum SaveOp {
+    Read, Write, List, Estimate, Mkdir, Remove, Recursive,
+}
+
+/// Only Write has a trailing byte plane. Never allocate a quota-sized
+/// buffer just to decode an operation or path.
+#[derive(Serialize, Deserialize, Debug)]
+pub enum Request {
+    Progress(u8),
+    Exit(u32),
+    Save { op: SaveOp, path: String, size: u32 },
+    Surface(Surface),
+    Choose { discard_demo: bool },
+}
+
+pub struct Save {
+    pub op: SaveOp,
     pub path: String,
-    #[serde(with = "serde_bytes")]
     pub bytes: Vec<u8>,
 }
+
+impl Save {
+    pub fn receive(mut reader: impl Read, op: SaveOp, path: String, size: u32) -> Result<Self> {
+        ensure!(path.len() <= 4096, "excessive save path");
+        ensure!(size as usize <= QUOTA && (size == 0 || op == SaveOp::Write), "invalid save payload");
+        let mut bytes = vec![0; size as usize];
+        reader.read_exact(&mut bytes)?;
+        Ok(Self { op, path, bytes })
+    }
+}
+
 #[derive(Serialize, Deserialize)]
 pub enum Reply {
     Data(serde_bytes::ByteBuf),
     Refused,
     Damaged(String),
+    Surface(Grant),
+    Chosen,
 }
 pub const QUOTA: usize = 64 << 20;
 
@@ -182,24 +223,59 @@ pub fn read<T: DeserializeOwned>(mut r: impl Read, max: usize) -> Result<T> {
     ensure!(size <= max, "excessive message size");
     let mut data = vec![0; size];
     r.read_exact(&mut data)?;
-    Ok(postcard::from_bytes(&data)?)
+    let (value, rest) = postcard::take_from_bytes(&data)?;
+    ensure!(rest.is_empty(), "trailing IPC data");
+    Ok(value)
 }
 
 // Keep the small envelope separate from the multi-megabyte pixel plane.
 // Validate the dimensions before allocating, including for headless runs.
+impl Effect {
+    fn valid(&self) -> bool {
+        self.id != 0 && self.duration <= 5000 && self.index < 4
+            && [self.strong, self.weak, self.left, self.right].iter().all(|v| (0.0..=1.0).contains(v))
+    }
+}
+
+impl DeviceOutput {
+    pub fn receive(r: impl Read) -> Result<Self> {
+        let batch: Self = read(r, 128 << 10)?;
+        ensure!(batch.audio.len().is_multiple_of(8) && batch.sensors >> SENSORS == 0, "invalid device output");
+        Ok(batch)
+    }
+}
+
+/// The console chooses the packet budget from the outstanding request.
+#[derive(Clone, Copy, Debug)]
+pub enum Expected {
+    Startup,
+    Live,
+    Headless,
+    Recording,
+}
+
 impl Output {
     fn image_bytes(&self) -> Result<usize> {
         ensure!(
-            self.width <= 4096 && self.height <= 4096 && (self.width == 0) == (self.height == 0),
+            self.width.max(self.height) <= zeus_gpu::share::LARGEST && (self.width == 0) == (self.height == 0),
             "invalid frame dimensions"
         );
         ensure!(
-            self.pictures.len() <= 8
+            self.pending_pictures <= zeus_gpu::share::SLOTS as u32
+                && self.driver.as_ref().is_none_or(|d| d.len() <= 4096 && !d.chars().any(char::is_control))
+                && self.sensors >> SENSORS == 0
                 && self.effects.len() <= 32
+                && self.effects.iter().all(Effect::valid)
                 && self.audio.len() <= 384000
                 && self.audio.len().is_multiple_of(8),
             "invalid frame payload"
         );
+        if let Some(p) = self.picture {
+            ensure!(self.width == 0 && p.slot < zeus_gpu::share::SLOTS as u32 && p.generation != 0,
+                "invalid shared picture");
+        }
+        ensure!((self.picture_sequence != 0) == (self.picture.is_some() || self.width != 0),
+            "invalid picture sequence");
         Ok(self.width as usize * self.height as usize * 4)
     }
     pub fn send(&self, mut w: impl Write) -> Result<()> {
@@ -212,9 +288,19 @@ impl Output {
         w.flush()?;
         Ok(())
     }
-    pub fn receive(mut r: impl Read) -> Result<Self> {
-        let mut out: Self = read(&mut r, 8 << 20)?;
-        out.rgba.resize(out.image_bytes()?, 0);
+    pub fn receive(mut r: impl Read, expected: Expected) -> Result<Self> {
+        let max = match expected {
+            Expected::Startup => 512,
+            Expected::Live => 8192,
+            Expected::Headless => 400_000, // up to 384,000 bytes of audio
+            Expected::Recording => 8 << 20,
+        };
+        let startup = matches!(expected, Expected::Startup);
+        let mut out: Self = read(&mut r, max)?;
+        let bytes = out.image_bytes()?;
+        ensure!(out.ready.is_some() == startup && (!startup || out.picture_sequence == 0),
+            "unexpected worker startup state");
+        out.rgba.resize(bytes, 0);
         r.read_exact(&mut out.rgba)?;
         Ok(out)
     }
@@ -222,9 +308,60 @@ impl Output {
 #[cfg(test)]
 mod tests {
     use super::*;
+    fn reject(out: Output) {
+        let mut bytes = Vec::new();
+        write(&mut bytes, &out).unwrap();
+        assert!(Output::receive(&bytes[..], Expected::Live).is_err());
+    }
+
+    #[test]
+    fn reject_malformed_envelopes_and_devices() {
+        let mut packet = Vec::new();
+        write(&mut packet, &1u8).unwrap();
+        packet[0] += 1;
+        packet.push(2);
+        assert!(read::<u8>(&packet[..], 2).is_err());
+        assert!(read::<u8>(&u32::MAX.to_le_bytes()[..], 4096).is_err());
+        for (n, sensors) in [(1, 0), (8, 4), (131_072, 0)] {
+            packet.clear();
+            write(&mut packet, &DeviceOutput { audio: vec![0; n], sensors }).unwrap();
+            assert!(DeviceOutput::receive(&packet[..]).is_err());
+        }
+        reject(Output { sensors: 4, ..Default::default() });
+        reject(Output { driver: Some("gpu\nname".into()), ..Default::default() });
+        reject(Output { ready: Some(Startup::default()), ..Default::default() });
+        for (generation, slot) in [(0, 0), (1, zeus_gpu::share::SLOTS as u32)] {
+            reject(Output { picture_sequence: 1, picture: Some(Picture { generation, slot }), ..Default::default() });
+        }
+        let mut effect = Effect { id: 1, index: 0, duration: 1, strong: 1., weak: 0., left: 0., right: 0. };
+        reject(Output { effects: vec![effect.clone(); 33], ..Default::default() });
+        for value in [f32::NAN, f32::INFINITY, -0.1, 1.1] {
+            effect.strong = value;
+            reject(Output { effects: vec![effect.clone()], ..Default::default() });
+        }
+    }
+
+    #[test]
+    fn save_header_controls_the_byte_plane() {
+        let mut wire = Vec::new();
+        write(&mut wire, &Request::Save { op: SaveOp::Write, path: "a".into(), size: 3 }).unwrap();
+        wire.extend_from_slice(b"abc!");
+        let mut stream = &wire[..];
+        let Request::Save { op, path, size } = read(&mut stream, 4112).unwrap() else { panic!() };
+        let save = Save::receive(&mut stream, op, path, size).unwrap();
+        assert_eq!(save.bytes, b"abc");
+        assert_eq!(stream, b"!");
+        for (op, n) in [(SaveOp::List, 1), (SaveOp::Write, u32::MAX), (SaveOp::Read, 2)] {
+            assert!(Save::receive(&mut stream, op, "a".into(), n).is_err());
+            assert_eq!(stream, b"!");
+        }
+        assert!(Save::receive(stream, SaveOp::Write, "a".into(), 2).is_err());
+    }
+
     #[test]
     fn bounded_frames() {
         let mut f = Output {
+            picture_sequence: 1,
             width: 2,
             height: 1,
             rgba: vec![41; 8],
@@ -232,12 +369,12 @@ mod tests {
         };
         let mut bytes = vec![];
         f.send(&mut bytes).unwrap();
-        assert_eq!(Output::receive(&bytes[..]).unwrap().rgba, f.rgba);
+        assert_eq!(Output::receive(&bytes[..], Expected::Headless).unwrap().rgba, f.rgba);
         bytes.pop();
-        assert!(Output::receive(&bytes[..]).is_err());
+        assert!(Output::receive(&bytes[..], Expected::Headless).is_err());
         f.width = u32::MAX;
         bytes.clear();
         write(&mut bytes, &f).unwrap();
-        assert!(Output::receive(&bytes[..]).is_err());
+        assert!(Output::receive(&bytes[..], Expected::Headless).is_err());
     }
 }

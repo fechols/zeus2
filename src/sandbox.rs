@@ -8,6 +8,7 @@ mod platform;
 #[path = "sandbox/windows.rs"]
 mod platform;
 pub use platform::Process;
+mod delivery;
 
 use anyhow::{Context, Result, ensure};
 use crossbeam_channel::{Receiver, bounded};
@@ -79,18 +80,21 @@ fn inherited(n: usize) -> io::Result<File> {
     }
 }
 
-pub fn worker() -> Result<()> {
+pub fn worker(inspect: bool) -> Result<()> {
     let args = std::env::args()
         .skip(2)
         .map(|arg| arg.parse::<usize>())
         .collect::<Result<Vec<_>, _>>()?;
-    ensure!(args.len() == 5, "invalid worker handles");
+    let play_handles = if cfg!(unix) { 6 } else { 5 };
+    ensure!(args.len() == if inspect { 1 } else { play_handles }, "invalid worker handles");
     let file = inherited(args[0])?;
-    let tx = inherited(args[1])?;
-    let rx = inherited(args[2])?;
-    let input = inherited(args[3])?;
-    let sound = inherited(args[4])?;
-    platform::enter()?;
+    #[cfg(unix)]
+    let pictures = (!inspect).then(|| inherited(args[5])).transpose()?;
+    #[cfg(unix)]
+    let delivery_fd = pictures.as_ref().map(std::os::fd::AsRawFd::as_raw_fd);
+    #[cfg(windows)]
+    let delivery_fd = None;
+    platform::enter(inspect, delivery_fd)?;
     let game = zeus_runtime::open(&file)?;
     ipc::write(io::stdout().lock(), &serde_json::to_string(&game.manifest)?)?;
     // Decode only the chosen mip, in the restricted process. Never load guest
@@ -115,19 +119,128 @@ pub fn worker() -> Result<()> {
         })
         .transpose()?;
     ipc::write(io::stdout().lock(), &cover)?;
-    if let Some(opts) = ipc::read::<Option<ipc::Launch>>(io::stdin().lock(), 512)? {
+    if inspect {
+        return Ok(());
+    }
+    let tx = inherited(args[1])?;
+    let rx = inherited(args[2])?;
+    let input = inherited(args[3])?;
+    let sound = inherited(args[4])?;
+    #[cfg(unix)]
+    let receive = {
+        let socket = pictures.context("no picture receiver")?;
+        move |grant: &ipc::Grant| delivery::receive(&socket, grant)
+    };
+    #[cfg(windows)]
+    // SAFETY: the console duplicated a fresh set into this process and
+    // only the console holds the corresponding reply pipe's write end.
+    let receive = |grant: &ipc::Grant| unsafe { delivery::receive(grant) };
+    if let Some(opts) = ipc::read::<Option<ipc::Launch>>(io::stdin().lock(), 4096)? {
         // Not on the process's first thread: finding that thread's stack
         // means reading /proc, which the sandbox has closed.
         thread::scope(|s| {
             thread::Builder::new()
                 .name("cpu 0".into())
                 .stack_size(16 << 20)
-                .spawn_scoped(s, || zeus_runtime::play(game, io::stdin().lock(), io::stdout().lock(), tx, rx, opts, (input, sound)))?
+                // SAFETY: only the launching console owns the write end of rx
+                // and the sender of fresh image handles.
+                .spawn_scoped(s, || unsafe {
+                    zeus_runtime::play(game, io::stdin().lock(), io::stdout().lock(), tx, rx, opts, (input, sound), receive)
+                })?
                 .join()
                 .map_err(|_| anyhow::anyhow!("the cartridge's thread panicked"))?
         })?;
     }
     Ok(())
+}
+
+type SurfaceRequest = (ipc::Surface, crossbeam_channel::Sender<Reply>);
+
+#[derive(Default)]
+struct Protocol {
+    live: bool,
+    share: bool,
+    record: bool,
+    memory: u64,
+    started: bool,
+    pending: bool,
+    sequence: u64,
+    // All grants, including retired generations, count against the session.
+    // A worker may keep its own references even after a release.
+    issued: u64,
+    exported: u64,
+    retired: u64,
+    shown: Option<ipc::Picture>,
+    refused: bool,
+}
+
+impl Protocol {
+    fn allocation(&self) -> Result<(u64, u64)> {
+        let limit = (512 << 20).min(self.memory / 4);
+        ensure!(self.share && self.issued < 32 && self.exported < limit, "shared image limit reached");
+        Ok((self.issued + 1, limit - self.exported))
+    }
+
+    fn grant(&mut self, generation: u64, bytes: u64) -> Result<()> {
+        let (next, room) = self.allocation()?;
+        let count = zeus_gpu::share::SLOTS as u64;
+        ensure!(next == generation && bytes > 0 && bytes <= room / count, "invalid image allocation");
+        self.issued = generation;
+        self.exported += bytes * count;
+        Ok(())
+    }
+
+    fn accept(&mut self, out: &Output) -> Result<()> {
+        if !self.started {
+            let start = out.ready.context("worker did not signal readiness")?;
+            ensure!((1..=64).contains(&start.ranks) && start.ram_budget_bytes == self.memory
+                && out.picture_sequence == 0 && out.audio.is_empty() && out.pipelines.is_empty()
+                && out.effects.is_empty() && !out.done && !out.blocked && out.pending_pictures == 0
+                && out.driver.is_none() && out.errors == 0 && out.undeclared_pipelines == 0
+                && !out.pointer_lock && out.lock_id == 0 && out.keyboard == 0 && out.sensors == 0
+                && out.render_us == 0 && out.readback_us == 0,
+                "invalid startup message");
+            self.started = true;
+            return Ok(());
+        }
+        ensure!(self.pending && out.ready.is_none(), "unexpected worker reply");
+        ensure!(self.share || out.picture.is_none(), "shared image without permission");
+        ensure!(self.record || out.pipelines.is_empty(), "unexpected pipeline list");
+        ensure!(!self.live || out.audio.is_empty(), "unexpected audio on display pipe");
+        if out.picture_sequence != 0 {
+            ensure!(self.sequence.checked_add(1) == Some(out.picture_sequence), "out of order picture");
+            if let Some(picture) = out.picture {
+                ensure!(picture.generation > self.retired && picture.generation <= self.issued,
+                    "unknown or retired picture generation");
+                ensure!(self.shown != Some(picture), "picture slot still on display");
+                self.retired = picture.generation - 1;
+            } else if let Some(last) = self.shown {
+                self.retired = last.generation;
+            }
+            self.shown = out.picture;
+            self.sequence = out.picture_sequence;
+        }
+        self.pending = false;
+        Ok(())
+    }
+}
+
+fn activate(chosen: &AtomicBool, store: &mut crate::saves::Store, discard_demo: bool) -> Result<()> {
+    ensure!(chosen.swap(false, Ordering::AcqRel), "unauthorized preview takeover");
+    store.choose(discard_demo)
+}
+
+#[derive(Clone)]
+struct Fault {
+    reason: Arc<OnceLock<String>>,
+    wake: crossbeam_channel::Sender<Result<Output>>,
+}
+impl Fault {
+    fn report(&self, reason: String) {
+        if self.reason.set(reason.clone()).is_ok() {
+            let _ = self.wake.try_send(Err(anyhow::anyhow!("{reason}")));
+        }
+    }
 }
 
 pub struct Session {
@@ -141,10 +254,18 @@ pub struct Session {
     pub manifest: Manifest,
     pub digest: String,
     cover: Option<Cover>,
-    tx: PipeWriter,
+    tx: crossbeam_channel::Sender<Vec<u8>>,
+    protocol: Protocol,
+    failure: Fault,
+    surfaces: Option<Receiver<SurfaceRequest>>,
+    #[cfg(unix)]
+    delivery: Option<std::os::unix::net::UnixDatagram>,
     devices: Option<(PipeWriter, io::PipeReader)>,
     ticks: Option<crossbeam_channel::Sender<ipc::InputTick>>,
     pub audio: Option<Receiver<ipc::DeviceOutput>>,
+    // Read exactly one frame per command. A worker cannot queue up pixel
+    // buffers while the console is idle or still deciding whether to play.
+    read_reply: crossbeam_channel::Sender<ipc::Expected>,
     replies: Receiver<Result<Output>>,
     /// A reply waited for (`wait`) and not yet taken.
     early: Option<Result<Output>>,
@@ -154,6 +275,7 @@ pub struct Session {
 }
 impl Drop for Session {
     fn drop(&mut self) {
+        self.surfaces.take();
         if !matches!(self.process.try_wait(), Ok(Some(_))) {
             let _ = self.process.kill();
         }
@@ -215,10 +337,14 @@ impl Session {
         Self::open_while(path, || true)
     }
     pub fn open_while(path: &Path, wanted: impl Fn() -> bool) -> Result<Self> {
+        Self::open_role(path, false, wanted)
+    }
+
+    fn open_role(path: &Path, inspect: bool, wanted: impl Fn() -> bool) -> Result<Self> {
         ensure!(wanted(), "opening cancelled");
         ensure!(path.is_file(), "expected a cartridge file");
         let mut src = File::open(path)?;
-        let len = path.metadata()?.len();
+        let len = src.metadata()?.len();
         let mut dst = match snapshot_folder(len) {
             Some(folder) => tempfile::NamedTempFile::new_in(folder)?,
             None => tempfile::NamedTempFile::new()?,
@@ -253,29 +379,41 @@ impl Session {
         let (receive, reply) = io::pipe()?;
         let (input, ticks) = io::pipe()?;
         let (sound, audio) = io::pipe()?;
-        let mut process = platform::spawn(
-            &std::env::current_exe()?,
-            &[
-                raw(&stdin),
-                raw(&stdout),
-                raw(&stderr),
-                raw(&file),
-                raw(&send),
-                raw(&receive),
-                raw(&input),
-                raw(&audio),
-            ],
-        )
-        .context("creating restricted player")?;
+        let mut handles = vec![raw(&stdin), raw(&stdout), raw(&stderr), raw(&file)];
+        if !inspect {
+            handles.extend([raw(&send), raw(&receive), raw(&input), raw(&audio)]);
+        }
+        #[cfg(unix)]
+        let pair = (!inspect).then(delivery::pair).transpose()?;
+        #[cfg(unix)]
+        if let Some((_, child)) = &pair { handles.push(raw(child)); }
+        let mut process = platform::spawn(&std::env::current_exe()?, &handles, inspect)
+            .context("creating restricted player")?;
         drop((stdin, stdout, stderr, send, receive, input, audio));
+        #[cfg(unix)]
+        let delivery = pair.map(|(parent, _)| parent);
+        let (c, replies) = bounded(1);
+        let failure = Fault { reason: Default::default(), wake: c.clone() };
+        let fault = failure.clone();
+        let (commands, outgoing) = bounded::<Vec<u8>>(2);
+        // A blocked pipe must not keep the UI from enforcing a deadline.
+        thread::spawn(move || {
+            let mut pipe = tx;
+            for command in outgoing {
+                if pipe.write_all(&command).is_err() {
+                    fault.report("worker control pipe closed".into());
+                    break;
+                }
+            }
+        });
         let messages=Log::default();
         let last=messages.clone();
         thread::spawn(move || relay(log, io::stderr(), 1<<20, &last));
         let (a, b) = bounded(1);
-        let (c, replies) = bounded(1);
+        let (read_reply, read_requests) = bounded(1);
         thread::spawn(move || {
             let meta = (|| -> Result<_> {
-                let json = ipc::read::<String>(&mut rx, 512 << 10)?;
+                let json = ipc::read::<String>(&mut rx, 128 << 10)?;
                 let raw: Option<(u32, u32, serde_bytes::ByteBuf)> =
                     ipc::read(&mut rx, (4 << 20) + 32)?;
                 let cover = if let Some((w, h, data)) = raw {
@@ -289,17 +427,16 @@ impl Session {
                 } else {
                     None
                 };
-                // Checked here as the game's own process checked it: that
-                // process is trusted no more than the game it has read.
                 let manifest = serde_json::from_str::<Manifest>(&json)?;
                 manifest.check()?;
+                ensure!(manifest.cover.is_some() == cover.is_some(), "inconsistent cover");
                 Ok((manifest, cover))
             })();
-            if a.send(meta).is_err() {
+            if a.send(meta).is_err() || inspect {
                 return;
             }
-            loop {
-                let output = Output::receive(&mut rx).context("reading worker frame");
+            for expected in read_requests {
+                let output = Output::receive(&mut rx, expected).context("reading worker frame");
                 let failed = output.is_err();
                 if c.send(output).is_err() || failed {
                     return;
@@ -334,19 +471,24 @@ impl Session {
             manifest,
             cover,
             digest,
-            tx,
+            tx: commands,
+            protocol: Protocol::default(),
+            failure,
+            surfaces: None,
+            #[cfg(unix)]
+            delivery,
             replies,
+            read_reply,
             early: None,
-            saves: Some((req, reply)),
-            devices: Some((ticks, sound)),
+            saves: (!inspect).then_some((req, reply)),
+            devices: (!inspect).then_some((ticks, sound)),
             ticks: None,
             audio: None,
             progress: Default::default(),
         })
     }
     pub fn inspect(path: &Path) -> Result<Metadata> {
-        let mut session = Self::open(path)?;
-        ipc::write(&mut session.tx, &Option::<ipc::Launch>::None)?;
+        let mut session = Self::open_role(path, true, || true)?;
         session.wait_for_exit()?;
         Ok((
             session.manifest.clone(),
@@ -363,9 +505,9 @@ impl Session {
     }
     /// Cancel the process immediately. Reap it and drain any IPC off SDL.
     pub fn discard(mut self) {
-        let _ = self.process.kill();
+        self.abort();
         static REAP: std::sync::LazyLock<crossbeam_channel::Sender<Session>> = std::sync::LazyLock::new(|| {
-            let (tx, rx) = crossbeam_channel::unbounded();
+            let (tx, rx) = bounded(2);
             thread::spawn(move || {
                 for session in rx {
                     drop(session)
@@ -373,7 +515,7 @@ impl Session {
             });
             tx
         });
-        let _ = REAP.send(self);
+        let _ = REAP.try_send(self);
     }
     pub fn choose(&self) {
         self.chosen.store(true, Ordering::Release);
@@ -383,33 +525,54 @@ impl Session {
         let chosen = self.chosen.clone();
         let progress = self.progress.clone();
         let guest_exit = self.guest_exit.clone();
-        self.save_thread=Some(thread::spawn(move || {
-            while let Ok(request) = ipc::read::<Request>(&mut req, ipc::QUOTA + 4096) {
-                if request.op == "exit_status" {
-                    if let Ok(bytes) = request.bytes.try_into() {
-                        let _ = guest_exit.set(u32::from_le_bytes(bytes));
-                    }
-                    continue;
+        let allow_share = opts.live && opts.share.is_some();
+        self.protocol = Protocol {
+            live: opts.live, share: allow_share, record: opts.record_pipelines,
+            memory: opts.memory_bytes, ..Default::default()
+        };
+        let (requests, surfaces) = bounded(1);
+        self.surfaces = Some(surfaces);
+        let fault = self.failure.clone();
+        self.save_thread = Some(thread::spawn(move || {
+            let mut serve = || -> Result<()> {
+                loop {
+                    let request = ipc::read::<Request>(&mut req, 4112)?;
+                    let result = match request {
+                        Request::Exit(status) => {
+                            let _ = guest_exit.set(status);
+                            continue;
+                        }
+                        Request::Progress(p) => {
+                            ensure!(p <= 100 && p >= progress.load(Ordering::Relaxed), "invalid progress");
+                            progress.store(p, Ordering::Relaxed);
+                            continue;
+                        }
+                        Request::Surface(desc) => {
+                            ensure!(allow_share && desc.valid(), "invalid surface request");
+                            let (answer, grant) = bounded(1);
+                            requests.try_send((desc, answer)).map_err(|_| anyhow::anyhow!("display unavailable"))?;
+                            grant.recv_timeout(Duration::from_secs(5)).context("display request timed out")?
+                        }
+                        Request::Choose { discard_demo } => {
+                            ensure!(fault.reason.get().is_none(), "worker session closed");
+                            activate(&chosen, &mut store, discard_demo)?;
+                            Reply::Chosen
+                        }
+                        Request::Save { op, path, size } => {
+                            let save = ipc::Save::receive(&mut req, op, path, size)?;
+                            ensure!(fault.reason.get().is_none(), "worker session closed");
+                            match store.handle(save) {
+                                Ok(data) => Reply::Data(data.into()),
+                                Err(e) if e.is::<crate::saves::Damaged>() => Reply::Damaged(format!("{e:#}")),
+                                Err(_) => Reply::Refused,
+                            }
+                        }
+                    };
+                    ipc::write(&mut reply, &result)?;
                 }
-                if request.op == "progress" {
-                    // Said, not asked: there is no reply.
-                    progress.store(request.bytes.first().map_or(0, |p| *p.min(&100)), Ordering::Relaxed);
-                    continue;
-                }
-                let result = match request.op.as_str() {
-                    "choose" | "discard_demo" if chosen.swap(false, Ordering::AcqRel) => {
-                        store.choose(request.op == "discard_demo").map(|()| vec![])
-                    }
-                    _ => store.handle(request),
-                };
-                let result = match result {
-                    Ok(data) => Reply::Data(data.into()),
-                    Err(e) if e.is::<crate::saves::Damaged>() => Reply::Damaged(format!("{e:#}")),
-                    Err(_) => Reply::Refused,
-                };
-                if ipc::write(&mut reply, &result).is_err() {
-                    break;
-                }
+            };
+            if let Err(e) = serve() {
+                fault.report(format!("worker broker disconnected: {e}"));
             }
         }));
         let (mut ticks, mut sound) = self.devices.take().context("missing device pipes")?;
@@ -418,29 +581,76 @@ impl Session {
         self.ticks = Some(send);
         self.audio = Some(audio);
         let live = opts.live;
+        let fault = self.failure.clone();
         // A child that stalls its input pipe cannot stall SDL or the watchdog.
         thread::Builder::new().name("devices".into()).spawn(move || {
             for sample in samples {
                 if ipc::write(&mut ticks, &sample).is_err() { break }
                 if live {
-                    let Ok(batch) = ipc::read::<ipc::DeviceOutput>(&mut sound, 128 << 10) else { break };
-                    if !batch.audio.len().is_multiple_of(8) { break }
+                    let Ok(batch) = ipc::DeviceOutput::receive(&mut sound) else {
+                        fault.report("invalid worker audio or device pipe closed".into());
+                        break;
+                    };
                     let _ = output.try_send(batch);
                 }
             }
         })?;
-        ipc::write(&mut self.tx, &Some(opts))
+        let mut data = Vec::new();
+        ipc::write(&mut data, &Some(opts))?;
+        self.tx.try_send(data).context("launch pipe unavailable")?;
+        self.read_reply.try_send(ipc::Expected::Startup).context("worker startup pipe unavailable")
     }
     pub fn sample(&self, tick: ipc::InputTick) -> Result<()> {
         self.ticks.as_ref().context("no input pipe")?.try_send(tick)
             .map_err(|e| anyhow::anyhow!("cartridge input pipeline: {e}"))
     }
-    /// A handle of the game's process (a shared picture's memory), as one of this process's.
-    pub fn adopt(&self, handle: u64) -> io::Result<u64> {
-        self.process.adopt(handle)
+    /// All allocations happen on the SDL thread, including during startup.
+    pub fn serve_surface(&mut self, allocate: impl FnOnce(ipc::Surface, u64, u64) -> Result<zeus_gpu::share::Grant>) -> Result<()> {
+        if let Some(error) = self.failure.reason.get() { anyhow::bail!("{error}"); }
+        let Some((request, answer)) = self.surfaces.as_ref().and_then(|s| s.try_recv().ok()) else {
+            return Ok(());
+        };
+        ensure!(!self.protocol.refused, "repeated request after sharing was refused");
+        let ring = self.protocol.allocation().and_then(|(id, room)| allocate(request, id, room));
+        let reply = match ring {
+            Ok(ring) => {
+                self.protocol.grant(ring.generation, ring.bytes)?;
+                let mut grant = ipc::Grant {
+                    generation: ring.generation, bytes: ring.bytes, memory_type: ring.memory_type,
+                    #[cfg(windows)]
+                    handles: [0; zeus_gpu::share::SLOTS],
+                };
+                #[cfg(windows)]
+                delivery::send(&self.process, &ring.handles, &mut grant)?;
+                #[cfg(unix)]
+                delivery::send(self.delivery.as_ref().context("no image channel")?, &ring.handles, &mut grant)?;
+                Reply::Surface(grant)
+            }
+            Err(e) => {
+                self.protocol.refused = true;
+                eprintln!("zeus2: copying pictures: {e:#}");
+                Reply::Refused
+            }
+        };
+        answer.try_send(reply).map_err(|_| anyhow::anyhow!("worker abandoned display request"))
     }
     pub fn send(&mut self, frame: &Frame) -> Result<()> {
-        ipc::write(&mut self.tx, frame)
+        ensure!(frame.quit || self.protocol.started && !self.protocol.pending, "overlapping frame requests");
+        let mut data = Vec::new();
+        ipc::write(&mut data, frame)?;
+        self.tx.try_send(data).context("worker control pipe stalled")?;
+        if !frame.quit {
+            let expected = if self.protocol.record {
+                ipc::Expected::Recording
+            } else if self.protocol.live {
+                ipc::Expected::Live
+            } else {
+                ipc::Expected::Headless
+            };
+            self.read_reply.try_send(expected).context("worker reply pipe unavailable")?;
+            self.protocol.pending = true;
+        }
+        Ok(())
     }
     /// Sleep until the game's reply has come, or for `delay`.
     pub fn wait(&mut self, delay: Duration) -> bool {
@@ -455,7 +665,10 @@ impl Session {
             None => self.replies.recv_timeout(delay),
         };
         match reply {
-            Ok(Ok(output)) => Ok(Some(output)),
+            Ok(Ok(output)) => {
+                self.protocol.accept(&output)?;
+                Ok(Some(output))
+            }
             Ok(Err(e)) => {
                 // A closed pipe can precede child exit by a scheduler tick.
                 for _ in 0..10 {
@@ -466,7 +679,10 @@ impl Session {
                 }
                 Err(e)
             }
-            Err(crossbeam_channel::RecvTimeoutError::Timeout) => Ok(None),
+            Err(crossbeam_channel::RecvTimeoutError::Timeout) => {
+                if let Some(error) = self.failure.reason.get() { anyhow::bail!("{error}"); }
+                Ok(None)
+            }
             Err(_) => anyhow::bail!(
                 "worker disconnected (status {:?})",
                 self.process.try_wait()?
@@ -476,9 +692,24 @@ impl Session {
     pub fn ready(&mut self, delay: Duration) -> Result<Option<ipc::Startup>> {
         self.receive(delay)?.map(|v| v.ready.context("worker did not signal readiness")).transpose()
     }
+    /// Protocol failures and timeouts revoke the session immediately. Only
+    /// a normal close should offer the guest a final opportunity to save.
+    pub fn abort(&mut self) {
+        self.surfaces.take();
+        self.failure.report("worker session aborted".into());
+        if !matches!(self.process.try_wait(), Ok(Some(_))) {
+            let _ = self.process.kill();
+        }
+    }
     pub fn stop(mut self) -> (Option<u32>, Result<()>) {
+        if let Some(error) = self.failure.reason.get().cloned() {
+            let status = self.guest_exit.clone();
+            drop(self);
+            return (status.get().copied(), Err(anyhow::anyhow!("{error}")));
+        }
         // A presenter may be waiting for a tick or a message inside
         // the outstanding frame. Wake it through the independent pipe.
+        self.surfaces.take();
         let _ = self.sample(ipc::InputTick::default());
         let quit =
             self.send(&Frame { sequence: 0, quit: true, pump: false, released: 0, device_results: Vec::new(), elapsed: 0. });
@@ -506,6 +737,102 @@ impl Session {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn only_the_console_can_publish_a_preview_once() -> Result<()> {
+        let folder = tempfile::tempdir()?;
+        let path = folder.path().join("slot.zst");
+        let mut store = crate::saves::Store::preview(path.clone(), false)?;
+        let chosen = AtomicBool::new(false);
+        store.handle(ipc::Save { op: ipc::SaveOp::Write, path: "a".into(), bytes: vec![1] })?;
+        assert!(activate(&chosen, &mut store, false).is_err());
+        assert!(activate(&chosen, &mut store, true).is_err());
+        assert!(!path.exists());
+        chosen.store(true, Ordering::Release);
+        activate(&chosen, &mut store, false)?;
+        assert!(!chosen.load(Ordering::Acquire));
+        assert!(activate(&chosen, &mut store, false).is_err());
+        drop(store);
+        let mut saved = crate::saves::Store::open(path)?;
+        assert_eq!(saved.handle(ipc::Save { op: ipc::SaveOp::Read, path: "a".into(), bytes: vec![] })?, [1]);
+        Ok(())
+    }
+
+    #[test]
+    fn shared_slots_require_live_grants_and_charge_retired_memory() -> Result<()> {
+        let mut p = Protocol { live: true, share: true, started: true, memory: 65536, ..Default::default() };
+        let picture = |p: &mut Protocol, generation, slot| {
+            p.pending = true;
+            let out = Output {
+                picture_sequence: p.sequence + 1,
+                picture: Some(ipc::Picture { generation, slot }),
+                ..Default::default()
+            };
+            p.accept(&out)
+        };
+        assert!(picture(&mut p, 1, 0).is_err());
+        assert!(p.grant(2, 1).is_err());
+        assert!(p.grant(1, u64::MAX).is_err());
+        p.grant(1, 2048)?;
+        picture(&mut p, 1, 0)?;
+        assert!(picture(&mut p, 1, 0).is_err());
+        picture(&mut p, 1, 1)?;
+        picture(&mut p, 1, 0)?;
+        p.grant(2, 2048)?;
+        picture(&mut p, 2, 0)?;
+        assert!(picture(&mut p, 1, 1).is_err());
+        assert!(p.allocation().is_err());
+        p.pending = true;
+        p.accept(&Output { width: 1, height: 1, picture_sequence: p.sequence + 1, ..Default::default() })?;
+        assert!(picture(&mut p, 2, 1).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn a_broker_failure_wakes_a_waiter_even_during_startup() {
+        let (wake, replies) = bounded(1);
+        let fault = Fault { reason: Default::default(), wake };
+        fault.report("invalid request".into());
+        fault.report("pipe closed".into());
+        assert!(matches!(replies.try_recv(), Ok(Err(_))));
+        assert_eq!(fault.reason.get().unwrap(), "invalid request");
+    }
+
+    #[test]
+    fn one_startup_one_reply_per_frame_and_ordered_pictures() {
+        let mut protocol = Protocol { live: true, memory: 65536, ..Default::default() };
+        let mut start = Output::default();
+        assert!(protocol.accept(&start).is_err());
+        let ready = ipc::Startup { ranks: 1, ram_budget_bytes: protocol.memory, ..Default::default() };
+        for bad in [ipc::Startup { ranks: 65, ..ready }, ipc::Startup { ram_budget_bytes: 1, ..ready }] {
+            start.ready = Some(bad);
+            assert!(protocol.accept(&start).is_err());
+        }
+        start.ready = Some(ready);
+        start.pointer_lock = true;
+        assert!(protocol.accept(&start).is_err());
+        start.pointer_lock = false;
+        protocol.accept(&start).unwrap();
+        assert!(protocol.accept(&Output::default()).is_err());
+        protocol.pending = true;
+        assert!(protocol.accept(&start).is_err());
+        for invalid in [
+            Output { audio: vec![0; 8], ..Default::default() },
+            Output { pipelines: vec![1], ..Default::default() },
+            Output { picture: Some(ipc::Picture { generation: 1, slot: 0 }), picture_sequence: 1, ..Default::default() },
+        ] {
+            assert!(protocol.accept(&invalid).is_err());
+        }
+        let mut frame = Output { width: 1, height: 1, picture_sequence: 1, ..Default::default() };
+        protocol.accept(&frame).unwrap();
+        assert!(!protocol.pending);
+        protocol.pending = true;
+        assert!(protocol.accept(&frame).is_err());
+        frame.picture_sequence = 3;
+        assert!(protocol.accept(&frame).is_err());
+        frame.picture_sequence = 2;
+        protocol.accept(&frame).unwrap();
+    }
+
     #[test]
     fn a_long_log_is_cut_but_keeps_why_the_game_stopped() {
         let mut text = "frame\n".repeat(1000).into_bytes();

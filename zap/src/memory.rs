@@ -449,6 +449,17 @@ impl SharedMemory {
             }
         }
     }
+    /// Own the bytes before validating or passing them to a native API.
+    /// Check the entire range before attempting a guest-sized allocation.
+    pub fn snapshot(&self, addr: u64, len: usize) -> Result<Vec<u8>> {
+        ensure!(self.readable(addr, len), "memory out of bounds");
+        let mut bytes = Vec::new();
+        bytes.try_reserve_exact(len)?;
+        bytes.resize(len, 0);
+        self.read(addr, &mut bytes)?;
+        Ok(bytes)
+    }
+
     pub fn read(&self, addr: u64, out: &mut [u8]) -> Result<()> {
         let a = addr as usize;
         if let Some(src) = self.rom_bytes(addr, out.len()) {
@@ -825,6 +836,19 @@ mod sparse_tests {
         assert_eq!(instance.call::<_, i32>("read", 65534).unwrap(), 42);
         assert!(instance.call::<_, i32>("read", 131069).is_err());
         assert!(!m.fault_in(131072));
+    }
+
+    #[test]
+    fn snapshots_check_the_entire_range_before_allocating() {
+        let memory = SharedMemory::sparse32(1).unwrap();
+        memory.write(65533, b"abc").unwrap();
+        let copy = memory.snapshot(65533, 3).unwrap();
+        memory.write(65533, b"def").unwrap();
+        assert_eq!(copy, b"abc");
+        assert!(memory.snapshot(65536, 0).unwrap().is_empty());
+        for (addr, n) in [(65533, 4), (u64::MAX, 1), (1, usize::MAX)] {
+            assert!(memory.snapshot(addr, n).is_err());
+        }
     }
 
     #[test]

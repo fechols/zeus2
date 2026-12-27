@@ -34,6 +34,8 @@ pub fn open(file: &File) -> Result<Game> {
     Ok(Arc::new(cart))
 }
 
+type Broker = Arc<Mutex<(Box<dyn Write + Send>, Box<dyn Read + Send>)>>;
+
 /// What every CPU of the cartridge shares.
 pub(crate) struct Shared {
     #[cfg(target_os = "linux")]
@@ -42,7 +44,7 @@ pub(crate) struct Shared {
     launch: Launch,
     preview: AtomicBool,
     start: Instant,
-    broker: Mutex<(Box<dyn Write + Send>, Box<dyn Read + Send>)>,
+    broker: Broker,
     input: input::Feed,
     team: Option<ranks::Team>,
     effects: Mutex<Vec<Effect>>,
@@ -108,6 +110,7 @@ impl std::error::Error for Closed {}
 fn link(module: &Module) -> Result<Linker<Cpu>> {
     let mut linker = Linker::new();
     for (ns, name, ty) in module.imports() {
+        ensure!(zeus_cart::accepts_import(ns, name, ty), "unsupported host ABI for {ns}.{name}");
         let f = web::import(ns, name).with_context(|| format!("unknown import {ns}.{name}"))?;
         let results = ty.results().to_vec();
         ensure!(results.len() <= 1, "{ns}.{name} returns several values");
@@ -222,11 +225,7 @@ impl Shared {
     // Report the actual guest code separately from the worker's exit code
     // and from the game's own (untrusted, bounded) log messages.
     fn report_exit(&self, code: u32) {
-        let packet = ipc::Request {
-            op: "exit_status".into(),
-            path: String::new(),
-            bytes: code.to_le_bytes().into(),
-        };
+        let packet = ipc::Request::Exit(code);
         let _ = ipc::write(&mut self.broker.lock().unwrap().0, &packet);
     }
 
@@ -290,7 +289,15 @@ fn compiler(available: u64, input: u64) -> Result<(zap::Config, u64)> {
     // parallelism and the size of a batch on memory-constrained hosts.
     let free = available.saturating_sub(input).saturating_sub(192 * MIB);
     ensure!(free >= 16 * MIB, "not enough available memory to compile the cartridge ({} MiB available, {} MiB input)", available / MIB, input / MIB);
-    let mut cfg = zap::Config::default();
+    // A cartridge cannot select diagnostic or speculative-access options.
+    let mut cfg = zap::Config {
+        target: zap::Target::host(),
+        guard_pages: true,
+        unguarded: false,
+        debug: false,
+        rom: false,
+        ..Default::default()
+    };
     cfg.working_bytes = cfg.working_bytes.min((free / 2).max(16 * MIB) as usize);
     cfg.threads = cfg.threads.min(cfg.working_bytes / (16 << 20)).max(1);
     Ok((cfg, free))
@@ -308,7 +315,11 @@ fn compiler_scales_to_available_memory() {
 /// Compile the cartridge, build everything it declared, and play it until
 /// the broker or the game says stop. `frames` and `pictures` are the frame
 /// pipe (one `Frame` in, one `Output` back); `tx` and `rx` carry save files.
-pub fn play(
+///
+/// # Safety
+/// If sharing is enabled, the broker and handle receiver must supply
+/// fresh exports for the exact image description requested by the GPU.
+pub unsafe fn play(
     game: Game,
     mut frames: impl Read,
     mut pictures: impl Write,
@@ -316,6 +327,7 @@ pub fn play(
     rx: impl Read + Send + 'static,
     launch: Launch,
     devices: (File, File),
+    receive_handles: impl Fn(&ipc::Grant) -> std::io::Result<[zeus_gpu::share::Owned; zeus_gpu::share::SLOTS]> + Send + 'static,
 ) -> Result<()> {
     // How far along this is, for the console's loading screen: the three
     // things made here, each by what it is expected to take. It is told
@@ -328,7 +340,7 @@ pub fn play(
         let percent = (100. * done / weights.iter().sum::<f64>().max(1e-9)) as u8;
         if percent > told {
             told = percent;
-            let _ = ipc::write(&mut tx, &ipc::Request { op: "progress".into(), path: String::new(), bytes: vec![percent] });
+            let _ = ipc::write(&mut tx, &ipc::Request::Progress(percent));
         }
     };
     // Everything that compiles does so here, before the first frame.
@@ -345,7 +357,7 @@ pub fn play(
         config.interruptible = true;
         cores::game(launch.ranks as usize)?
     } else { Vec::new() };
-    let engine = zap::Engine::new(config)?;
+    let engine = zap::Engine::for_cartridge(config)?;
     let mut fits = true;
     let compiled = engine.compile_with_progress(&program, |s| {
         progress(0, s.functions as f64 / s.total_functions.max(1) as f64);
@@ -373,9 +385,6 @@ pub fn play(
     if let Some(total) = gpu.vram_total() {
         gpu.set_vram_budget(total / 5 * 4);
     }
-    if let Some(uuid) = launch.share {
-        gpu.share_screen(uuid);
-    }
     let device_us = lap();
     for (i, name) in game.manifest.shaders.iter().enumerate() {
         gpu.prepare_shader(&game.file(name)?).map_err(anyhow::Error::msg)
@@ -390,6 +399,25 @@ pub fn play(
     let driver = gpu.driver();
 
     let pipelines_us = lap();
+    let broker: Broker = Arc::new(Mutex::new((Box::new(tx), Box::new(rx))));
+    if let Some(uuid) = launch.share {
+        let channel = broker.clone();
+        let allocate: zeus_gpu::share::Allocate = Box::new(move |width, height, mutable| {
+            let mut pipes = channel.lock().map_err(|_| "broker disconnected")?;
+            let request = ipc::Request::Surface(ipc::Surface { width, height, mutable });
+            ipc::write(&mut pipes.0, &request).map_err(|e| e.to_string())?;
+            let ipc::Reply::Surface(grant) = ipc::read(&mut pipes.1, 128).map_err(|e| e.to_string())? else {
+                return Err("console declined image sharing".into());
+            };
+            let handles = receive_handles(&grant).map_err(|e| e.to_string())?;
+            Ok(zeus_gpu::share::Grant {
+                generation: grant.generation, memory_type: grant.memory_type, bytes: grant.bytes, handles
+            })
+        });
+        // SAFETY: the trusted console allocates, clears and releases all four
+        // images before answering the request on this serialized broker pipe.
+        unsafe { gpu.share_screen(uuid, allocate) };
+    }
     let mut linker = link(&module)?;
     let team = if game.manifest.turbo {
         let bus = turbo::Bus::within(pins.len(), game.memory.initial, budget.clone())
@@ -409,7 +437,7 @@ pub fn play(
         preview: AtomicBool::new(launch.preview),
         launch,
         start: Instant::now(),
-        broker: Mutex::new((Box::new(tx), Box::new(rx))),
+        broker,
         input: input::Feed::new(pins.len().max(1)),
         team,
         #[cfg(target_os = "linux")]
@@ -519,11 +547,6 @@ pub fn play(
         let render_us = tick.elapsed().as_micros() as u64;
         let mut gpu = shared.gpu.lock().unwrap();
         let image = gpu.picture(frame.released).map_err(anyhow::Error::msg)?.unwrap_or_default();
-        let opened = image
-            .opened
-            .into_iter()
-            .map(|p| ipc::Picture { width: p.width, height: p.height, mutable: p.mutable, bytes: p.bytes, handle: p.handle })
-            .collect();
         let pending_pictures = gpu.pending_pictures() as u32;
         let blocked = gpu.surface_blocked();
         let done = shared.done.load(Acquire);
@@ -573,8 +596,7 @@ pub fn play(
             picture_sequence: image.sequence,
             pending_pictures,
             blocked,
-            pictures: opened,
-            picture: image.index,
+            picture: image.index.map(|slot| ipc::Picture { slot, generation: image.generation }),
             audio: if shared.launch.live { Vec::new() } else { shared.audio.take_audio() },
             effects: std::mem::take(&mut shared.effects.lock().unwrap()),
             done,
@@ -602,10 +624,27 @@ fn the_packer_knows_every_import_and_no_other() {
         .filter_map(|l| l.trim_start().strip_prefix("(\"")?.split_once("\") =>")?.0.split_once("\", \""))
         .filter(|(ns, _)| *ns != "wasi_snapshot_preview1")
         .collect();
-    assert!(arms.len() > 20 && web::import("wasi_snapshot_preview1", "anything").is_some());
+    assert!(arms.len() > 20 && web::import("wasi_snapshot_preview1", "anything").is_none());
     assert!(web::import("wasi_snapshot_preview1", "sock_recv").is_none());
+    assert!(web::import("wasi_snapshot_preview1", "fd_unknown").is_none());
+    assert!(web::import("wasi_snapshot_preview1", "path_open").is_some());
     assert_eq!(arms, zeus_cart::IMPORTS);
     for (ns, name) in zeus_cart::IMPORTS {
         assert!(web::import(ns, name).is_some(), "{ns}.{name}");
     }
+}
+
+#[test]
+fn linker_checks_the_abi_independently_of_packaging() -> Result<()> {
+    let engine = zap::Engine::for_cartridge(Default::default())?;
+    for (ns, name, ty) in [
+        ("web", "log", "(param i64 i32)"),
+        ("wasi_snapshot_preview1", "fd_unknown", "(result i32)"),
+        ("wasi_snapshot_preview1", "random_get", "(param i32) (result i32)"),
+        ("other", "now", "(result f64)"),
+    ] {
+        let wasm = wat::parse_str(format!(r#"(module (import "{ns}" "{name}" (func {ty})))"#))?;
+        assert!(link(&engine.compile(&wasm)?).is_err());
+    }
+    Ok(())
 }

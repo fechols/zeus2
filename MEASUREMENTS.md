@@ -1,5 +1,55 @@
 # Zeus 2 release measurements
 
+## Cartridge isolation
+
+### Desktop checks
+
+Compared the sandbox changes with `c4b252a` on December 26, 2026. Both binaries used the unpacked `checks` profile. Each entry is the median of three runs per binary, ordered baseline, changed, changed, baseline, baseline, changed. Windows used an RTX 5080 with driver 621.47. Ubuntu 22.04 under WSL used Mesa 23.2.1 llvmpipe with `ZEUS_SOFTWARE_GPU=1`. Its virtual display varied from 158 to 209 FPS across runs.
+
+| Workload | Baseline | Changed |
+| --- | ---: | ---: |
+| Windows Spin, shared, FPS | 60.01 | 60.10 |
+| Windows Spin, p95 interval | 17.137 ms | 17.137 ms |
+| Windows Spin, startup | 388 ms | 391 ms |
+| Windows Stress, copied, FPS | 60.07 | 60.06 |
+| Windows Stress, copied, startup | 454 ms | 511 ms |
+| Windows Stress, headless, median frame | 2.086 ms | 2.179 ms |
+| Windows Stress, headless, p95 frame | 2.403 ms | 2.499 ms |
+| WSL Spin, shared, FPS | 204.95 | 204.48 |
+| WSL Spin, p95 interval | 5.414 ms | 5.516 ms |
+| WSL Stress, headless, median frame | 57.225 ms | 56.368 ms |
+
+Windowed runs lasted five seconds each. Every Spin frame on the changed build used a console-owned image. Stress requests an sRGB surface and uses the copy path. The median presenter handoff time for Spin rose from below 1 µs to 183 µs on Windows and 102 µs on WSL. Median peak console working set for Spin went from 172.5 to 172.8 MiB on Windows and 163.6 to 173.3 MiB on WSL. The process figures exclude worker memory and do not measure GPU allocations.
+
+Headless Stress used `--fixed-step 16` with 240 frames on Windows and 100 on WSL. Final image hashes matched between builds on each platform. These short runs give local timings only.
+
+### Raspberry Pi 5 hardware
+
+Compared the hardened player with `d54a5f9` on the same 2 GB Pi 5 with 16 KiB pages, V3D 7.1.10.2 and Mesa 26.2.8. Both players used `-Os` and UPX. The packed player grew from 5,566,084 to 5,595,572 bytes. Windowed runs used 1280 by 720 on a 60 Hz Wayland display. Each entry is the median of three runs per build. After one warmup per build, the order was changed, baseline, baseline, changed, changed, baseline. The longer headless repeat used the reverse assignment without a separate warmup.
+
+| Workload | Baseline | Changed |
+| --- | ---: | ---: |
+| Spin, shared, FPS | 59.943 | 59.941 |
+| Spin, shared, p95 interval | 16.782 ms | 16.795 ms |
+| Spin, shared, startup | 138 ms | 143 ms |
+| Spin, shared, median handoff | <1 µs | 55 µs |
+| Spin, shared, peak console RSS | 105.3 MiB | 105.5 MiB |
+| Stress, copied, FPS | 48.528 | 48.283 |
+| Stress, copied, p95 interval | 31.161 ms | 31.295 ms |
+| Stress, copied, startup | 172 ms | 181 ms |
+| Stress, headless, 120 frames, median | 4.253 ms | 4.317 ms |
+| Stress, headless, 120 frames, p95 | 6.842 ms | 10.221 ms |
+| Stress, headless, 600 frames, median | 4.308 ms | 4.284 ms |
+| Stress, headless, 600 frames, p95 | 7.009 ms | 7.521 ms |
+
+Windowed runs lasted six seconds each. Neither player reported audio underruns or missed input ticks in Spin. Stress had no underruns and a median of 12 missed input ticks before the change and 13 after. The board reported no throttling. Both players emitted the Mesa probe message before successful V3D rendering.
+
+Headless Stress used `--fixed-step 16`. The final image hashes matched across builds at each frame count. The p95 varied considerably over 120 frames. Over 600 frames the difference narrowed to 0.512 ms. These short runs do not establish a worst-case latency.
+
+The ARM64 test binaries passed 198 tests plus the separately run audio timing test. Both the unpacked and packed players passed the inspection and playback isolation checks. The game suite included all four Turbo ranks. Spin drained 120 headless pictures in order. All 304 windowed pictures were shared by default and all 304 were copied under `--copy`. Taking over the live preview submitted 250 shared pictures at 59.58 FPS. Flight submitted 302 shared pictures at 59.92 FPS with no missed input ticks or audio underruns.
+
+A test cartridge repeatedly reconfigured its surface until the console reached the 32-ring limit. The first 159 pictures were shared and the remaining 250 were copied. Screenshots on both sides of the transition passed pixel checks. Fixed-step Spin produced the same final image hash on the baseline and both versions of the hardened player.
+
 ## Async SDK readiness
 
 Internal builds on December 26, 2026 from `f0af48f`. All three use `-Os`, the pinned nightly and the normal UPX settings. The Linux and Pi builds used the Ubuntu 22.04 cross-build host. Performance results for the Pi were measured on the physical board.

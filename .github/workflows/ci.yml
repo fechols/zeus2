@@ -18,6 +18,7 @@ jobs:
     # player's console refuses unless it is started with --software-gpu.
     env:
       ZEUS_SOFTWARE_GPU: "1"
+      ZAP_FUZZ_CASES: "80"
     steps:
       - uses: actions/checkout@v5
         with:

@@ -1,12 +1,12 @@
-//! The console's own Vulkan device, which SDL's renderer draws with, so
-//! that a cartridge's pictures are drawn from the memory its process made
-//! them in: none is copied between the processes (`zeus_gpu::share`).
+//! The presenter allocates private, dedicated images. Nothing returned by
+//! the game is ever passed to a platform handle or Vulkan import API.
 
 use anyhow::{Context, Result, bail, ensure};
 use ash::vk::{self, Handle};
 use sdl3::sys::{properties::*, render::*, vulkan::*};
 use std::ffi::c_void;
-use zeus_runtime::ipc::Picture;
+use zeus_runtime::ipc::{Picture, Surface};
+use zeus_gpu::share::{self, Owned, SLOTS};
 
 #[cfg(windows)]
 const MEMORY: &std::ffi::CStr = ash::khr::external_memory_win32::NAME;
@@ -24,13 +24,15 @@ pub struct Gpu {
     device: ash::Device,
     family: u32,
     /// Which GPU: a cartridge shares pictures only if it draws on the same.
-    pub uuid: [u8; 16],
+    pub uuid: ([u8; 16], [u8; 16]),
+    pool: vk::CommandPool,
 }
 
 impl Drop for Gpu {
     fn drop(&mut self) {
         // SAFETY: the renderer and every picture are gone before this.
         unsafe {
+            self.device.destroy_command_pool(self.pool, None);
             self.device.destroy_device(None);
             self.instance.destroy_instance(None);
         }
@@ -80,7 +82,7 @@ impl Gpu {
                     _ => 3,
                 };
                 if best.as_ref().is_none_or(|b: &(i32, _, _, _)| rank < b.0) {
-                    best = Some((rank, physical, family, id.device_uuid))
+                    best = Some((rank, physical, family, (id.device_uuid, id.driver_uuid)))
                 }
             }
             let (_, physical, family, uuid) = best.context("no GPU that shares pictures")?;
@@ -88,10 +90,15 @@ impl Gpu {
             let extensions = [ash::khr::swapchain::NAME.as_ptr(), MEMORY.as_ptr()];
             // SAFETY: a complete description of a device the GPU has.
             let device = unsafe { instance.create_device(physical, &vk::DeviceCreateInfo::default().queue_create_infos(&queues).enabled_extension_names(&extensions), None) }?;
-            Ok::<_, anyhow::Error>((physical, device, family, uuid))
+            let pool = match unsafe { device.create_command_pool(&vk::CommandPoolCreateInfo::default()
+                .queue_family_index(family).flags(vk::CommandPoolCreateFlags::TRANSIENT), None) } {
+                Ok(pool) => pool,
+                Err(e) => { unsafe { device.destroy_device(None) }; return Err(e.into()); }
+            };
+            Ok::<_, anyhow::Error>((physical, device, family, uuid, pool))
         })();
         match chosen {
-            Ok((physical, device, family, uuid)) => Ok(Gpu { _entry: entry, instance, physical, device, family, uuid }),
+            Ok((physical, device, family, uuid, pool)) => Ok(Gpu { _entry: entry, instance, physical, device, family, uuid, pool }),
             Err(e) => {
                 // SAFETY: made above, used by nothing.
                 unsafe { instance.destroy_instance(None) };
@@ -119,52 +126,45 @@ impl Gpu {
         }
     }
 
-    /// A cartridge's picture, opened: `handle` is this process's now, and
-    /// is taken. What the cartridge says of the picture is not trusted
-    /// beyond what the GPU's driver checks of it.
-    pub fn open(&self, renderer: *mut SDL_Renderer, p: &Picture, handle: u64) -> Result<Shown> {
-        let close = |handle: u64| {
-            #[cfg(windows)]
-            // SAFETY: a handle of this process's that nothing else closes.
-            drop(unsafe { <std::os::windows::io::OwnedHandle as std::os::windows::io::FromRawHandle>::from_raw_handle(handle as _) });
-            #[cfg(unix)]
-            // SAFETY: as above.
-            drop(unsafe { <std::os::fd::OwnedFd as std::os::fd::FromRawFd>::from_raw_fd(handle as i32) });
-        };
+    fn allocate(&self, renderer: *mut SDL_Renderer, p: Surface, id: Picture, budget: u64) -> Result<(Shown, Owned, u64, u32)> {
         let dev = &self.device;
-        let made = (|| {
-            let sizes = 1..=zeus_gpu::share::LARGEST;
-            ensure!(sizes.contains(&p.width) && sizes.contains(&p.height) && p.bytes <= 1 << 28, "a shared picture of no size the console shows");
-            let mut external = vk::ExternalMemoryImageCreateInfo::default();
-            // SAFETY: a complete description, the same the cartridge's side made its image by.
-            let image = unsafe { dev.create_image(&zeus_gpu::share::image_info(p.width, p.height, p.mutable, &mut external), None) }?;
-            let mut shown = Shown { image, memory: vk::DeviceMemory::null(), texture: std::ptr::null_mut(), device: dev.clone(), width: p.width, height: p.height };
-            // SAFETY: the image and the device's physical device are this instance's.
-            let (needs, types) = unsafe { (dev.get_image_memory_requirements(image), self.instance.get_physical_device_memory_properties(self.physical)) };
-            // The same image on the same GPU needs the same memory: any
-            // other size is not the allocation the cartridge's side made.
-            ensure!(needs.size == p.bytes, "a shared picture needs {} bytes here and has {}", needs.size, p.bytes);
-            let index = (0..types.memory_type_count)
-                .find(|&i| needs.memory_type_bits & (1 << i) != 0 && types.memory_types[i as usize].property_flags.contains(vk::MemoryPropertyFlags::DEVICE_LOCAL))
-                .context("no memory of the GPU's own for a shared picture")?;
-            let mut dedicated = vk::MemoryDedicatedAllocateInfo::default().image(image);
+        let mut external = vk::ExternalMemoryImageCreateInfo::default();
+        // SAFETY: all parameters except bounded dimensions and the sRGB view
+        // flag are fixed by the console. No worker-owned memory is imported.
+        let image = unsafe { dev.create_image(&share::image_info(p.width, p.height, p.mutable, &mut external), None) }?;
+        let mut shown = Shown { id, image, memory: vk::DeviceMemory::null(), texture: std::ptr::null_mut(),
+            device: dev.clone(), width: p.width, height: p.height };
+        let (needs, types) = unsafe { (dev.get_image_memory_requirements(image), self.instance.get_physical_device_memory_properties(self.physical)) };
+        ensure!(needs.size > 0 && needs.size <= budget, "shared image budget exceeded");
+        let index = (0..types.memory_type_count)
+            .find(|&i| needs.memory_type_bits & (1 << i) != 0 && types.memory_types[i as usize].property_flags.contains(vk::MemoryPropertyFlags::DEVICE_LOCAL))
+            .context("no device-local image memory")?;
+        let mut dedicated = vk::MemoryDedicatedAllocateInfo::default().image(image);
+        let mut export = vk::ExportMemoryAllocateInfo::default().handle_types(HANDLE);
+        let alloc = vk::MemoryAllocateInfo::default().allocation_size(needs.size).memory_type_index(index)
+            .push_next(&mut dedicated).push_next(&mut export);
+        // SAFETY: one allocation per image, never suballocated with console data.
+        let handle = unsafe {
+            shown.memory = dev.allocate_memory(&alloc, None)?;
+            dev.bind_image_memory(image, shown.memory, 0)?;
             #[cfg(windows)]
-            let mut from = vk::ImportMemoryWin32HandleInfoKHR::default().handle_type(HANDLE).handle(handle as _);
+            {
+                use std::os::windows::io::FromRawHandle;
+                let raw = ash::khr::external_memory_win32::Device::new(&self.instance, dev).get_memory_win32_handle(
+                    &vk::MemoryGetWin32HandleInfoKHR::default().memory(shown.memory).handle_type(HANDLE))?;
+                Owned::from_raw_handle(raw as _)
+            }
             #[cfg(unix)]
-            let mut from = vk::ImportMemoryFdInfoKHR::default().handle_type(HANDLE).fd(handle as i32);
-            let alloc = vk::MemoryAllocateInfo::default().allocation_size(p.bytes).memory_type_index(index).push_next(&mut dedicated).push_next(&mut from);
-            // SAFETY: memory of the same image made the same way.
-            shown.memory = unsafe { dev.allocate_memory(&alloc, None) }?;
-            Ok(shown)
-        })();
-        // A file descriptor is the memory's once it is opened; an NT handle stays ours.
-        if cfg!(windows) || made.is_err() {
-            close(handle)
-        }
-        let mut shown = made?;
-        // SAFETY: both are this device's; the texture is SDL's view of the image, which stays ours.
+            {
+                use std::os::fd::FromRawFd;
+                let raw = ash::khr::external_memory_fd::Device::new(&self.instance, dev).get_memory_fd(
+                    &vk::MemoryGetFdInfoKHR::default().memory(shown.memory).handle_type(HANDLE))?;
+                Owned::from_raw_fd(raw)
+            }
+        };
+        // SAFETY: SDL wraps only the console-created image. The renderer
+        // and device outlive Shown.
         unsafe {
-            dev.bind_image_memory(shown.image, shown.memory, 0)?;
             let props = SDL_CreateProperties();
             SDL_SetNumberProperty(props, SDL_PROP_TEXTURE_CREATE_FORMAT_NUMBER, sdl3::sys::pixels::SDL_PIXELFORMAT_ABGR8888.0.into());
             SDL_SetNumberProperty(props, SDL_PROP_TEXTURE_CREATE_ACCESS_NUMBER, SDL_TEXTUREACCESS_STATIC.0.into());
@@ -178,12 +178,86 @@ impl Gpu {
             }
             SDL_SetTextureBlendMode(shown.texture, sdl3::sys::blendmode::SDL_BLENDMODE_NONE);
         }
-        Ok(shown)
+        Ok((shown, handle, needs.size, index))
+    }
+
+    /// Called only on the SDL thread. Submissions contain no waits on game
+    /// objects. Completion of our own queue precedes the release ack.
+    fn submit(&self, record: impl FnOnce(vk::CommandBuffer)) -> Result<()> {
+        let dev = &self.device;
+        // SAFETY: serialized with SDL on its graphics queue. Each command
+        // buffer stays live through completion on that queue.
+        unsafe {
+            let queue = dev.get_device_queue(self.family, 0);
+            let info = vk::CommandBufferAllocateInfo::default().command_pool(self.pool)
+                .level(vk::CommandBufferLevel::PRIMARY).command_buffer_count(1);
+            let cmds = dev.allocate_command_buffers(&info)?;
+            let result = (|| -> Result<()> {
+                dev.begin_command_buffer(cmds[0], &vk::CommandBufferBeginInfo::default().flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT))?;
+                record(cmds[0]);
+                dev.end_command_buffer(cmds[0])?;
+                dev.queue_submit(queue, &[vk::SubmitInfo::default().command_buffers(&cmds)], vk::Fence::null())?;
+                dev.queue_wait_idle(queue)?;
+                Ok(())
+            })();
+            dev.free_command_buffers(self.pool, &cmds);
+            result
+        }
+    }
+
+    pub fn handoff(&self, old: Option<&Shown>, next: Option<&Shown>) -> Result<()> {
+        if old.is_none() && next.is_none() { return Ok(()); }
+        ensure!(old.zip(next).is_none_or(|(a, b)| a.id != b.id), "picture slot still on display");
+        // SAFETY: SDL's previous submission has completed. Only the next
+        // image is acquired, and the previous one is released exactly once.
+        self.submit(|cmd| unsafe {
+            if let Some(p) = old { share::ownership(&self.device, cmd, p.image, self.family, false); }
+            if let Some(p) = next { share::ownership(&self.device, cmd, p.image, self.family, true); }
+        })
+    }
+
+    /// # Safety
+    /// The SDL renderer must use this device and outlive all returned textures.
+    pub unsafe fn ring(&self, renderer: *mut SDL_Renderer, desc: Surface, generation: u64, budget: u64) -> Result<(Vec<Shown>, share::Grant)> {
+        // SAFETY: both handles belong to this live device.
+        ensure!(desc.valid() && unsafe { share::supported(&self.instance, self.physical, desc.width, desc.height, desc.mutable) },
+            "unsupported shared surface");
+        let mut images = Vec::with_capacity(SLOTS);
+        let mut handles = Vec::with_capacity(SLOTS);
+        let mut allocation = None;
+        for slot in 0..SLOTS {
+            let id = Picture { generation, slot: slot as u32 };
+            let (image, handle, bytes, kind) = self.allocate(renderer, desc, id, budget / SLOTS as u64)?;
+            ensure!(*allocation.get_or_insert((bytes, kind)) == (bytes, kind), "inconsistent ring");
+            images.push(image);
+            handles.push(handle);
+        }
+        // Clear on the parent queue *before* any handle is sent to the worker.
+        self.submit(|cmd| unsafe {
+            let dev = &self.device;
+            let all = vk::PipelineStageFlags::ALL_COMMANDS;
+            for p in &images {
+                let mut barrier = vk::ImageMemoryBarrier::default().image(p.image).subresource_range(share::range())
+                    .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED).dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                    .old_layout(vk::ImageLayout::UNDEFINED).new_layout(vk::ImageLayout::TRANSFER_DST_OPTIMAL)
+                    .dst_access_mask(vk::AccessFlags::TRANSFER_WRITE);
+                dev.cmd_pipeline_barrier(cmd, all, all, vk::DependencyFlags::empty(), &[], &[], &[barrier]);
+                dev.cmd_clear_color_image(cmd, p.image, vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                    &vk::ClearColorValue { float32: [0., 0., 0., 1.] }, &[share::range()]);
+                barrier = barrier.old_layout(vk::ImageLayout::TRANSFER_DST_OPTIMAL).new_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)
+                    .src_access_mask(vk::AccessFlags::TRANSFER_WRITE).dst_access_mask(vk::AccessFlags::SHADER_READ);
+                dev.cmd_pipeline_barrier(cmd, all, all, vk::DependencyFlags::empty(), &[], &[], &[barrier]);
+                share::ownership(dev, cmd, p.image, self.family, false);
+            }
+        })?;
+        let (bytes, memory_type) = allocation.context("empty ring")?;
+        Ok((images, share::Grant { generation, bytes, memory_type, handles: handles.try_into().unwrap() }))
     }
 }
 
 /// A cartridge's picture as the console draws it.
 pub struct Shown {
+    pub id: Picture,
     image: vk::Image,
     memory: vk::DeviceMemory,
     pub texture: *mut SDL_Texture,

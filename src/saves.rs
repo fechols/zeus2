@@ -1,7 +1,9 @@
 //! The catalog names immutable blobs by broker-generated IDs. Only replacing
 //! the catalog commits a write, a recursive removal, or a whole restore.
 use crate::storage;
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Context, Result, ensure};
+#[cfg(test)]
+use anyhow::bail;
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -10,7 +12,7 @@ use std::{
     path::{Path, PathBuf},
 };
 use zeus_cart::{valid_path, zstd};
-use zeus_runtime::ipc::{QUOTA, Request};
+use zeus_runtime::ipc::{QUOTA, Save, SaveOp};
 
 const CATALOG_LIMIT: usize = 8 << 20;
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq)]
@@ -244,7 +246,7 @@ impl Store {
         Ok(())
     }
 
-    pub fn handle(&mut self, req: Request) -> Result<Vec<u8>> {
+    pub fn handle(&mut self, req: Save) -> Result<Vec<u8>> {
         let name = req.path.as_str();
         ensure!(name.is_empty() || valid_path(name), "TypeMismatchError");
         let dir = if name.is_empty() {
@@ -253,8 +255,8 @@ impl Store {
             format!("{name}/")
         };
         let files = &self.entries;
-        match req.op.as_str() {
-            "read" => {
+        match req.op {
+            SaveOp::Read => {
                 let blob = files
                     .get(name)
                     .copied()
@@ -266,8 +268,8 @@ impl Store {
                 return read_blob(&blob_path(&self.path, blob.id), blob)
                     .with_context(|| Damaged(name.to_owned()));
             }
-            "estimate" => return Ok((usage(files) as u64).to_le_bytes().to_vec()),
-            "list" => {
+            SaveOp::Estimate => return Ok((usage(files) as u64).to_le_bytes().to_vec()),
+            SaveOp::List => {
                 ensure!(name.is_empty() || files.contains_key(&dir), "NotFoundError");
                 return Ok(files
                     .keys()
@@ -276,12 +278,12 @@ impl Store {
                     .flat_map(|k| k.bytes().chain([0]))
                     .collect());
             }
-            "write" | "mkdir" => {
+            SaveOp::Write | SaveOp::Mkdir => {
                 ensure!(!name.is_empty(), "InvalidModificationError");
                 if let Some((parent, _)) = name.rsplit_once('/') {
                     ensure!(files.contains_key(&format!("{parent}/")), "NotFoundError");
                 }
-                let is_dir = req.op == "mkdir";
+                let is_dir = req.op == SaveOp::Mkdir;
                 ensure!(
                     !files.contains_key(if is_dir { name } else { &dir }),
                     "TypeMismatchError"
@@ -312,13 +314,13 @@ impl Store {
                 next.insert(key.to_owned(), blob);
                 self.commit(next)?;
             }
-            "remove" | "recursive" => {
+            SaveOp::Remove | SaveOp::Recursive => {
                 ensure!(
                     !name.is_empty() && (files.contains_key(name) || files.contains_key(&dir)),
                     "NotFoundError"
                 );
                 ensure!(
-                    req.op == "recursive"
+                    req.op == SaveOp::Recursive
                         || !files.keys().any(|k| k != &dir && k.starts_with(&dir)),
                     "InvalidModificationError"
                 );
@@ -326,7 +328,6 @@ impl Store {
                 next.retain(|key, _| key != name && !key.starts_with(&dir));
                 self.commit(next)?;
             }
-            _ => bail!("NotSupportedError"),
         }
         Ok(vec![])
     }
@@ -540,9 +541,18 @@ fn copy_into(src: &Path, store: &mut Store, mode: Transfer) -> Result<(usize, us
 #[cfg(test)]
 mod tests {
     use super::*;
-    fn request(op: &str, path: &str, bytes: Vec<u8>) -> Request {
-        Request {
-            op: op.into(),
+    fn request(op: &str, path: &str, bytes: Vec<u8>) -> Save {
+        Save {
+            op: match op {
+                "read" => SaveOp::Read,
+                "write" => SaveOp::Write,
+                "list" => SaveOp::List,
+                "estimate" => SaveOp::Estimate,
+                "mkdir" => SaveOp::Mkdir,
+                "remove" => SaveOp::Remove,
+                "recursive" => SaveOp::Recursive,
+                _ => panic!("unexpected save operation"),
+            },
             path: path.into(),
             bytes,
         }

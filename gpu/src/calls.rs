@@ -184,7 +184,7 @@ impl Calls for Engine {
                 let sharable = (1..=crate::share::LARGEST).contains(&config.width)
                     && (1..=crate::share::LARGEST).contains(&config.height)
                     && view_formats.iter().all(|f| f.remove_srgb_suffix() == wgpu::TextureFormat::Rgba8Unorm);
-                let shared = self.surface.share
+                let shared = self.surface.allocate.is_some()
                     && sharable
                     && format == wgpu::TextureFormat::Rgba8Unorm
                     && crate::share::USAGE.contains(usage);
@@ -197,8 +197,8 @@ impl Calls for Engine {
                             return Ok(0);
                         }
                         Err(e) => {
-                            eprintln!("zeus2: the surface's pictures are copied, not shared: {e}");
-                            self.surface.share = false;
+                            eprintln!("zeus2: switching to copied pictures: {e}");
+                            self.surface.allocate = None;
                             self.give(held);
                             held = crate::screen::Surface::bytes(config.width, config.height, false);
                             self.hold(held)?;
@@ -514,8 +514,7 @@ impl Calls for Engine {
                 Ok(self.insert_held(Object::Texture(texture), bytes))
             }
             call::TEXTURE_DESTROY => {
-                // A shared picture's handle may be on its way to the console,
-                // which opens it: only the surface ends its own textures.
+                // A shared image stays live until its presentation lease ends.
                 let texture = self.texture(a(0)?)?;
                 if !self.slot(a(0)?)?.surface {
                     texture.destroy();

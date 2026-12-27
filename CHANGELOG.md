@@ -2,11 +2,12 @@
 
 ## Unreleased
 
-- A security review of what a cartridge can reach found no way out of its process. It closed these gaps:
+- Cartridge isolation now covers library inspection, live previews, play and the console's handling of worker replies.
   - A shader that passes a texture or sampler to a function is still checked against the pipeline's layout. A layout must also show each binding to the stage that uses it, and have room for the shader's immediates.
-  - A game that destroys the surface's texture no longer closes a picture the console is about to open.
+  - The console creates and clears the shared images. It exports them to the worker and accepts only a generation and slot in return. A game that destroys a surface texture cannot close the console's copy.
   - Games do not run on a software Vulkan driver (lavapipe, SwiftShader) unless Zeus is started with `--software-gpu` or `ZEUS_SOFTWARE_GPU=1`. There a game's shaders run as code in the game's process.
-  - The console checks a cartridge's manifest and a shared picture's handle itself, instead of trusting the game's process. Indirect calls check the function number a table holds.
+  - The console checks the manifest, bounds messages and tracks frame order. Only the console can authorize a preview to publish its saves.
+  - The packer and runtime enforce the same import signatures. Zap uses a guarded compilation profile for games and checks function indices on indirect calls.
 - Rust listeners waiting for GPU device loss no longer delay shutdown. Final saves still run through the shared event loop.
 - Windowed gameplay requires a Vulkan FIFO swapchain. The menu remains available when the renderer falls back to software.
 - AudioWorklet output stays on the audio timeline after a processor stall. The Pi has an extra 8 ms of playback reserve.

@@ -624,7 +624,7 @@ impl Engine {
     /// Poll for the next completed picture. Keep every accepted presentation.
     pub fn picture(&mut self, ack: u64) -> R<Option<Completed>> {
         let result = self.surface.take()?;
-        let released = self.surface.acknowledge(ack);
+        let released = self.surface.acknowledge(ack, &self.device, &self.queue)?;
         self.give(released);
         Ok(result)
     }
@@ -646,13 +646,14 @@ impl Engine {
         None
     }
 
-    /// Have the surface's pictures be ones the console's process can open
-    /// (see `share`), if that process is on the GPU of this `uuid`: then
-    /// `take_pictures` and `take_shared` say what `take_frame` would copy.
-    /// False if it is another GPU, and the pictures are copied.
-    pub fn share_screen(&mut self, uuid: [u8; 16]) -> bool {
-        self.surface.share = share::device_uuid(&self.device) == Some(uuid);
-        self.surface.share
+    /// The worker may import images only from the console's own device and driver.
+    ///
+    /// # Safety
+    /// Each grant must own dedicated, initialized Vulkan image exports
+    /// matching the requested dimensions, view formats and device UUIDs.
+    pub unsafe fn share_screen(&mut self, uuid: ([u8; 16], [u8; 16]), allocate: share::Allocate) -> bool {
+        self.surface.allocate = (share::device_uuid(&self.device) == Some(uuid)).then_some(allocate);
+        self.surface.allocate.is_some()
     }
 
     /// Calls refused since this was last asked: each names its function.

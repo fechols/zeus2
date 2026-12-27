@@ -1,6 +1,6 @@
 //! FIFO output. The producer only enqueues copies and fences. The progress
 //! thread waits for the GPU and unpads rows outside the engine mutex.
-use crate::share::{self, Picture};
+use crate::share;
 use std::collections::VecDeque;
 use std::sync::{
     Arc,
@@ -9,13 +9,13 @@ use std::sync::{
 };
 
 const ROW: u32 = wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
-pub const SHARED: usize = 4;
+pub const SHARED: usize = share::SLOTS;
 const COPIES: usize = 3;
 
 #[derive(Default)]
 pub struct Completed {
     pub sequence: u64,
-    pub opened: Vec<Picture>,
+    pub generation: u64,
     pub index: Option<u32>,
     pub width: u32,
     pub height: u32,
@@ -32,15 +32,15 @@ struct Lease {
     sequence: u64,
     generation: u64,
     index: usize,
-    // A broker can still be opening these handles after reconfiguration.
+    // Keep each generation alive until its last presentation is acknowledged.
     _ring: Arc<Vec<wgpu::Texture>>,
 }
 pub(crate) struct Surface {
-    pub share: bool,
+    pub allocate: Option<share::Allocate>,
     pub texture: Option<wgpu::Texture>,
     ring: Arc<Vec<wgpu::Texture>>,
     current: usize,
-    fresh: Vec<Picture>,
+    grant: u64,
     leases: VecDeque<Lease>,
     generation: u64,
     next: u64,
@@ -109,11 +109,11 @@ impl Surface {
             work,
             complete,
             stop,
-            share: false,
+            allocate: None,
             texture: None,
             ring: Arc::default(),
             current: 0,
-            fresh: vec![],
+            grant: 0,
             leases: VecDeque::new(),
             generation: 0,
             next: 0,
@@ -129,12 +129,13 @@ impl Surface {
         size: (u32, u32),
         views: &[wgpu::TextureFormat],
     ) -> Result<(), String> {
-        let made = (0..SHARED)
-            .map(|_| share::export(device, queue, size, views))
+        let mutable = views.iter().any(|&v| v != wgpu::TextureFormat::Rgba8Unorm);
+        let grant = self.allocate.as_mut().ok_or("sharing disabled")?(size.0, size.1, mutable)?;
+        let ring = grant.handles.into_iter()
+            .map(|h| share::import(device, queue, size, views, h, grant.bytes, grant.memory_type))
             .collect::<Result<Vec<_>, _>>()?;
-        let (ring, fresh): (Vec<_>, Vec<_>) = made.into_iter().unzip();
+        self.grant = grant.generation;
         self.ring = Arc::new(ring);
-        self.fresh = fresh;
         self.select();
         Ok(())
     }
@@ -156,7 +157,7 @@ impl Surface {
         self.retired.push((self.generation, held));
         self.generation += 1;
         self.ring = Arc::default();
-        self.fresh.clear();
+        self.grant = 0;
         self.texture = None;
         self.free.clear();
         self.refund()
@@ -207,12 +208,17 @@ impl Surface {
     pub fn outstanding(&self) -> usize {
         self.pending.len()
     }
-    pub fn acknowledge(&mut self, seq: u64) -> u64 {
+    pub fn acknowledge(&mut self, seq: u64, device: &wgpu::Device, queue: &wgpu::Queue) -> Result<u64, String> {
         if seq > 0 {
+            for lease in &self.leases {
+                if lease.sequence <= seq && lease.generation == self.generation {
+                    share::acquire(device, queue, &self.ring[lease.index])?;
+                }
+            }
             self.leases.retain(|l| l.sequence > seq);
             self.select();
         }
-        self.refund()
+        Ok(self.refund())
     }
     pub fn present(&mut self, device: &wgpu::Device, queue: &wgpu::Queue) -> bool {
         if self.blocked() {
@@ -235,14 +241,16 @@ impl Surface {
                     state: share::HANDED,
                 }),
             );
-            if queue.submit([encoder.finish()]).is_none() {
+            let transitions = encoder.finish();
+            let mut encoder = device.create_command_encoder(&Default::default());
+            if share::transfer(device, &mut encoder, texture, false).is_err() || queue.submit([transitions, encoder.finish()]).is_none() {
                 return false;
             }
             queue.on_submitted_work_done(move || {
                 let _ = tx.send(true);
             });
             image.index = Some(self.current as u32);
-            image.opened = std::mem::take(&mut self.fresh);
+            image.generation = self.grant;
             self.leases.push_back(Lease {
                 sequence: image.sequence,
                 generation: self.generation,

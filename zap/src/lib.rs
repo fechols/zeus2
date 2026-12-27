@@ -143,6 +143,16 @@ pub struct Engine {
     pool: rayon::ThreadPool,
 }
 impl Engine {
+    /// Production entry point. Test-only configurations must never enter the player.
+    pub fn for_cartridge(config: Config) -> Result<Self> {
+        anyhow::ensure!(
+            config.target == Target::host() && config.guard_pages && !config.unguarded
+                && !config.debug && !config.rom && !config.metered && !config.address_map,
+            "invalid cartridge compilation profile"
+        );
+        Self::new(config)
+    }
+
     pub fn new(config: Config) -> Result<Self> {
         anyhow::ensure!(
             config.threads > 0 && config.working_bytes >= 4 << 20,

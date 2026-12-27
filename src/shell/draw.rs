@@ -66,6 +66,9 @@ pub(super) fn load_font(locale: &str) -> Option<Font> {
 /// Positions and sizes are layout units: the window is 720 of them high (or
 /// 1280 wide, if it is narrower than that) at a text scale of 100%.
 pub struct Ui<'a> {
+    // Rust drops fields in declaration order. Release Vulkan wrappers
+    // before destroying the renderer, including on an early error.
+    pictures: Vec<crate::vulkan::Shown>,
     pub canvas: Canvas<Window>,
     creator: &'a TextureCreator<WindowContext>,
     latin: Option<Font>,
@@ -83,10 +86,8 @@ pub struct Ui<'a> {
     mark_drawn: bool,
     /// The game's last picture.
     pub picture: Option<(Texture<'a>, u32, u32)>,
-    /// The console's own GPU, where SDL draws with it, and the game's
-    /// pictures opened on it: `shown` is the one on screen.
+    /// The device shared by the console's renderer and its presentation ring.
     pub gpu: Option<&'a crate::vulkan::Gpu>,
-    pub pictures: Vec<crate::vulkan::Shown>,
     pub shown: Option<usize>,
     pub u: f32,
     pub w: f32,
@@ -326,14 +327,28 @@ impl<'a> Ui<'a> {
         self.mark_drawn && !WindowFlags::from(self.canvas.window().window_flags())
             .intersects(WindowFlags::HIDDEN | WindowFlags::MINIMIZED | WindowFlags::OCCLUDED)
     }
-    /// Open the pictures the game shares, in place of any before.
-    pub fn open(&mut self, pictures: &[zeus_runtime::ipc::Picture], adopt: impl Fn(u64) -> std::io::Result<u64>) -> anyhow::Result<()> {
-        let gpu = anyhow::Context::context(self.gpu, "pictures shared with no GPU to open them")?;
-        self.forget();
-        for p in pictures {
-            self.pictures.push(gpu.open(self.canvas.raw(), p, adopt(p.handle)?)?)
-        }
-        Ok(())
+    pub fn allocate(&mut self, desc: zeus_runtime::ipc::Surface, generation: u64, budget: u64) -> anyhow::Result<zeus_gpu::share::Grant> {
+        let gpu = anyhow::Context::context(self.gpu, "sharing disabled")?;
+        // SAFETY: the canvas uses this GPU. Its textures stay in this Ui
+        // and are dropped before the renderer.
+        let (images, grant) = unsafe {
+            gpu.ring(self.canvas.raw(), desc, generation, budget)?
+        };
+        self.pictures.extend(images);
+        Ok(grant)
+    }
+
+    pub fn present_shared(&mut self, id: zeus_runtime::ipc::Picture) -> anyhow::Result<(u32, u32)> {
+        use anyhow::Context;
+        let gpu = self.gpu.context("shared picture without a GPU")?;
+        let next = self.pictures.iter().find(|p| p.id == id).context("unknown or stale picture")?;
+        gpu.handoff(self.shown.map(|i| &self.pictures[i]), Some(next))?;
+        let size = (next.width, next.height);
+        // FIFO means that a new generation retires all earlier rings.
+        self.pictures.retain(|p| p.id.generation >= id.generation);
+        self.shown = self.pictures.iter().position(|p| p.id == id);
+        self.picture = None;
+        Ok(size)
     }
     /// No game's picture any more.
     pub fn forget(&mut self) {
@@ -342,7 +357,14 @@ impl<'a> Ui<'a> {
     }
     /// Take the game's new picture.
     pub fn show(&mut self, width: u32, height: u32, rgba: &[u8]) -> anyhow::Result<()> {
-        self.shown = None;
+        if let Some(i) = self.shown.take() {
+            let last = &self.pictures[i];
+            anyhow::Context::context(self.gpu, "missing presenter")?.handoff(Some(last), None)?;
+            // A copy retires the preceding shared surface. Another ring
+            // might already have been granted for a later frame.
+            let retired = last.id.generation;
+            self.pictures.retain(|p| p.id.generation > retired);
+        }
         if self.picture.as_ref().is_none_or(|p| (p.1, p.2) != (width, height)) {
             let creator: &'a TextureCreator<WindowContext> = self.creator;
             let mut t = creator.create_texture_streaming(PixelFormat::RGBA32, width, height)?;

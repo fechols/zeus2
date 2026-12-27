@@ -161,11 +161,15 @@ impl Jobs {
         self.storage
             .send(Box::new(move || {
                 let demo = sh.program.get().unwrap().0.imports().any(|(ns, name, _)| (ns, name) == ("zeus", "attract"));
-                let op = if demo { "discard_demo" } else { "choose" };
-                let _ = tx.send(store(&sh, op, String::new(), &[]));
+                let _ = tx.send((|| -> Result<()> {
+                    let mut guard = sh.broker.lock().unwrap();
+                    ipc::write(&mut guard.0, &ipc::Request::Choose { discard_demo: demo })?;
+                    ensure!(matches!(ipc::read(&mut guard.1, 32)?, ipc::Reply::Chosen), "cannot activate saves");
+                    Ok(())
+                })());
             }))
             .map_err(|_| anyhow::anyhow!("storage stopped"))?;
-        ensure!(matches!(rx.recv()??, Value::Number(1)), "cannot activate saves");
+        rx.recv()??;
         shared.preview.store(false, Release);
         Ok(())
     }
@@ -306,8 +310,7 @@ pub(super) fn operation(c: &mut Call<'_>, a: &[u64]) -> Result<u64> {
             if n > (256 << 20) || n.div_ceil(65536) as u64 > jobs.budget.left() {
                 return Ok(0);
             }
-            let mut data = vec![0; n];
-            c.memory.read(ptr, &mut data)?;
+            let data = c.memory.snapshot(ptr, n)?;
             return Ok(table.insert(owner, data, &jobs.budget).unwrap_or(0) as u64);
         }
         2..=5 => {
@@ -393,21 +396,20 @@ pub(super) fn operation(c: &mut Call<'_>, a: &[u64]) -> Result<u64> {
                     .unwrap_or_default(),
             ),
             20..=25 => {
-                let name = match op {
-                    20 => "read",
-                    21 => "write",
-                    22 if arg != 0 => "recursive",
-                    22 => "remove",
-                    23 => "mkdir",
-                    24 => "list",
-                    _ => "estimate",
+                use ipc::SaveOp;
+                let action = match op {
+                    20 => SaveOp::Read,
+                    21 => SaveOp::Write,
+                    22 if arg != 0 => SaveOp::Recursive,
+                    22 => SaveOp::Remove,
+                    23 => SaveOp::Mkdir,
+                    24 => SaveOp::List,
+                    _ => SaveOp::Estimate,
                 };
                 let result = if op == 21 && data.is_none_or(|b| b.len() > ipc::QUOTA) {
                     Value::Error(QUOTA)
                 } else {
-                    // Only a write has bytes for the console: no other
-                    // operation sends it what the game named as a buffer.
-                    store(s, name, path, if op == 21 { data.unwrap_or_default() } else { Default::default() })?
+                    store(s, action, path, if op == 21 { data.unwrap_or_default() } else { &[] })?
                 };
                 if matches!(op, 21..=23) && matches!(result, Value::Error(_)) && s.jobs.closing.load(Acquire) {
                     s.jobs.save_failed.store(true, Release);
@@ -493,28 +495,27 @@ fn asset(s: &Shared, url: &str, op: u32, offset: u64, room: u64) -> Result<Value
     Ok(Value::Data(out))
 }
 
-fn store(s: &Shared, name: &str, path: String, bytes: &[u8]) -> Result<Value> {
-    #[derive(serde::Serialize)]
-    struct Request<'a> {
-        op: &'a str,
-        path: String,
-        #[serde(with = "serde_bytes")]
-        bytes: &'a [u8],
-    }
+fn store(s: &Shared, op: ipc::SaveOp, path: String, bytes: &[u8]) -> Result<Value> {
+    use ipc::SaveOp;
     let mut guard = s.broker.lock().unwrap();
-    ipc::write(&mut guard.0, &Request { op: name, path, bytes })?;
+    ipc::write(&mut guard.0, &ipc::Request::Save { op, path, size: u32::try_from(bytes.len())? })?;
+    if !bytes.is_empty() {
+        guard.0.write_all(bytes)?;
+        guard.0.flush()?;
+    }
     Ok(match ipc::read(&mut guard.1, ipc::QUOTA + 4096)? {
-        ipc::Reply::Data(b) => match name {
-            "read" | "list" => Value::Data(b.into_vec()),
-            "estimate" => Value::Number(u64::from_le_bytes(b.as_slice().try_into()?)),
+        ipc::Reply::Data(b) => match op {
+            SaveOp::Read | SaveOp::List => Value::Data(b.into_vec()),
+            SaveOp::Estimate => Value::Number(u64::from_le_bytes(b.as_slice().try_into()?)),
             _ => Value::Number(1),
         },
-        ipc::Reply::Refused => Value::Error(if matches!(name, "read" | "list") {
+        ipc::Reply::Refused => Value::Error(if matches!(op, SaveOp::Read | SaveOp::List) {
             MISSING
         } else {
             REFUSED
         }),
         ipc::Reply::Damaged(message) => anyhow::bail!(message),
+        ipc::Reply::Surface(_) | ipc::Reply::Chosen => bail!("unexpected save response"),
     })
 }
 

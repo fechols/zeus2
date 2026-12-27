@@ -257,7 +257,7 @@ impl Translator<'_> {
         // load before the native instruction. Register its trap site too.
         self.c.sparse = self.config.sparse || self.config.rom;
         self.c.rom = self.config.rom;
-        self.c.functions = self.m.functions.len() as u32;
+        self.c.functions = u32::try_from(self.m.functions.len())?;
         self.c.unguarded = self.config.unguarded;
         self.c.guard_pages = self.config.guard_pages && !self.config.debug;
         if self.config.debug {
@@ -334,7 +334,7 @@ impl Translator<'_> {
                     limits::NESTING
                 );
             }
-            let after = locals + v.operand_stack_height();
+            let after = locals.checked_add(v.operand_stack_height()).context("function frame overflow")?;
             peak = peak.max(after);
             // (Before any slot of it is addressed: `Code::finish` has the same limit.)
             ensure!(peak < 1 << 26, "function frame too large");

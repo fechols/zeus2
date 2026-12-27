@@ -12,7 +12,7 @@ pub use archive::CART_LIMIT;
 pub mod zstd;
 
 mod program;
-pub use program::IMPORTS;
+pub use program::{IMPORTS, accepts_import, knows_wasi};
 pub mod shader;
 pub mod texture;
 const MANIFEST: &str = "manifest.json";

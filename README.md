@@ -216,7 +216,9 @@ python tools/check-languages.py
 
 The video check requires FFmpeg. It remuxes the bundled example into IVF and ordinary and fragmented MP4, runs ordinary and Turbo cartridges, checks seeking and single-tile rejection and compares texture readback with CPU copies. Add `--threads 1 4 --tiles 2x2` to measure decoding with libaom test clips. Run again with `--tiles 2x1` for comparison.
 
-To test physical presentation, run `python tools/check-display.py target/release/zeus2 target/games/spin.zcart` after the example check. Append `.exe` to the player name on Windows. This opens two windows in succession and verifies ordered submissions, pause, resizing and PNG captures. Run `python tools/check-languages.py --packaged` to check the SDK beside the tools. Set `ZEUS_BIN` for a different installation.
+By default the console allocates the shared pictures for each game and lends them to its worker. Use `--copy` to keep GPU acceleration while passing frames as pixel data. The windowed `--report` includes `shared_pictures` and `pictures_submitted`. See [Security](SECURITY.md#shared-pictures) for limits and driver assumptions.
+
+To test physical presentation, run `python tools/check-display.py target/release/zeus2 target/games/spin.zcart` after the example check. Append `.exe` to the player name on Windows. This opens three windows in succession and verifies ordered submissions, pause, resizing, PNG captures, copy mode and takeover from a live preview. Add `--require-shared` to require zero-copy presentation on every frame of the default run. Run `python tools/check-languages.py --packaged` to check the SDK beside the tools. Set `ZEUS_BIN` for a different installation.
 
 [CI](.github/workflows/ci.yml) runs workspace tests and builds and packs all three game starters on Windows and Linux for every push. Linux additionally checks the generated Rust bindings, runs all three SDKs on software Vulkan and exercises audio decoding. It also packs the checks-profile player and isolation test, checks the player version, runs the sandboxed worker and checks the player and packer notices for missing licence texts.
 

@@ -11,6 +11,23 @@ use zap::*;
 fn engine() -> Engine {
     Engine::new(Config { threads: 2, ..Default::default() }).unwrap()
 }
+#[test]
+fn cartridge_profile_is_distinct_from_test_engines() {
+    let config = Config { threads: 1, ..Default::default() };
+    for forbidden in [
+        Config { unguarded: true, ..config.clone() },
+        Config { guard_pages: false, ..config.clone() },
+        Config { debug: true, ..config.clone() },
+        Config { rom: true, ..config.clone() },
+        Config { metered: true, ..config.clone() },
+        Config { address_map: true, ..config.clone() },
+    ] {
+        assert!(Engine::for_cartridge(forbidden).is_err());
+    }
+    Engine::for_cartridge(config.clone()).unwrap();
+    Engine::for_cartridge(Config { sparse: true, interruptible: true, ..config }).unwrap();
+}
+
 fn refused(wasm: &[u8]) -> String {
     match engine().compile(wasm) {
         Ok(_) => panic!("the module was accepted"),

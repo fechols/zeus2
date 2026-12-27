@@ -42,29 +42,6 @@ impl AsRawHandle for Process {
     }
 }
 impl Process {
-    /// A handle of the game's process, as one of this process's.
-    pub fn adopt(&self, handle: u64) -> io::Result<u64> {
-        use windows_sys::Win32::Storage::FileSystem::{FILE_TYPE_UNKNOWN, GetFileType};
-        // Not a pseudo-handle, which names the game's own process or thread.
-        if handle == 0 || handle as isize >= -6 && (handle as isize) < 0 {
-            return Err(io::Error::other("the game shared what is no picture's memory"));
-        }
-        let mut out = std::ptr::null_mut();
-        // SAFETY: the process handle is owned; a wrong value only fails.
-        let out = unsafe {
-            if DuplicateHandle(self.process.as_raw_handle(), handle as HANDLE, GetCurrentProcess(), &mut out, 0, 0, DUPLICATE_SAME_ACCESS) == 0 {
-                return Err(io::Error::last_os_error());
-            }
-            OwnedHandle::from_raw_handle(out)
-        };
-        // A GPU driver's memory is no file, pipe or console: the driver is
-        // given no handle of those to open.
-        // SAFETY: a live handle, only asked about.
-        if unsafe { GetFileType(out.as_raw_handle()) } != FILE_TYPE_UNKNOWN {
-            return Err(io::Error::other("the game shared what is no picture's memory"));
-        }
-        Ok(std::os::windows::io::IntoRawHandle::into_raw_handle(out) as u64)
-    }
     pub fn kill(&mut self) -> io::Result<()> {
         // SAFETY: the job remains owned until the final wait.
         unsafe { check(TerminateJobObject(self._job.as_raw_handle(), 1)) }
@@ -202,7 +179,7 @@ impl Drop for Attributes {
     }
 }
 
-pub fn spawn(exe: &Path, handles: &[usize]) -> io::Result<Process> {
+pub fn spawn(exe: &Path, handles: &[usize], inspect: bool) -> io::Result<Process> {
     // SAFETY: all attribute values and backing allocations outlive CreateProcessW.
     // Only separately duplicated handles are marked inheritable.
     unsafe {
@@ -225,7 +202,7 @@ pub fn spawn(exe: &Path, handles: &[usize]) -> io::Result<Process> {
         }
         let sid = Sid(raw);
         let profile = Profile(name);
-        let mut capabilities = Capabilities::new(&["registryRead", "lpacMedia"])?;
+        let mut capabilities = Capabilities::new(if inspect { &["registryRead"] } else { &["registryRead", "lpacMedia"] })?;
         let mut caps = SECURITY_CAPABILITIES {
             AppContainerSid: sid.0,
             Capabilities: capabilities.0.as_mut_ptr(),
@@ -334,7 +311,8 @@ pub fn spawn(exe: &Path, handles: &[usize]) -> io::Result<Process> {
             .iter()
             .map(|h| format!(" {}", *h as usize))
             .collect::<String>();
-        let mut cmd = wide(format!("Zeus --zeus-worker{args}"));
+        let role = if inspect { "--zeus-inspect" } else { "--zeus-worker" };
+        let mut cmd = wide(format!("Zeus {role}{args}"));
         let mut env: Vec<u16> = Vec::new();
         for key in [
             "APPDATA",
@@ -394,7 +372,7 @@ pub fn spawn(exe: &Path, handles: &[usize]) -> io::Result<Process> {
     }
 }
 
-pub fn enter() -> io::Result<()> {
+pub fn enter(inspect: bool, _delivery: Option<i32>) -> io::Result<()> {
     // SAFETY: token information classes below each return a DWORD.
     unsafe {
         let mut raw = null_mut();
@@ -417,6 +395,19 @@ pub fn enter() -> io::Result<()> {
                     "Zeus worker requires a low-privilege AppContainer",
                 ));
             }
+        }
+        // Creation requires LPAC opt-out on every supported version. Also
+        // check the token on systems which expose the more specific query.
+        let (mut lpac, mut n) = (0u32, 0u32);
+        if GetTokenInformation(token.as_raw_handle(), TokenIsLessPrivilegedAppContainer,
+            (&mut lpac as *mut u32).cast(), 4, &mut n) != 0 && lpac == 0 {
+            return Err(io::Error::other("worker token is not LPAC"));
+        }
+        if inspect {
+            // Apply after the packed executable has started, before any
+            // cartridge bytes. Inspection never compiles a program.
+            let deny = 1u32;
+            check(SetProcessMitigationPolicy(ProcessDynamicCodePolicy, (&deny as *const u32).cast(), 4))?;
         }
         let mut in_job = 0;
         check(IsProcessInJob(GetCurrentProcess(), null_mut(), &mut in_job))?;

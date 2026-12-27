@@ -124,6 +124,7 @@ struct Stats {
     received: u64,
     /// Includes the warmup and final picture, for comparison to the IPC sequence.
     submitted: u64,
+    shared: u64,
     samples: u64,
     missed: u64,
     previous_input: Option<Duration>,
@@ -148,9 +149,12 @@ impl Stats {
         self.fresh = Some((measured, times));
     }
     /// The window was presented, having taken `tick` to; perhaps with a new picture.
-    fn presented(&mut self, tick: Instant, now: Duration) {
+    fn presented(&mut self, tick: Instant, now: Duration, shared: bool) {
         let Some((measured, [render, readback, upload])) = self.fresh.take() else { return };
+        // Count both transports at submission. Pictures previously shown
+        // on the shelf belong to the same worker but precede this run.
         self.submitted += 1;
+        self.shared += u64::from(shared);
         self.first.get_or_insert(now);
         if measured {
             let since = self.last.map_or(0, |l| now.saturating_sub(l).as_micros() as u64);
@@ -178,7 +182,7 @@ impl Stats {
             "input_ticks": self.samples, "input_missed": self.missed,
             "input_interval_p95_us": p(&self.intervals, 95),
             "received": self.received, "presented": presented,
-            "pictures_submitted": self.submitted,
+            "pictures_submitted": self.submitted, "shared_pictures": self.shared,
             "repeats": ((seconds * f64::from(hz)).round() as u64).saturating_sub(presented),
             "fps": presented as f64 / seconds.max(0.001),
             "interval_p50_us": p(interval, 50), "interval_p95_us": p(interval, 95),
@@ -251,7 +255,7 @@ struct Player {
 }
 impl Player {
     fn finish(mut self, settings: &mut Settings, root: &Path, ui: &Ui, bench: &Bench, report: &mut serde_json::Value, reason: &str) -> Result<()> {
-        let elapsed = self.elapsed().saturating_sub(self.preview_time);
+        let elapsed = self.play_elapsed();
         if bench.collect {
             *report = self.stats.report(elapsed, ui, self.size, bench.fullscreen);
             report["last_picture_sequence"] = self.last_picture.into();
@@ -272,6 +276,11 @@ impl Player {
     fn elapsed(&self) -> Duration {
         if self.stats.startup.is_none() { return Duration::ZERO; }
         self.paused.as_ref().map_or_else(Instant::now, |v| v.0).saturating_duration_since(self.start)
+    }
+    /// Keep the worker clock continuous across takeover. Reports and the
+    /// player's time allowance both start when control transfers.
+    fn play_elapsed(&self) -> Duration {
+        self.elapsed().saturating_sub(self.preview_time)
     }
     fn pause(&mut self, input: &mut Input, sound: Option<&Sound>) {
         self.gestures = Default::default();
@@ -413,6 +422,9 @@ impl Player {
     }
     /// Ask for a frame when one is due and take one when it has come; true when the game is over.
     fn advance(&mut self, ui: &mut Ui, input: &mut Input, pads: &[u8], sound: Option<&Sound>, c: Console) -> Result<bool> {
+        // Configuration can happen in a constructor, before ready, or
+        // while a frame is pending. Never wait for that frame to service it.
+        self.session.serve_surface(|request, id, room| ui.allocate(request, id, room))?;
         let fps = c.fps;
         let wait = if self.preview { Duration::ZERO } else { Duration::from_millis(2) };
         if self.stats.startup.is_none() {
@@ -449,10 +461,7 @@ impl Player {
             if frame.driver.is_some() {
                 self.stats.driver = frame.driver
             }
-            if !frame.pictures.is_empty() {
-                ui.open(&frame.pictures, |h| self.session.adopt(h))?
-            }
-            let shared = frame.picture.map(|i| i as usize).filter(|&i| i < ui.pictures.len());
+            let shared = frame.picture;
             if !frame.rgba.is_empty() || shared.is_some() {
                 ensure!(frame.picture_sequence == self.last_picture + 1, "out of order picture");
                 self.released = self.last_picture;
@@ -464,13 +473,13 @@ impl Player {
                 }
                 self.last = Some(now);
                 match shared {
-                    Some(i) => (ui.shown, self.size) = (shared, (ui.pictures[i].width, ui.pictures[i].height)),
+                    Some(id) => self.size = ui.present_shared(id)?,
                     None => {
                         ui.show(frame.width, frame.height, &frame.rgba)?;
                         self.size = (frame.width, frame.height)
                     }
                 }
-                self.stats.received(self.elapsed(), [frame.render_us, frame.readback_us, now.elapsed().as_micros() as u64]);
+                self.stats.received(self.play_elapsed(), [frame.render_us, frame.readback_us, now.elapsed().as_micros() as u64]);
                 self.pixels = (frame.width, frame.height, frame.rgba);
             }
             if self.preview && frame.lock_id != 0 {
@@ -1375,6 +1384,7 @@ pub fn run(cart: Option<PathBuf>, mut roots: Vec<PathBuf>, script: Option<String
             let mut stop = match early_error.map_or_else(|| p.advance(&mut ui, &mut input, &pads, sound.as_ref(), Console { fps, ..c }), Err) {
                 Ok(finished) => finished,
                 Err(e) => {
+                    p.session.abort();
                     fault = Some(format!("{e:#}"));
                     true
                 }
@@ -1437,7 +1447,7 @@ pub fn run(cart: Option<PathBuf>, mut roots: Vec<PathBuf>, script: Option<String
             if control == Some(Control::Resume) {
                 p.resume(&mut input);
             }
-            let elapsed = p.elapsed().saturating_sub(p.preview_time);
+            let elapsed = p.play_elapsed();
             // (The time is counted in any case; only its being kept can fail.)
             if let Err(e) = settings.account(&root, elapsed.as_secs(), &mut p.accounted, false) {
                 eprintln!("zeus2: the time played is not kept: {e:#}");
@@ -1472,12 +1482,12 @@ pub fn run(cart: Option<PathBuf>, mut roots: Vec<PathBuf>, script: Option<String
                 // Submit the final picture before releasing its shared image.
                 let tick = Instant::now();
                 present(&mut ui, sound.as_mut())?;
-                p.stats.presented(tick, p.elapsed());
+                p.stats.presented(tick, p.play_elapsed(), ui.shown.is_some());
                 let finished = player.take().unwrap();
                 ui.forget();
                 let driver = finished.stats.driver.clone();
                 let (hash, path, title) = (finished.session.digest.clone(), finished.path.clone(), finished.session.manifest.title.clone());
-                // The game is told, and may save, whatever it was doing.
+                // A normal close still delivers pagehide and waits for saves.
                 if let Err(e) = finished.finish(&mut settings, &root, &ui, &bench, report, reason) {
                     fault.get_or_insert_with(|| format!("{e:#}"));
                 }
@@ -1739,7 +1749,7 @@ pub fn run(cart: Option<PathBuf>, mut roots: Vec<PathBuf>, script: Option<String
         present(&mut ui, sound.as_mut())?;
         preview.release(&mut ui);
         if let Some(p) = &mut player {
-            p.stats.presented(tick, p.elapsed())
+            p.stats.presented(tick, p.play_elapsed(), ui.shown.is_some())
         }
         if !waited {
             std::thread::sleep(Duration::from_millis(if player.is_none() { 8 } else { 1 }))
@@ -1800,23 +1810,34 @@ mod tests {
             (end + Duration::from_millis(1), end + Duration::from_millis(2)),
         ] {
             stats.received(arrival, [1, 2, 3]);
-            stats.presented(Instant::now(), submit);
+            stats.presented(Instant::now(), submit, true);
         }
         assert_eq!(stats.received, 1);
         assert_eq!(stats.series[0].len(), 1);
         assert_eq!(stats.submitted, 3);
+        assert_eq!(stats.shared, 3);
+    }
+    #[test]
+    fn preview_frames_do_not_inflate_the_shared_picture_count() {
+        let mut stats = Stats::default();
+        for _ in 0..12 { stats.received(Duration::ZERO, [0; 3]); }
+        stats.presented(Instant::now(), Duration::ZERO, true);
+        stats.presented(Instant::now(), Duration::ZERO, true);
+        stats.received(Duration::ZERO, [0; 3]);
+        stats.presented(Instant::now(), Duration::ZERO, false);
+        assert_eq!((stats.submitted, stats.shared), (2, 1));
     }
     #[test]
     fn only_requested_reports_keep_frame_samples() {
         let mut stats = Stats::default();
         for second in 0..100 {
             stats.received(Duration::from_secs(second), [1, 2, 3]);
-            stats.presented(Instant::now(), Duration::from_secs(second));
+            stats.presented(Instant::now(), Duration::from_secs(second), false);
         }
         assert!(stats.series.iter().all(Vec::is_empty));
         stats.collect = true;
         stats.received(Duration::from_secs(100), [1, 2, 3]);
-        stats.presented(Instant::now(), Duration::from_secs(100));
+        stats.presented(Instant::now(), Duration::from_secs(100), false);
         assert_eq!(stats.series[0], [1_000_000]);
     }
 

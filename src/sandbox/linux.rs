@@ -14,23 +14,6 @@ use std::ptr::null;
 
 pub struct Process(Child);
 impl Process {
-    /// A descriptor of the game's process, as one of this process's.
-    pub fn adopt(&self, fd: u64) -> io::Result<u64> {
-        // SAFETY: both calls return fresh descriptors on success; the
-        // child is this process's own.
-        unsafe {
-            let pid = syscall(SYS_pidfd_open, self.0.id(), 0) as i32;
-            ok(pid)?;
-            let pid = OwnedFd::from_raw_fd(pid);
-            let got = syscall(SYS_pidfd_getfd, pid.as_raw_fd(), i32::try_from(fd).map_err(io::Error::other)?, 0) as i32;
-            ok(got)?;
-            let got = OwnedFd::from_raw_fd(got);
-            if !shareable(&got)? {
-                return Err(io::Error::other("the game shared what is no picture's memory"));
-            }
-            Ok(std::os::fd::IntoRawFd::into_raw_fd(got) as u64)
-        }
-    }
     pub fn kill(&mut self) -> io::Result<()> {
         self.0.kill()
     }
@@ -45,19 +28,6 @@ impl Process {
             .map(|s| s.map(|s| s.code().unwrap_or_else(|| 128 + s.signal().unwrap_or(0))))
     }
 }
-/// Whether a descriptor the game named could be a picture's memory: a GPU
-/// driver's is an anonymous file or a device, never a pipe, a socket, a
-/// folder or a file with a name. The driver is given no other to open.
-fn shareable(fd: &OwnedFd) -> io::Result<bool> {
-    // SAFETY: a live descriptor and a structure for the answer.
-    let mut st: stat = unsafe { std::mem::zeroed() };
-    ok(unsafe { fstat(fd.as_raw_fd(), &mut st) })?;
-    Ok(match st.st_mode & S_IFMT {
-        S_IFIFO | S_IFSOCK | S_IFDIR | S_IFLNK | S_IFBLK => false,
-        S_IFREG => st.st_nlink == 0,
-        _ => true,
-    })
-}
 fn ok(n: i32) -> io::Result<()> {
     if n < 0 {
         Err(io::Error::last_os_error())
@@ -65,7 +35,7 @@ fn ok(n: i32) -> io::Result<()> {
         Ok(())
     }
 }
-pub fn spawn(exe: &Path, handles: &[usize]) -> io::Result<Process> {
+pub fn spawn(exe: &Path, handles: &[usize], inspect: bool) -> io::Result<Process> {
     fn copy(h: usize) -> io::Result<Stdio> {
         // SAFETY: duplicate only the explicitly selected descriptor.
         let fd = unsafe { fcntl(h as i32, F_DUPFD_CLOEXEC, 3) };
@@ -79,6 +49,7 @@ pub fn spawn(exe: &Path, handles: &[usize]) -> io::Result<Process> {
         .stdout(copy(handles[1])?)
         .stderr(copy(handles[2])?);
     for key in ["LD_LIBRARY_PATH", "VK_ICD_FILENAMES", "VK_DRIVER_FILES"] {
+        if inspect { continue; }
         if let Some(value) = std::env::var_os(key) {
             cmd.env(key, value);
         }
@@ -88,7 +59,7 @@ pub fn spawn(exe: &Path, handles: &[usize]) -> io::Result<Process> {
         .env("MESA_SHADER_CACHE_DISABLE", "true")
         .env("SDL_VIDEODRIVER", "offscreen")
         .env("SDL_AUDIODRIVER", "dummy");
-    cmd.arg("--zeus-worker");
+    cmd.arg(if inspect { "--zeus-inspect" } else { "--zeus-worker" });
     let extra = handles[3..].to_vec();
     for h in &extra {
         cmd.arg(h.to_string());
@@ -230,7 +201,7 @@ fn bind(src: &str, device: bool) -> io::Result<()> {
         ok(mount(null(), target.as_ptr(), null(), opts, null()))
     }
 }
-fn namespaces() -> io::Result<()> {
+fn namespaces(inspect: bool) -> io::Result<()> {
     // No host mounts are modified. Make propagation private before creating
     // the anonymous root. No host directory descriptor survives chroot.
     unsafe {
@@ -256,44 +227,49 @@ fn namespaces() -> io::Result<()> {
             c"size=16m,mode=0755".as_ptr().cast(),
         ))?;
     }
-    for path in [
-        "/usr/lib",
-        "/lib",
-        "/lib64",
-        "/usr/lib64",
-        "/etc/ld.so.cache",
-        "/usr/share/vulkan",
-        "/etc/vulkan",
-        "/usr/share/glvnd",
-        "/usr/share/drirc.d",
-        "/usr/share/libdrm",
-        "/etc/OpenCL/vendors",
-        "/etc/alternatives",
-        "/sys/devices",
-        "/sys/class/drm",
-        "/sys/dev/char",
-        "/sys/bus/pci",
-        "/proc/meminfo",
-        "/proc/cpuinfo",
-        "/proc/sys/vm/overcommit_memory",
-        "/proc/driver/nvidia",
-        "/etc/localtime",
-    ] {
-        bind(path, false).map_err(|e| io::Error::other(format!("mount {path}: {e}")))?;
-    }
-    for path in [
-        "/dev/null",
-        "/dev/zero",
-        "/dev/urandom",
-        "/dev/random",
-        "/dev/nvidiactl",
-        "/dev/nvidia-uvm",
-    ] {
-        bind(path, true)?;
-    }
-    for i in 0..16 {
-        bind(&format!("/dev/dri/renderD{}", 128 + i), true)?;
-        bind(&format!("/dev/nvidia{i}"), true)?;
+    if !inspect {
+        for path in [
+            "/usr/lib",
+            "/lib",
+            "/lib64",
+            "/usr/lib64",
+            "/etc/ld.so.cache",
+            "/usr/share/vulkan",
+            "/etc/vulkan",
+            "/usr/share/glvnd",
+            "/usr/share/drirc.d",
+            "/usr/share/libdrm",
+            "/etc/OpenCL/vendors",
+            "/etc/alternatives",
+            "/sys/devices",
+            "/sys/class/drm",
+            "/sys/dev/char",
+            "/sys/bus/pci",
+            "/proc/meminfo",
+            "/proc/cpuinfo",
+            "/proc/sys/vm/overcommit_memory",
+            "/proc/driver/nvidia",
+            "/etc/localtime",
+        ] {
+            bind(path, false).map_err(|e| io::Error::other(format!("mount {path}: {e}")))?;
+        }
+        for path in [
+            "/dev/null",
+            "/dev/zero",
+            "/dev/urandom",
+            "/dev/random",
+            "/dev/nvidiactl",
+            "/dev/nvidia-uvm",
+        ] {
+            bind(path, true)?;
+        }
+        for i in 0..16 {
+            bind(&format!("/dev/dri/renderD{}", 128 + i), true)?;
+            bind(&format!("/dev/nvidia{i}"), true)?;
+        }
+    } else {
+        // All input is inherited. No driver, host filesystem or render node.
+        fs::create_dir_all("/tmp/dev")?;
     }
     fs::create_dir_all("/tmp/tmp")?;
     fs::create_dir_all("/tmp/dev/shm")?;
@@ -356,7 +332,7 @@ fn landlock() -> io::Result<()> {
         ok(syscall(SYS_landlock_restrict_self, rules.as_raw_fd(), 0) as i32)
     }
 }
-fn filter() -> io::Result<()> {
+fn filter(inspect: bool, delivery: Option<i32>) -> io::Result<()> {
     #[cfg(target_arch = "x86_64")]
     const ARCH: u32 = 0xc000003e;
     #[cfg(target_arch = "aarch64")]
@@ -471,7 +447,35 @@ fn filter() -> io::Result<()> {
         SYS_getrlimit,
         SYS_membarrier,
     ]);
+    if inspect {
+        // Reject new executable mappings, including changes of protection.
+        // The low 32 bits of the third syscall argument are at offset 32.
+        for nr in [SYS_mmap, SYS_mprotect] {
+            code.extend([
+                ins(EQ, 0, 4, nr as u32),
+                ins(LOAD, 0, 0, 32),
+                ins(0x45, 0, 1, PROT_EXEC as u32), // BPF_JSET
+                ins(RET, 0, 0, SECCOMP_RET_ERRNO | EPERM as u32),
+                ins(RET, 0, 0, SECCOMP_RET_ALLOW),
+            ]);
+        }
+    } else if let Some(fd) = delivery {
+        // Receive exported images on a pre-connected read-only Unix socket.
+        // No socket creation, connection or sendmsg permission is added.
+        code.extend([
+            ins(EQ, 0, 3, SYS_recvmsg as u32),
+            ins(LOAD, 0, 0, 16),
+            ins(EQ, 0, 1, fd as u32),
+            ins(RET, 0, 0, SECCOMP_RET_ALLOW),
+            ins(LOAD, 0, 0, 0),
+        ]);
+    }
     for nr in allow {
+        if inspect && [SYS_ioctl, SYS_memfd_create, SYS_ftruncate, SYS_mremap, SYS_openat].contains(&nr) {
+            continue;
+        }
+        #[cfg(target_arch = "x86_64")]
+        if inspect && nr == SYS_open { continue; }
         code.extend([ins(EQ, 0, 1, nr as u32), ins(RET, 0, 0, SECCOMP_RET_ALLOW)]);
     }
     // glibc can use legacy clone with visible flags. No new processes or
@@ -532,26 +536,13 @@ fn filter() -> io::Result<()> {
         )))
     }
 }
-#[cfg(test)]
-#[test]
-fn only_what_could_be_a_pictures_memory_is_adopted() -> io::Result<()> {
-    let (read, write) = io::pipe()?;
-    assert!(!shareable(&read.into())? && !shareable(&write.into())?);
-    let named = tempfile::NamedTempFile::new()?;
-    assert!(!shareable(&named.reopen()?.into())?);
-    assert!(!shareable(&fs::File::open("/")?.into())?);
-    // What a driver gives: a file with no name, or a device.
-    assert!(shareable(&tempfile::tempfile()?.into())?);
-    assert!(shareable(&fs::File::open("/dev/null")?.into())?);
-    Ok(())
-}
-pub fn enter() -> io::Result<()> {
-    namespaces().map_err(|e| {
+pub fn enter(inspect: bool, delivery: Option<i32>) -> io::Result<()> {
+    namespaces(inspect).map_err(|e| {
         // What Ubuntu 24.04 and later do by default, through AppArmor.
         let denied = matches!(e.raw_os_error(), Some(libc::EPERM | libc::EACCES));
         let hint = if denied { ". Unprivileged user namespaces are not allowed here: allow them for zeus2, or set kernel.apparmor_restrict_unprivileged_userns=0" } else { "" };
         io::Error::other(format!("namespace isolation: {e}{hint}"))
     })?;
     landlock().map_err(|e| io::Error::other(format!("Landlock: {e}")))?;
-    filter()
+    filter(inspect, delivery)
 }

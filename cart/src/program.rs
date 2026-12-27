@@ -9,10 +9,12 @@ use wasmparser::{
 macro_rules! imports {
     ($ptr:ident; $(($module:literal, $name:literal) => $args:expr, $results:expr;)*) => {
         pub const IMPORTS: &[(&str, &str)] = &[$(($module, $name)),*];
-        fn signature(ns: &str, name: &str, ty: &FuncType, $ptr: ValType) -> bool {
+        /// Both the packer and the final linker enforce this exact wasm32 ABI.
+        pub fn accepts_import(ns: &str, name: &str, ty: &FuncType) -> bool {
+            let $ptr = I32;
             match (ns, name) {
                 $(($module, $name) => matches_type(ty, &$args, &$results),)*
-                ("wasi_snapshot_preview1", name) => wasi(name, ty, $ptr),
+                ("wasi_snapshot_preview1", name) => wasi(name, ty),
                 _ => false,
             }
         }
@@ -54,17 +56,28 @@ fn matches_type(ty: &FuncType, args: &[ValType], results: &[ValType]) -> bool {
     ty.params() == args && ty.results() == results
 }
 
-fn wasi(name: &str, ty: &FuncType, p: ValType) -> bool {
-    let args: &[ValType] = match name {
-        "clock_time_get" => &[I32, I64, p],
-        "fd_read" | "fd_write" => &[I32, p, p, p],
-        "fd_fdstat_get" | "fd_filestat_get" | "fd_prestat_get" | "fd_tell" => &[I32, p],
-        "fd_seek" => &[I32, I64, I32, p],
+
+pub fn knows_wasi(name: &str) -> bool {
+    wasi_args(name).is_some()
+}
+
+fn wasi(name: &str, ty: &FuncType) -> bool {
+    let results: &[ValType] = if name == "proc_exit" { &[] } else { &[I32] };
+    wasi_args(name).is_some_and(|args| matches_type(ty, args, results))
+}
+
+fn wasi_args(name: &str) -> Option<&'static [ValType]> {
+    const P: ValType = I32;
+    Some(match name {
+        "clock_time_get" => &[I32, I64, P],
+        "fd_read" | "fd_write" => &[I32, P, P, P],
+        "fd_fdstat_get" | "fd_filestat_get" | "fd_prestat_get" | "fd_tell" => &[I32, P],
+        "fd_seek" => &[I32, I64, I32, P],
         "fd_close" | "fd_sync" | "fd_datasync" => &[I32],
         "args_get" | "args_sizes_get" | "environ_get" | "environ_sizes_get" | "random_get" => {
-            &[p, p]
+            &[P, P]
         }
-        "proc_exit" => return matches_type(ty, &[I32], &[]),
+        "proc_exit" => &[I32],
         "sched_yield" => &[],
         // libc can link these preview 1 stubs. They only return BADF or NOSYS.
         "clock_res_get" | "fd_fdstat_set_flags" | "fd_renumber" => &[I32, I32],
@@ -72,19 +85,18 @@ fn wasi(name: &str, ty: &FuncType, p: ValType) -> bool {
         "fd_allocate" | "fd_fdstat_set_rights" => &[I32, I64, I64],
         "fd_filestat_set_size" => &[I32, I64],
         "fd_filestat_set_times" => &[I32, I64, I64, I32],
-        "fd_pread" | "fd_pwrite" | "fd_readdir" => &[I32, p, p, I64, p],
+        "fd_pread" | "fd_pwrite" | "fd_readdir" => &[I32, P, P, I64, P],
         "fd_prestat_dir_name" | "path_create_directory" | "path_remove_directory"
-        | "path_unlink_file" => &[I32, p, p],
+        | "path_unlink_file" => &[I32, P, P],
         "path_filestat_get" | "path_symlink" => &[I32; 5],
-        "path_filestat_set_times" => &[I32, I32, p, p, I64, I64, I32],
+        "path_filestat_set_times" => &[I32, I32, P, P, I64, I64, I32],
         "path_link" => &[I32; 7],
-        "path_open" => &[I32, I32, p, p, I32, I64, I64, I32, p],
+        "path_open" => &[I32, I32, P, P, I32, I64, I64, I32, P],
         "path_readlink" | "path_rename" => &[I32; 6],
-        "poll_oneoff" => &[p; 4],
+        "poll_oneoff" => &[P; 4],
         "proc_raise" => &[I32],
-        _ => return false,
-    };
-    matches_type(ty, args, &[I32])
+        _ => return None,
+    })
 }
 
 pub(super) fn contract(types: TypesRef<'_>, memory: MemoryType) -> Result<bool> {
@@ -101,7 +113,7 @@ pub(super) fn contract(types: TypesRef<'_>, memory: MemoryType) -> Result<bool> 
                 );
                 let ty = types[id].unwrap_func();
                 ensure!(
-                    signature(ns, name, ty, p),
+                    accepts_import(ns, name, ty),
                     "wrong signature for {ns}.{name}: {ty}"
                 );
                 threads |= (ns, name) == ("wasi", "thread-spawn");
