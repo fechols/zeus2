@@ -257,6 +257,7 @@ impl Player {
             if self.stats.startup.is_some() { self.start += at.elapsed(); }
             self.gestures = Default::default();
             self.next = Instant::now();
+            if let Some(asked) = &mut self.pending { *asked = self.next; }
             self.last = None;
             input.reset_controls();
         }
@@ -423,7 +424,9 @@ impl Player {
             self.ask(fps)?;
         }
         let limit = if self.size.0 == 0 { 90 } else { 30 };
-        ensure!(!self.pending.is_some_and(|p| p.elapsed() > Duration::from_secs(limit)), "the cartridge stopped answering");
+        // A paused game may be asleep by design: a rank waiting for input
+        // or for a peer that is. Its time to answer starts again at resume.
+        ensure!(self.paused.is_some() || !self.pending.is_some_and(|p| p.elapsed() > Duration::from_secs(limit)), "the cartridge stopped answering");
         Ok(false)
     }
     /// The game's picture, and over it the pause menu, the loading screen or the frame rate.
@@ -856,6 +859,7 @@ pub fn run(cart: Option<PathBuf>, mut roots: Vec<PathBuf>, script: Option<String
         let mut gesture = false;
         let mut early_error = None;
         let mut waited = false;
+        let mut closing = false;
         let deadline = Instant::now() + Duration::from_millis(20);
         loop {
             let delay = player.as_ref().filter(|_| !reserved && !gesture && early_error.is_none()).map_or(Duration::MAX, Player::input_delay);
@@ -865,7 +869,17 @@ pub fn run(cart: Option<PathBuf>, mut roots: Vec<PathBuf>, script: Option<String
             ensure!(ready >= 0, "acquiring the display: {}", sdl3::get_error());
             if ready == 0 && delay == Duration::MAX {
                 // Let a minimized or obscured window receive restore events.
-                pump.pump_events();
+                // They are kept for the next draw, as the sampled ones are.
+                for e in pump.poll_iter() {
+                    input.event(&e, view);
+                    closing |= matches!(e, Event::Quit { .. });
+                    deferred.push(e);
+                }
+            }
+            // A window that cannot be drawn can still be closed. Nothing
+            // is drawn on the way out: the game has its final turn below.
+            if ready == 0 && closing {
+                return Ok(false);
             }
             if ready > 0 {
                 let Some(p) = &mut player else { break };
@@ -886,6 +900,7 @@ pub fn run(cart: Option<PathBuf>, mut roots: Vec<PathBuf>, script: Option<String
             {
                 for e in pump.poll_iter() {
                     input.event(&e, view);
+                    closing |= matches!(e, Event::Quit { .. });
                     reserved |= matches!(e, Event::Quit { .. }
                         | Event::KeyDown { keycode: Some(Keycode::Escape), .. }
                         | Event::Window { win_event: WindowEvent::Minimized | WindowEvent::FocusLost, .. });

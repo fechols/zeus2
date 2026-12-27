@@ -54,6 +54,8 @@ int main(void) {
     marker = 100 + rank;
     size_t pages = __builtin_wasm_memory_size(0);
     if (__builtin_wasm_memory_grow(0, rank+1) != pages) return 12;
+    unsigned token = rank;
+    if (n > 1 && turboTrySend((rank+1)%n, 5, &token, sizeof token)) return 13;
     if (turboBarrier() || marker != 100 + rank || __builtin_wasm_memory_size(0) != pages + rank + 1) return 2;
     if (n > 1) {
         static unsigned send[2048], recv[2048];
@@ -61,6 +63,12 @@ int main(void) {
         unsigned from = (rank+n-1) % n;
         if (turboSendRecv((rank+1)%n, 1, send, sizeof send, from, 1, recv, sizeof recv, NULL)
             || recv[2047] != 100 + from) return 3;
+        /* A withdrawn request and one that had already been matched. */
+        unsigned got = ~0u;
+        turboRequest idle = turboIRecv(from, 6, &got, sizeof got);
+        if (idle <= 0 || turboCancel(idle) != TURBO_OK || turboTest(idle, NULL) != TURBO_INVALID) return 13;
+        turboRequest matched = turboIRecv(from, 5, &got, sizeof got);
+        if (matched <= 0 || turboCancel(matched) != TURBO_COMPLETED || got != from) return 14;
     }
     /* The presenter creates the context. Another rank can use it, create a
      * worklet, and receive its own completion in its own address space. */

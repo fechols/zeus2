@@ -18,7 +18,7 @@ TURBO_IMPORT("turbo") int32_t zeus_turbo(uint32_t, uint32_t, uint32_t, void *, u
 enum {
     TURBO_OK = 0, TURBO_AGAIN = -1, TURBO_INVALID = -2,
     TURBO_SIZE = -3, TURBO_CLOSED = -4, TURBO_LIMIT = -5,
-    TURBO_FAULT = -6, TURBO_SMALL = 4096, TURBO_SLOTS = 256
+    TURBO_FAULT = -6, TURBO_COMPLETED = 1, TURBO_SMALL = 4096, TURBO_SLOTS = 256
 };
 typedef int32_t turboRequest;
 typedef struct { uint32_t peer, port, size; } turboStatus;
@@ -68,10 +68,13 @@ static inline int turboWaitAll(const turboRequest *r, unsigned count, turboStatu
 static inline int turboBarrier(void) {
     return zeus_turbo(9, 0, 0, NULL, 0, NULL);
 }
-/* Cancel an unmatched request. If already matched, collect its result. */
+/* Cancel an unmatched request: TURBO_OK, and its buffer was not used. One
+ * already matched is collected instead: TURBO_COMPLETED, or its error. */
 static inline int turboCancel(turboRequest r) {
     int e = zeus_turbo(11, r, 0, NULL, 0, NULL);
-    return e == TURBO_AGAIN ? turboRequestWait(r, NULL) : e;
+    if (e != TURBO_AGAIN) return e;
+    e = turboRequestWait(r, NULL);
+    return e ? e : TURBO_COMPLETED;
 }
 static inline int turboSend(unsigned dst, unsigned port, const void *p, uint32_t n) {
     if (n <= TURBO_SMALL) return zeus_turbo(10, dst, port, (void *)p, n, NULL);
