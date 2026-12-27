@@ -183,10 +183,12 @@ void cancelAnimationFrame(uint32_t id) {
 /* Installed by webcodecs.c only when a decoder exists. Keeping the
  * dependency in that direction lets wasm-ld discard unused imports. */
 void (*__wc_dispatch)(void);
+/* Web Audio completions belong to the submitting thread of this rank. */
+_Thread_local void (*__wa_dispatch)(void);
 
 /* A Turbo main with no listeners or animation callbacks can retire. */
 __attribute__((export_name("__web_active"))) int __web_active(void) {
-    if (__wc_dispatch) return 1;
+    if (__wc_dispatch || __wa_dispatch) return 1;
     for (int i = 0; i < FRAMES; i++) if (frames[i].callback) return 1;
     for (int i = 0; i < EVENT_TYPES; i++)
         for (int j = 0; j < LISTENERS; j++) if (listeners[i][j]) return 1;
@@ -205,6 +207,7 @@ __attribute__((export_name("__web_frame"))) void __web_frame(double milliseconds
     }
     /* Pause and pagehide dispatch their events without advancing the game. */
     if (documentHidden()) return;
+    if (__wa_dispatch) __wa_dispatch();
     if (__wc_dispatch) __wc_dispatch();
     /* A callback asks for the frame after this one, not this one again. */
     for (int i = 0; i < FRAMES; i++) {

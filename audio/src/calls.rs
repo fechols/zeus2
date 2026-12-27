@@ -74,7 +74,8 @@ impl F {
 
 /// Written by hand in `sdk/lib/webaudio.c`, not as stubs.
 #[cfg(test)]
-pub const BY_HAND: &[&str] = &["AudioScheduledSourceNodeSetOnEnded", "AudioWorkletNodeCreate", "WorkletWait", "Events"];
+pub const BY_HAND: &[&str] = &["AudioScheduledSourceNodeSetOnEnded", "AudioWorkletNodeCreate", "WorkletWait", "Events",
+    "BaseAudioContextDecodeAudioDataAsync", "DecodeResult"];
 
 calls! {
     // ---- The library's own (no function of the header)
@@ -258,4 +259,8 @@ calls! {
     AudioBufferGetNumberOfChannels(buffer: Buffer) -> U32;
     AudioBufferCopyFromChannel(buffer: Buffer, destination: FloatsOut, count: Size, channelNumber: U32, bufferOffset: U32) -> Void;
     AudioBufferCopyToChannel(buffer: Buffer, source: FloatsIn, count: Size, channelNumber: U32, bufferOffset: U32) -> Void;
+
+    // Append only. The three-argument synchronous call keeps its number.
+    BaseAudioContextDecodeAudioDataAsync(context: Context, audioData: BytesIn, byteLength: Size) -> Object;
+    DecodeResult(promise: Object) -> Buffer;
 }

@@ -376,6 +376,8 @@ pub fn play(
         fault: Default::default(),
         gpu: Mutex::new(gpu),
         video,
+        // Start the Web Audio decoder here, on the unrestricted game thread.
+        // In particular, a thread spawned from a Linux rank would inherit its pin.
         audio: zeus_audio::Engine::new().map_err(|e| anyhow::anyhow!("Web Audio: {e}"))?,
         program: OnceLock::new(),
         threads: Default::default(),

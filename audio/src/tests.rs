@@ -307,6 +307,67 @@ fn every_kind_of_node_is_made() {
     assert_eq!(rig.ok(F::AudioNodeGetChannelInterpretation, &[analyser]), 1);
 }
 
+fn await_decode(rig: &Rig, id: u64) -> u64 {
+    let start = Instant::now();
+    loop {
+        let result = rig.ok(F::DecodeResult, &[id]);
+        if result != 1 { return result }
+        assert!(start.elapsed() < Duration::from_secs(5), "decoder did not settle");
+        std::thread::sleep(Duration::from_millis(1));
+    }
+}
+
+#[test]
+fn async_decode_copies_input_and_settles_once_on_the_requesting_rank() {
+    let rig = Rig::new();
+    let other = Mem(Mutex::default(), 1);
+    let files: [(&[u8], u64); 3] = [
+        (include_bytes!("testdata/tone.flac"), 1),
+        (include_bytes!("testdata/tone.ogg"), 2),
+        (include_bytes!("testdata/tone.opus"), 2),
+    ];
+    let requests = files.map(|(file, channels)| {
+        assert!(rig.mem.write(BASE, file));
+        let id = rig.ok(F::BaseAudioContextDecodeAudioDataAsync, &[rig.context, BASE, file.len() as u64]);
+        assert_ne!(id, 0);
+        assert!(rig.mem.write(BASE, &vec![0; file.len()]));
+        (id, channels)
+    });
+    let bad = rig.ok(F::BaseAudioContextDecodeAudioDataAsync, &[rig.context, BASE, 20]);
+    assert_eq!(await_decode(&rig, bad), 2);
+    for (id, channels) in requests {
+        assert_eq!(rig.engine.call(&other, F::DecodeResult as u32, &[id]), 0);
+        assert_eq!(rig.engine.refusals().len(), 1);
+        let buffer = await_decode(&rig, id);
+        assert_eq!(rig.ok(F::AudioBufferGetNumberOfChannels, &[buffer]), channels);
+        assert_eq!(rig.ok(F::AudioBufferGetSampleRate, &[buffer]), f32w(48000.0));
+        assert!((9590..=9610).contains(&rig.ok(F::AudioBufferGetLength, &[buffer])));
+        assert_eq!(rig.ok(F::DecodeResult, &[id]), 0);
+        rig.ok(F::Release, &[buffer]);
+    }
+    assert_eq!(rig.engine.state.lock().unwrap().held, 0);
+}
+
+#[test]
+fn undelivered_decodes_are_bounded_and_discarded_at_close() {
+    let rig = Rig::new();
+    let data = include_bytes!("testdata/tone.opus");
+    assert!(rig.mem.write(BASE, data));
+    let args = [rig.context, BASE, data.len() as u64];
+    rig.refused(F::BaseAudioContextDecodeAudioDataAsync, &[rig.context, BASE, u64::MAX]);
+    rig.refused(F::BaseAudioContextDecodeAudioDataAsync, &[rig.context, 0, 16]);
+    let jobs: Vec<_> = (0..64).map(|_| rig.ok(F::BaseAudioContextDecodeAudioDataAsync, &args)).collect();
+    rig.refused(F::BaseAudioContextDecodeAudioDataAsync, &args);
+    rig.ok(F::AudioContextClose, &[rig.context]);
+    let context = rig.ok(F::AudioContextCreate, &[]);
+    let id = rig.ok(F::BaseAudioContextDecodeAudioDataAsync, &[context, BASE, data.len() as u64]);
+    for old in jobs {
+        assert_eq!(rig.ok(F::DecodeResult, &[old]), 0);
+    }
+    rig.ok(F::Release, &[await_decode(&rig, id)]);
+    assert_eq!(rig.engine.state.lock().unwrap().held, 0);
+}
+
 #[test]
 fn open_formats_are_decoded_and_others_are_not() {
     let rig = Rig::new();

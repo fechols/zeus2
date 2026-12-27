@@ -75,7 +75,7 @@ The web interfaces follow W3C or WHATWG naming. Zeus adds an input history and o
 | `<web.h>` | The frame loop, time, language, the log; `fetch` of the cartridge's files; saves (Origin Private File System); Compression Streams; gamepads and rumble; pointer, key, wheel and text events; pointer lock |
 | `<turbo.h>` | Rank identity, frame pacing and local message passing |
 | `<webgpu/webgpu.h>` | WebGPU, as the standard C header has it. Shaders are SPIR-V (`WGPUShaderSourceSPIRV`) |
-| `<webaudio.h>` | Web Audio: one context at 48 kHz, stereo, with AudioWorklet and decoding of FLAC, Ogg Vorbis and Ogg Opus |
+| `<webaudio.h>` | Web Audio: one context at 48 kHz, stereo, with AudioWorklet and asynchronous decoding of FLAC, Ogg Vorbis and Ogg Opus |
 | [`<webcodecs.h>`](include/webcodecs.h) | Asynchronous 8-bit AV1 decoding, frame copies and direct WebGPU uploads |
 | [`<av1.h>`](include/av1.h) | Read and seek local IVF, WebM, MP4 and fragmented MP4 video |
 
@@ -139,6 +139,33 @@ The player compiles the program once. Each rank runs its own constructors and `m
 `streamRead` releases bytes from a Zstd frame only after its checksum verifies. When it returns zero on an open stream, continue writing and draining. Close the writer when input ends and drain the reader through the end. The same rules apply to `compressArrayBuffer` and `decompressArrayBuffer`.
 
 A missing or incorrect Zstd checksum, a gzip header or trailer checksum mismatch, a gzip length mismatch or a zlib Adler-32 mismatch stops the game even if it ignores the API result. Raw DEFLATE has no checksum. Ordinary malformed input still returns a stream error or a null buffer.
+
+### Decoding sound
+
+The six-argument C binding for [Web Audio decodeAudioData](https://www.w3.org/TR/webaudio-1.0/#dom-baseaudiocontext-decodeaudiodata) returns a promise. Supply a complete FLAC, Ogg Vorbis or Ogg Opus file. The console copies the input before returning, then decodes and resamples it to 48 kHz on a native thread. The OS schedules that thread independently of Turbo ranks.
+
+```c
+static void ready(WAAudioBuffer buffer, void *user) {
+    WAAudioNode source = waBaseAudioContextCreateBufferSource(user);
+    waAudioBufferSourceNodeSetBuffer(source, buffer);
+    waAudioNodeConnect(source, waBaseAudioContextGetDestination(user), 0, 0);
+    waAudioScheduledSourceNodeStart(source, 0);
+    waRelease(source);
+    waRelease(buffer);
+}
+static void failed(const char *name, void *user) { consoleLog(name); }
+
+static void play(WAAudioContext context, const void *data, size_t bytes) {
+    WADecodePromise p = waBaseAudioContextDecodeAudioData(context, data, bytes, ready, failed, context);
+    if (p) waDecodePromiseRelease(p); /* the callbacks still run */
+}
+```
+
+The submitting thread runs the callbacks between frames. A worker that stays in its own loop should call `waProcessEvents()` each turn. It never waits for decoding. A callback can submit more files. The next turn delivers those results.
+
+Both callbacks are optional. To use the promise directly, pass null callbacks and check `waDecodePromiseGetState`. On fulfillment, take ownership once with `waDecodePromiseTakeBuffer` and eventually call `waRelease` on the buffer. On rejection, `waDecodePromiseGetError` gives the exception name. Release the promise with `waDecodePromiseRelease` on its submitting thread. Closing the context rejects pending work with `AbortError`. A malformed file rejects with `EncodingError`.
+
+The console accepts up to 64 outstanding decodes and 256 MiB of compressed input across the queue. Completed buffers count toward the context's 256 MiB sample limit even before delivery. The old three-argument C call still blocks for compatibility.
 
 ### AV1 video
 

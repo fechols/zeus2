@@ -8,6 +8,89 @@
 #include <webaudio.h>
 #include "webaudio_calls.h"
 
+/* ---- decodeAudioData -------------------------------------------------- */
+struct WADecodePromiseImpl {
+    WADecodePromise next;
+    uint64_t id;
+    WADecodeSuccessCallback success;
+    WADecodeErrorCallback error;
+    void *userdata;
+    unsigned references;
+    WADecodePromiseState state;
+    WAAudioBuffer buffer;
+    const char *reason;
+};
+
+extern _Thread_local void (*__wa_dispatch)(void);
+static _Thread_local WADecodePromise first, last;
+static _Thread_local bool dispatching;
+
+static void enqueue(WADecodePromise p) {
+    if (last) last->next = p;
+    else first = p;
+    last = p;
+    p->next = NULL;
+    __wa_dispatch = waProcessEvents;
+}
+
+WADecodePromise waBaseAudioContextDecodeAudioDataAsync(WAAudioContext context, const void *audioData,
+        size_t byteLength, WADecodeSuccessCallback successCallback, WADecodeErrorCallback errorCallback, void *userdata) {
+    WADecodePromise p = calloc(1, sizeof *p);
+    if (!p) return NULL;
+    const uint64_t a[] = { (uintptr_t)context, (uintptr_t)audioData, byteLength };
+    p->id = __audio_call(WA_CALL_BASE_AUDIO_CONTEXT_DECODE_AUDIO_DATA_ASYNC, a, 3);
+    p->success = successCallback;
+    p->error = errorCallback;
+    p->userdata = userdata;
+    p->references = 2; /* caller and event loop */
+    enqueue(p);
+    return p;
+}
+
+WADecodePromiseState waDecodePromiseGetState(WADecodePromise p) { return p->state; }
+const char *waDecodePromiseGetError(WADecodePromise p) { return p->reason; }
+WAAudioBuffer waDecodePromiseTakeBuffer(WADecodePromise p) {
+    WAAudioBuffer buffer = p->buffer;
+    p->buffer = NULL;
+    return buffer;
+}
+void waDecodePromiseRelease(WADecodePromise p) {
+    if (p && !--p->references) {
+        if (p->buffer) waRelease(p->buffer);
+        free(p);
+    }
+}
+
+void waProcessEvents(void) {
+    if (dispatching) return;
+    dispatching = true;
+    /* New submissions, including from a callback, wait for the next turn. */
+    WADecodePromise pending = first;
+    first = last = NULL;
+    __wa_dispatch = NULL;
+    while (pending) {
+        WADecodePromise p = pending;
+        pending = p->next;
+        uint64_t result = p->id ? __audio_call(WA_CALL_DECODE_RESULT, &p->id, 1) : 3;
+        /* See audio/src/worker.rs. Valid buffer handles have a generation. */
+        if (result == 1) {
+            enqueue(p);
+            continue;
+        }
+        if (result <= 3) {
+            p->state = WADecodePromise_Rejected;
+            p->reason = result == 2 ? "EncodingError" : result == 3 ? "QuotaExceededError" : "AbortError";
+            if (p->error) p->error(p->reason, p->userdata);
+        } else {
+            p->state = WADecodePromise_Fulfilled;
+            p->buffer = (WAAudioBuffer)(uintptr_t)result;
+            if (p->success) p->success(waDecodePromiseTakeBuffer(p), p->userdata);
+        }
+        waDecodePromiseRelease(p);
+    }
+    dispatching = false;
+}
+
 /* ---- onended: events, between two frames ------------------------------- */
 enum { EVENTS = 8 };
 static void events(double milliseconds) {

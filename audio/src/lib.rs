@@ -20,8 +20,8 @@
 //! There is one `AudioContext` at a time, at 48 kHz. It renders on a thread
 //! of its own, in real time by the host's clock and into no device: its
 //! destination keeps the last quarter of a second for `take_audio`, and
-//! drops the oldest past that. No thread is made before the cartridge makes
-//! its context.
+//! drops the oldest past that. A separate decoder starts with the engine,
+//! before Turbo pins any ranks. It sleeps until given a file.
 //!
 //! What a cartridge can and cannot do to the host:
 //! - A handle is a number this engine gave (a slot and the slot's
@@ -42,6 +42,7 @@ mod calls;
 mod decode;
 #[cfg(test)]
 mod tests;
+mod worker;
 mod worklet;
 
 use calls::F;
@@ -328,6 +329,7 @@ struct State {
     params: HashMap<(u64, F), u64>,
     /// Bytes of samples in the AudioBuffers.
     held: u64,
+    decodes: worker::Decodes,
 }
 
 /// What other threads than the caller's put things in.
@@ -343,7 +345,8 @@ struct Shared {
 }
 
 pub struct Engine {
-    state: Mutex<State>,
+    state: Arc<Mutex<State>>,
+    decoder: worker::Decoder,
     shared: Arc<Shared>,
 }
 
@@ -357,7 +360,9 @@ impl Engine {
             refusals: Mutex::default(),
             ports: Mutex::default(),
         };
-        Ok(Engine { state: Mutex::default(), shared: Arc::new(shared) })
+        let state = Arc::new(Mutex::new(State::default()));
+        let decoder = worker::Decoder::new(state.clone())?;
+        Ok(Engine { state, decoder, shared: Arc::new(shared) })
     }
 
     /// One function of `webaudio.h`. Any thread may call, and several at
@@ -373,6 +378,11 @@ impl Engine {
                 // No worklet node (any more) is no error: its thread ends.
                 let port = lock(&self.shared.ports).get(&a.u(0)?).cloned();
                 return port.map_or(Ok(0), |port| port.wait(&guest, a.u(1)?, a.u(2)?, a.u(3)?));
+            }
+            if f == F::BaseAudioContextDecodeAudioDataAsync {
+                let mut state = lock(&self.state);
+                state.context(a.u(0)?)?;
+                return state.decodes.submit(&self.decoder, &guest, a.u(1)?, a.n(2)?);
             }
             lock(&self.state).dispatch(&self.shared, &guest, f, &a)
         }));
@@ -552,6 +562,7 @@ impl State {
             }
         }
         self.params.clear();
+        self.decodes.cancel_all();
         self.held = 0;
         lock(&shared.audio).clear();
     }
@@ -561,7 +572,8 @@ impl State {
         let this = a.u(0).unwrap_or(0);
         let none = |()| 0;
         Ok(match f {
-            F::WorkletWait => unreachable!(),
+            F::WorkletWait | F::BaseAudioContextDecodeAudioDataAsync => unreachable!(),
+            F::DecodeResult => return self.decode_result(guest.0.owner(), this),
             F::Events => {
                 let mut events = lock(&shared.events);
                 let owner = guest.0.owner();
