@@ -42,6 +42,22 @@ static void decoded(WebPromise p, void *user) {
     turn++;
 }
 
+#ifdef ZEUS_TURBO
+static void wait_for_peer(double ms) {
+    (void)ms;
+    unsigned done = 0;
+    // The other rank may need another animation turn to finish decoding.
+    // Blocking the presenter here also blocks those future turns.
+    int result = turboTryRecv(1, 3, &done, sizeof done, NULL);
+    if (result == TURBO_AGAIN) {
+        requestAnimationFrame(wait_for_peer);
+        return;
+    }
+    CHECK(result == TURBO_OK && done == 1);
+    windowClose();
+}
+#endif
+
 static void frame(double ms) {
     (void)ms;
     if (delivered != 2 || webPromiseGetState(promise) == WEB_PENDING) {
@@ -61,7 +77,10 @@ static void frame(double ms) {
         CHECK(!turboSend(0, 3, &done, sizeof done));
         return;
     }
-    if (turboCount() > 1) CHECK(!turboRecv(1, 3, &done, sizeof done, NULL));
+    if (turboCount() > 1) {
+        wait_for_peer(ms);
+        return;
+    }
 #endif
     windowClose();
 }
