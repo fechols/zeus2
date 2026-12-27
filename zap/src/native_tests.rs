@@ -586,6 +586,52 @@ fn bulk_alignment_overlap_and_sentinels() -> Result<()> {
 }
 
 #[test]
+fn trapping_stores_preserve_the_entire_memory_tail() -> Result<()> {
+    let wasm = wat::parse_str(
+        r#"(module (memory 1 2)
+            (func (export "half") (param i32)
+                local.get 0 i32.const 0 i32.store16)
+            (func (export "word") (param i32)
+                local.get 0 i32.const 0 i32.store offset=17)
+            (func (export "long") (param i32)
+                local.get 0 i64.const 0 i64.store offset=300)
+            (func (export "vector") (param i32)
+                local.get 0 v128.const i32x4 0 0 0 0 v128.store)
+            (func (export "lane") (param i32)
+                local.get 0 v128.const i32x4 0 0 0 0 v128.store64_lane offset=32 1))"#,
+    )?;
+    for engine in engines() {
+        let mut i = instantiate(&engine, &wasm);
+        for end in [65536u32, 131072] {
+            if end > 65536 {
+                i.memory().grow(1).unwrap();
+            }
+            for (op, width, offset) in [
+                ("half", 2, 0),
+                ("word", 4, 17),
+                ("long", 8, 300),
+                ("vector", 16, 0),
+                ("lane", 8, 32),
+            ] {
+                let tail = end as u64 - 16;
+                i.memory().write(tail, &[0x5a; 16])?;
+                for n in 1..width {
+                    assert!(i.call::<_, ()>(op, end - n - offset).is_err());
+                    let mut bytes = [0; 16];
+                    i.memory().read(tail, &mut bytes)?;
+                    assert_eq!(bytes, [0x5a; 16], "{op} changed bytes before trapping at {end} - {n}");
+                }
+                i.call::<_, ()>(op, end - width - offset)?;
+                let mut bytes = [0; 16];
+                i.memory().read(tail, &mut bytes)?;
+                assert_eq!(&bytes[16 - width as usize..], vec![0; width as usize]);
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn wasm32_vector_addressing_and_atomic_fence() -> Result<()> {
     let bytes = wat::parse_str(
         r#"(module (memory 1 2 shared)

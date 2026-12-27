@@ -962,8 +962,14 @@ impl Code {
         };
         // The protected address is base + zero_extend(index) + offset.
         // Include the entire width, even for an unaligned v128 at u32::MAX.
-        let guarded =
-            guards && self.guard_pages && constant.is_none() && add <= crate::fault::GUARD;
+        // A faulting unaligned AArch64 store may commit the first part before
+        // touching the guard page. Check its entire range before any write,
+        // including vector lane stores that come through exact_address.
+        let guarded = guards
+            && self.guard_pages
+            && constant.is_none()
+            && add <= crate::fault::GUARD
+            && (read || bytes == 1 || !self.arm());
         let rom = (read && self.rom && !guarded && constant.is_none()).then(|| self.label());
         self.load(0, constant.map_or(address, Arg::Imm));
         self.top = None;
