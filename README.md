@@ -56,6 +56,7 @@ Zeus 2 is a **retro game console for Windows, Linux and Raspberry Pi 5**. Each g
 - **WASM32 only.** [Zap](zap/README.md) compiles game code to native machine instructions before play, with support for SIMD and multithreading.
 - **WebGPU over Vulkan 1.3.** Cartridges use exactly **SPIR-V 1.6** for vertex, fragment and compute shaders.
 - **Web Audio, KTX2 textures and compression** are built into the player.
+- **[Tiled AV1 video](sdk/README.md#av1-video)** with asynchronous WebCodecs callbacks, 8-bit SDR up to 4K and direct uploads to WebGPU textures.
 - **Sandboxed games.** Each game runs in its own restricted process. The console manages saves and file access.
 - **Fully offline.** Fetch reads files from the cartridge. Zeus 2 has no networking API and rejects WASI socket imports.
 - **Runtime text rendering.** Menus draw glyphs from installed fonts. A compact Noto Sans outline serves as the menu fallback and the shared font for games.
@@ -64,13 +65,13 @@ Zeus 2 is a **retro game console for Windows, Linux and Raspberry Pi 5**. Each g
 
 | Platform | CPU target | Packed player |
 | --- | --- | ---: |
-| Windows | x86-64-v3 | **5.33 MB** |
-| Linux | x86-64-v3 | **5.00 MB** |
-| Raspberry Pi 5 | Cortex-A76, 64-bit Linux | **4.76 MB** |
+| Windows | x86-64-v3 | **6.28 MB** |
+| Linux | x86-64-v3 | **5.93 MB** |
+| Raspberry Pi 5 | Cortex-A76, 64-bit Linux | **5.36 MB** |
 
 All three builds require a **Vulkan 1.3 driver** and include SDL3. The Windows and Linux players need a processor with AVX2, FMA and BMI2 (x86-64-v3: Intel Haswell or AMD Excavator and later); on an older one Zeus 2 says so and exits. The standalone Windows executable also includes the C runtime. Linux and Pi 5 use the system C and C++ runtimes (`libstdc++.so.6`).
 
-Sizes are in decimal MB for the [measured builds](MEASUREMENTS.md) from `1429f1e`. The player unpacks itself in memory at launch. On the earlier Pi 5 build at `3e635b0`, this added about **59 ms per process**, once for the console and again for each game worker.
+Sizes are in decimal MB for the [measured AV1 builds](MEASUREMENTS.md). The player unpacks itself in memory at launch. On the earlier Pi 5 build at `3e635b0`, this added about **59 ms per process**, once for the console and again for each game worker.
 
 <p align="center">
   <strong>No cloud. No subscriptions. No networking. Just games.</strong><br>
@@ -163,6 +164,8 @@ Run `zeus-cart new mygame` for an animated starter. Use [developer saves](sdk/RE
 
 ## Building
 
+If you have the release source archive, extract it, enter `zeus2/` and skip the Git submodule command. The archive contains both submodules and the Cargo dependency sources. Install the same toolchain and build tools as for a checkout.
+
 Use a Git checkout with the two Khronos submodules (the third folder in `vendor`, [web-audio-api](vendor/web-audio-api/ZEUS-PATCHES.md), is an ordinary one), Python 3.10+, Rust with `rust-src`, CMake and a native C/C++ toolchain. Run these commands from the repository root. On Windows, use a Visual Studio developer PowerShell with the Windows SDK, clang-cl, Ninja and either dumpbin or llvm-readobj. On Linux, use GCC, binutils, pkg-config and the development files for SDL's platform backends. Substitute `python3` for `python` on Linux.
 
 ```sh
@@ -192,7 +195,10 @@ cargo test --locked --profile checks --workspace --features zeus-cart/tool
 python tools/check-upx.py
 sh tools/check-examples.sh
 sh tools/check-usability.sh
+python tools/check-video.py
 ```
+
+The video check requires FFmpeg. It remuxes the bundled example into IVF and ordinary and fragmented MP4, runs ordinary and Turbo cartridges, checks seeking and single-tile rejection and compares texture readback with CPU copies. Add `--threads 1 4 --tiles 2x2` to measure decoding with libaom test clips. Run again with `--tiles 2x1` for comparison.
 
 [CI](.github/workflows/ci.yml) runs the workspace tests on Windows and Linux for every push. It also packs the checks-profile player and isolation test, checks the player version, runs the sandboxed worker and checks the player and packer notices for missing licence texts.
 
@@ -243,4 +249,13 @@ Each candidate warms up once. Five measured rounds rotate the order. The script 
 
 ## Licence
 
-Zeus 2 uses the [MIT licence](LICENSE). It includes SDL 3, SPIRV-Tools, Opus, Noto Sans and some 200 Rust packages, most under MIT or Apache-2.0 and the Symphonia FLAC and Vorbis decoders under MPL-2.0. `python tools/build.py --out DIR` writes their licences and notices to `THIRD-PARTY.txt` beside the executable. For packed players this includes the [UPX stub licence and special exception](https://github.com/upx/upx/blob/v5.3.1/LICENSE). Give the matching notices, [LICENSE](LICENSE) and [the SIL Open Font License](assets/NotoSans-OFL.txt) with every copy of Zeus 2. The `--cart` build stages the SDK and the packer's separate `THIRD-PARTY-zeus-cart.txt`. Keep that file with the packer.
+The combined **Zeus 2 player** includes `rav1d-safe` and is distributed under [AGPL-3.0-only](COPYING-AGPL-3.0.txt). See [the player notice](PLAYER-LICENSE.txt) or run `zeus2 --license`. The original Zeus source files retain their [MIT grant](LICENSE). The separate SDK and `zeus-cart` packer remain MIT-licensed. Keep `THIRD-PARTY-zeus-cart.txt` with the packer.
+
+For a download release, stage new source files in Git and use the same checkout for the player and its corresponding source. Run both commands before publishing.
+
+```sh
+python tools/build.py --out target/release
+python tools/package-source.py --out target/release/zeus2-source.tar.gz
+```
+
+Keep the staged licences and `THIRD-PARTY.txt` with the executable. Offer the matching `zeus2-source.tar.gz` alongside it at no charge. The archive includes the working contents of Git-indexed files, build scripts, both Khronos submodules and locked dependencies. Regenerate it for any modified build. Packed players include the [UPX stub licence and special exception](https://github.com/upx/upx/blob/v5.3.1/LICENSE).

@@ -9,3 +9,5 @@
 *.bin binary
 *.zlib binary
 *.png binary
+*.obu binary
+*.webm binary

@@ -1,0 +1,9 @@
+[package]
+name = "zeus-video"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+
+[dependencies]
+rav1d-safe = { version = "=0.8.1", default-features = false, features = ["bitdepth_8"] }
+enough = "0.4.5"

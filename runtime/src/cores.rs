@@ -45,6 +45,24 @@ pub(crate) fn hold(pin: Pin) -> Result<()> {
     Ok(())
 }
 
+/// Linux threads inherit the spawning thread's affinity. A decoder belongs
+/// to the game, so keep the process mask that preceded Turbo rank pinning.
+#[cfg(target_os = "linux")]
+pub(crate) fn game_affinity() -> impl Fn() + Send + Sync {
+    // SAFETY: the kernel fills exactly this cpu_set_t on success. A pid of
+    // zero addresses only the calling thread in both operations.
+    let mut mask: libc::cpu_set_t = unsafe { std::mem::zeroed() };
+    let size = size_of::<libc::cpu_set_t>();
+    let captured = unsafe { libc::sched_getaffinity(0, size, &mut mask) == 0 };
+    move || {
+        if captured {
+            // SAFETY: mask is the previously captured set. If restoration
+            // fails the decoder still works on its inherited CPU.
+            unsafe { libc::sched_setaffinity(0, size, &mask); }
+        }
+    }
+}
+
 #[cfg(windows)]
 mod os {
     use super::{HostCore, Pin};

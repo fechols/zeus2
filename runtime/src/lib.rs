@@ -58,6 +58,7 @@ pub(crate) struct Shared {
     fault: Mutex<Option<String>>,
     gpu: Mutex<zeus_gpu::Engine>,
     audio: zeus_audio::Engine,
+    video: zeus_video::Engine,
     program: OnceLock<(Module, Linker<Cpu>)>,
     threads: AtomicI32,
     /// Those of them that have not ended.
@@ -228,6 +229,10 @@ impl Shared {
 }
 
 struct Ram(Arc<zap::Budget>);
+impl zeus_video::Budget for Ram {
+    fn take(&self, pages: u64) -> bool { self.0.take(pages) }
+    fn give(&self, pages: u64) { self.0.give(pages) }
+}
 impl zeus_gpu::SharedBudget for Ram {
     fn take(&self, pages: u64) -> bool { self.0.take(pages) }
     fn give(&self, pages: u64) { self.0.give(pages) }
@@ -307,6 +312,15 @@ pub fn play(
     drop(program);
     let compile_us = lap();
     let budget = zap::Budget::new(launch.memory_bytes / 65536);
+    let video = zeus_video::Engine::new(Ram(budget.clone()));
+    #[cfg(target_os = "linux")]
+    let video = {
+        let mut video = video;
+        if game.manifest.turbo {
+            video.on_worker_start(cores::game_affinity());
+        }
+        video
+    };
     let mut gpu = zeus_gpu::Engine::new().map_err(|e| anyhow::anyhow!("WebGPU: {e}"))?;
     gpu.share_budget(Ram(budget.clone()));
     // A cart may hold exactly 80% of the adapter's video memory.
@@ -361,6 +375,7 @@ pub fn play(
         done: Default::default(),
         fault: Default::default(),
         gpu: Mutex::new(gpu),
+        video,
         audio: zeus_audio::Engine::new().map_err(|e| anyhow::anyhow!("Web Audio: {e}"))?,
         program: OnceLock::new(),
         threads: Default::default(),

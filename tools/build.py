@@ -101,6 +101,14 @@ def audit(path, system, env):
     tree = output("cargo", "+" + NIGHTLY, "tree", "--locked", "-p", "zeus2",
                   "--target", TARGETS[system], "--prefix", "none", "-e", "normal,no-proc-macro")
     packages = {line.split()[0] for line in tree.splitlines() if line.strip()}
+    decoder = output("cargo", "+" + NIGHTLY, "tree", "--locked", "-p", "zeus2",
+                     "--target", TARGETS[system], "--prefix", "none",
+                     "-e", "normal", "--format", "{lib} {f}")
+    features = {line.removesuffix(" (*)").strip() for line in decoder.splitlines()
+                if line.startswith("rav1d_safe ")}
+    if features != {"rav1d_safe bitdepth_8"}:
+        sys.exit(f"Expected only rav1d-safe bitdepth_8: {features}")
+    print("AV1 decoder features: bitdepth_8")
     network = packages & {"iroh", "reqwest", "tokio", "socket2", "mio", "quinn", "rustls",
                           "hyper", "tungstenite", "ureq", "openssl", "libp2p", "webrtc"}
     if network:
@@ -157,6 +165,8 @@ def main():
         for project in ("spirv-tools", "spirv-headers"):
             shutil.copy2(ROOT / "vendor" / project / "LICENSE", options.out / (project + "-LICENSE.txt"))
         if not options.cart:
+            shutil.copy2(ROOT / "COPYING-AGPL-3.0.txt", options.out)
+            shutil.copy2(ROOT / "PLAYER-LICENSE.txt", options.out)
             shutil.copy2(ROOT / "assets/NotoSans-OFL.txt", options.out)
             shutil.copy2(ROOT / "vendor/web-audio-api/LICENSE", options.out / "web-audio-api-LICENSE.txt")
             shutil.copy2(ROOT / "assets/opus-COPYING.txt", options.out)

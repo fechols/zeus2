@@ -18,6 +18,10 @@ APACHE = ROOT / "vendor/spirv-tools/LICENSE"
 # exact revisions in .cargo_vcs_info.json. The last two Apache texts match
 # SPIRV-Tools after the same whitespace normalization used by hold().
 WORKSPACE_TEXTS = {
+    # These exact releases offer Apache-2.0 but omit its text.
+    "atomig-macro 0.4.0": [APACHE],
+    "enough 0.4.5": [APACHE],
+    "likely_stable 0.1.3": [APACHE],
     # https://github.com/RustAudio/dasp/tree/97c3bb9b2363c0b46ac1633858bf1054fd02a980
     "dasp_sample 0.11.0": [ROOT / "assets/dasp_sample-LICENSE-MIT.txt",
                            ROOT / "assets/dasp_sample-LICENSE-APACHE.txt", APACHE],
@@ -72,7 +76,8 @@ def collect(package, target, cargo=("cargo",)):
         if len(parts) < 2 or (parts[0], parts[1].removeprefix("v")) not in known:
             raise ValueError(f"Cargo metadata missing for {line}")
         used.add((parts[0], parts[1].removeprefix("v")))
-    # (The console's own crates are under its own licence, beside this file.)
+    # Local crate sources retain their MIT licence. The linked player also
+    # carries the AGPL terms of the video decoder.
     return [known[k] for k in sorted(used) if known[k]["source"]]
 
 
@@ -117,8 +122,16 @@ def write(package, target, out, cargo=("cargo",), *, upx=None):
             bare.append(name)
     for p in packages:
         name, licence = f"{p['name']} {p['version']}", p.get("license") or "see its licence file"
+        if p["name"] == "rav1d-safe":
+            if package != "zeus2" or p["version"] != "0.8.1":
+                raise ValueError(f"Review decoder licence and pinned notices for {package}: {name}")
+            licence = "AGPL-3.0-only, includes BSD-2-Clause portions"
         lines.append(f"  {name}  ({licence})  {p.get('repository') or ''}".rstrip())
         files = texts(Path(p["manifest_path"]).parent) or WORKSPACE_TEXTS.get(name, [])
+        if p["name"] == "rav1d-safe":
+            # 8212d28d833e47f4d94897ec0a50047ae287bb18 includes COPYING in Git only.
+            files = [f for f in files if f.name != "LICENSE-COMMERCIAL"]
+            files.append(ROOT / "assets/rav1d-COPYING.txt")
         if not files:
             bare.append(f"{name} ({licence})")
         for f in files:

@@ -1,5 +1,42 @@
 # Zeus 2 release measurements
 
+## 8-bit AV1 playback, December 26, 2026
+
+Release builds on top of `b8b19a5`, Rust and native code at `-Os`, packed with the usual UPX settings. All three release audits reported only `bitdepth_8` for `rav1d-safe` 0.8.1. The same-machine Windows baseline was 14,161,408 bytes linked and 5,383,168 packed. Video added 899,584 packed bytes (878.5 KiB).
+
+| Player | Linked bytes | Packed bytes |
+| --- | ---: | ---: |
+| Windows x86-64-v3 | 16,818,688 | 6,282,752 |
+| Linux x86-64-v3 | 14,786,344 | 5,932,308 |
+| Pi 5 Cortex-A76 | 12,892,176 | 5,359,076 |
+
+### Decode throughput
+
+These measurements informed the two-tile minimum. The 1×1 rows are historical controls from the development build before enforcement. The shipping decoder rejects those assets.
+
+Frames per second for one headless run per configuration. Each column uses a 48-frame FFmpeg `testsrc2` sequence at 24 fps encoded by libaom with CRF 36, 8-bit 4:2:0, a 24-frame keyframe interval and no lookahead. The clock covers opening the cartridge asset, reading packets, decoding, callbacks, releasing pictures and flushing. It excludes startup, RGBA conversion, upload and presentation. Each Pi run used the same packed test cartridge as Windows. The Pi reported no throttling.
+
+| Machine | Decode thread limit | Tiles | 854×480 | 1280×720 | 1920×1080 | 3840×2160 |
+| --- | ---: | --- | ---: | ---: | ---: | ---: |
+| Ryzen 9 5900XT, Windows | 1 | 1×1 | 384.0 | 197.1 | 95.9 | 27.0 |
+| Ryzen 9 5900XT, Windows | 4 | 1×1 | 717.9 | 419.9 | 164.5 | 51.7 |
+| Ryzen 9 5900XT, Windows | 1 | 2×2 | 394.3 | 200.1 | 99.1 | 28.4 |
+| Ryzen 9 5900XT, Windows | 4 | 2×2 | 748.0 | 438.3 | 209.2 | 61.7 |
+| Pi 5, 2 GB | 1 | 1×1 | 140.2 | 67.3 | 31.4 | 8.6 |
+| Pi 5, 2 GB | 2 | 1×1 | 217.9 | 110.7 | 25.4 | 5.9 |
+| Pi 5, 2 GB | 3 | 1×1 | 272.7 | 142.2 | 33.6 | 7.5 |
+| Pi 5, 2 GB | 4 | 1×1 | 257.9 | 136.9 | 33.5 | 7.1 |
+| Pi 5, 2 GB | 1 | 2×2 | 143.0 | 69.9 | 32.8 | 8.8 |
+| Pi 5, 2 GB | 4 | 2×2 | 248.8 | 143.0 | 62.1 | 14.8 |
+
+On this clip, four tiles helped most at 1080p and UHD. At 480p, the Pi ran slightly faster with one tile. The Pi release build with the tile check enabled rejected the single-tile input and decoded the 2×2 clips with four workers at 202.2, 123.4, 60.1 and 15.0 fps respectively. For gameplay, measure the full presentation path and leave CPU time for the game.
+
+```sh
+python tools/check-video.py --threads 1 4 --tiles 2x2 --out target/tiles4
+```
+
+Play a generated test on another device with `./zeus2 bench4.zcart --headless --frames 1000000 --data data`. The cartridge exits after flushing all four clips.
+
 ## Turbo and 120 Hz input, December 26, 2026
 
 Both Windows x86-64-v3 players used `python tools/build.py --out ...`, Rust and native `-Os`, and UPX 5.3.1 with the same settings. The change includes physical core selection, rank scheduling, messaging, device routing, the independent input and audio pipes and the SDL presentation changes.

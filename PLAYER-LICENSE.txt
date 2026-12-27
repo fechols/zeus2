@@ -1,0 +1,16 @@
+Zeus 2 player
+Copyright (c) 2026 Fredric Echols
+
+The combined player includes rav1d-safe and is distributed under the GNU
+Affero General Public License, version 3 only (AGPL-3.0-only). You may copy,
+modify and redistribute the player under those terms. There is no warranty.
+See COPYING-AGPL-3.0.txt for the full license and THIRD-PARTY.txt for the
+copyright notices and license terms of individual components.
+
+The corresponding source, including dependencies and build instructions,
+is available at no charge alongside the player download as zeus2-source.tar.gz.
+When redistributing a player build, supply its matching corresponding source
+as required by section 6 of the license.
+
+The original Zeus sources retain the MIT grant in LICENSE. The separate
+zeus-cart packer and SDK do not link the decoder.

@@ -1,0 +1,1 @@
+{"version":3,"id":"org.zeus.video","title":"Video","age":0,"entry":"main.wasm","pipelines":"pipelines.bin","shaders":["quad.vert.spv","quad.frag.spv"]}

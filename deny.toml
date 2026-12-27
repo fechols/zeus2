@@ -8,6 +8,10 @@ yanked = "deny"
 
 [licenses]
 confidence-threshold = 0.9
+exceptions = [
+    # Only the player links the AV1 decoder. See tools/package-source.py.
+    { crate = "rav1d-safe@0.8.1", allow = ["AGPL-3.0-only"] },
+]
 allow = [
     "MIT",
     "Apache-2.0",

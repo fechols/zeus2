@@ -19,7 +19,7 @@ use std::{
 use zeus_runtime::ipc::{Frame, INPUT_HZ, InputTick};
 
 const USAGE: &str = "usage: zeus2 [game.zcart] [--games DIR]... [--data DIR]
-       zeus2 --version | --help
+       zeus2 --version | --help | --license
        zeus2 <game.zcart> [--watch] [--fullscreen] [--copy] [--seconds N] [--report FILE.json]
        zeus2 <game.zcart> [--watch | --headless] --data DIR --dev-saves
        zeus2 <game.zcart> --headless [--frames N [--fixed-step MS] | --seconds N] [--timeout SECONDS] [--ranks N]
@@ -56,6 +56,10 @@ fn options() -> Result<Options> {
         match arg.to_str() {
             Some("--help" | "-h") => {
                 println!("{USAGE}");
+                std::process::exit(0)
+            }
+            Some("--license") => {
+                print!("{}", include_str!("../PLAYER-LICENSE.txt"));
                 std::process::exit(0)
             }
             Some("--version" | "-V") => {

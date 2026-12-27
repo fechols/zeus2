@@ -40,6 +40,7 @@ pub(crate) fn import(ns: &str, name: &str) -> Option<Host> {
         ("web", "sensor_read") => sensor_read,
         ("web", "wgpu") => wgpu,
         ("web", "audio") => audio,
+        ("web", "codecs") => codecs,
         ("zeus", "rank") => |c, _| Ok(c.data.rank as u64),
         ("zeus", "ranks") => |c, _| Ok(c.data.team.as_ref().map_or(1, |t| t.bus.memories.len() as u64)),
         ("zeus", "frame_rank") => |c, a| Ok(c.data.team.as_ref().filter(|_| !c.data.helper)
@@ -405,6 +406,31 @@ fn audio(c: &mut Call<'_>, a: &[u64]) -> Result<u64> {
         c.data.worklet = result;
     }
     Ok(result)
+}
+fn codecs(c: &mut Call<'_>, a: &[u64]) -> Result<u64> {
+    // The SDK event loop and its callback tables belong to the rank's main thread.
+    if c.data.helper || a[2] > 8 { return Ok((-1i64) as u64) }
+    let mut words = [0u64; 8];
+    let args = &mut words[..a[2] as usize];
+    for (i, word) in args.iter_mut().enumerate() {
+        let mut bytes = [0; 8];
+        if c.memory.read(a[1] + 8 * i as u64, &mut bytes).is_err() { return Ok((-1i64) as u64) }
+        *word = u64::from_le_bytes(bytes);
+    }
+    let guest = Guest(c.memory, c.data.rank);
+    Ok(c.data.video.call(&guest, a[0] as u32, args, |queue, to, rgba, pixels| {
+        c.data.gpu.lock().unwrap().upload_video(&guest, queue, to, rgba,
+            pixels.width, pixels.height, &pixels.bytes)
+    }))
+}
+impl zeus_video::Memory for Guest<'_> {
+    fn owner(&self) -> usize { self.1 }
+    fn read(&self, addr: u64, len: usize) -> Option<Vec<u8>> {
+        zeus_gpu::Memory::read(self, addr, len)
+    }
+    fn write(&self, addr: u64, bytes: &[u8]) -> bool {
+        zeus_gpu::Memory::write(self, addr, bytes)
+    }
 }
 /// The game's memory, as the GPU engine reads and writes it.
 struct Guest<'a>(&'a zap::SharedMemory, usize);

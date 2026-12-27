@@ -9,6 +9,7 @@ zap = { path = "../zap" }
 zeus-cart = { path = "../cart" }
 zeus-gpu = { path = "../gpu" }
 zeus-audio = { path = "../audio" }
+zeus-video = { path = "../video" }
 anyhow = "1"
 serde = { version = "1", features = ["derive"] }
 serde_bytes = "0.11"

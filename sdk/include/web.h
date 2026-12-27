@@ -3,7 +3,8 @@
  * The web interfaces follow W3C and WHATWG naming. InputTick is a Zeus
  * extension for reading every sample between animation callbacks.
  * Where JavaScript has a promise or an object, C has a return value or a
- * structure. WebGPU is <webgpu/webgpu.h> and Web Audio is <webaudio.h>. */
+ * structure. WebGPU is <webgpu/webgpu.h>, Web Audio is <webaudio.h>
+ * and video decoding is <webcodecs.h>. */
 #ifndef WEB_H
 #define WEB_H
 #include <stdbool.h>

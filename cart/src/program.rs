@@ -47,6 +47,7 @@ imports!(p;
     ("web", "sensor_read") => [I32,p], [I32];
     ("web", "wgpu") => [I32,p,I32], [I64];
     ("web", "audio") => [I32,p,I32], [I64];
+    ("web", "codecs") => [I32,p,I32], [I64];
     ("zeus", "rank") => [], [I32];
     ("zeus", "ranks") => [], [I32];
     ("zeus", "frame_rank") => [I32], [I32];

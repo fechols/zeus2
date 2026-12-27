@@ -64,7 +64,7 @@ zeus-cart pack game -o hello.zcart
 zeus2 hello.zcart
 ```
 
-`sdk/examples` has more: `spin` (a triangle), `texture`, `input`, `save` (progress kept between runs), `tone` (sound), `orbit` (3D sound, for headphones), `compress`, `stress` (shadows, many pipelines, a pipeline list) and [Flight](examples/flight) (120 Hz controls and a Turbo renderer).
+Try `spin` (a triangle), `texture`, [video](examples/video) (AV1 playback), `input`, `save` (progress kept between runs), `tone` (sound), `orbit` (3D sound, for headphones), `compress`, `stress` (shadows and a pipeline list) and [Flight](examples/flight) (120 Hz controls and a Turbo renderer) in `sdk/examples`.
 
 ## The interfaces
 
@@ -76,6 +76,8 @@ The web interfaces follow W3C or WHATWG naming. Zeus adds an input history and o
 | `<turbo.h>` | Rank identity, frame pacing and local message passing |
 | `<webgpu/webgpu.h>` | WebGPU, as the standard C header has it. Shaders are SPIR-V (`WGPUShaderSourceSPIRV`) |
 | `<webaudio.h>` | Web Audio: one context at 48 kHz, stereo, with AudioWorklet and decoding of FLAC, Ogg Vorbis and Ogg Opus |
+| [`<webcodecs.h>`](include/webcodecs.h) | Asynchronous 8-bit AV1 decoding, frame copies and direct WebGPU uploads |
+| [`<av1.h>`](include/av1.h) | Read and seek local IVF, WebM, MP4 and fragmented MP4 video |
 
 The C library is wasi-libc: `malloc`, `printf`, `pthread` and the rest are there. A game has no files but its own (through `fetchArrayBuffer`) and its saves, no network, and no clock but `performanceNow` and the C library's.
 
@@ -137,6 +139,55 @@ The player compiles the program once. Each rank runs its own constructors and `m
 `streamRead` releases bytes from a Zstd frame only after its checksum verifies. When it returns zero on an open stream, continue writing and draining. Close the writer when input ends and drain the reader through the end. The same rules apply to `compressArrayBuffer` and `decompressArrayBuffer`.
 
 A missing or incorrect Zstd checksum, a gzip header or trailer checksum mismatch, a gzip length mismatch or a zlib Adler-32 mismatch stops the game even if it ignores the API result. Raw DEFLATE has no checksum. Ordinary malformed input still returns a stream error or a null buffer.
+
+### AV1 video
+
+The [video example](examples/video/main.c) plays a WebM file on a WebGPU texture. Pause with Space or the bottom face button. Seek with the left and right arrows or the D-pad. The C and C++ interface follows the [WebCodecs VideoDecoder](https://www.w3.org/TR/webcodecs/#videodecoder-interface) model and the [AV1 codec registration](https://www.w3.org/TR/webcodecs-av1-codec-registration/). It supports 8-bit SDR AV1 up to 4096 × 2160, including portrait orientation, monochrome, 4:2:0, 4:2:2 and 4:4:4. Use an 8-bit source throughout. The player rejects 10-bit, 12-bit, PQ and HLG streams and does no HDR tone mapping.
+
+#### Encoding for smooth playback
+
+**Zeus requires at least two tiles in every coded AV1 frame.** Use a 2×2 tile grid for HD and larger clips, especially on Raspberry Pi 5. A 2×1 or 1×2 split also works. [AV1 tiles](https://www.cambridge.org/core/journals/apsipa-transactions-on-signal-and-information-processing/article/an-overview-of-coding-tools-in-av1-the-first-video-codec-from-the-alliance-for-open-media/5972E00494363BE37E3439FAE382DB10) let workers decode different regions of a frame in parallel. To produce an 8-bit, four-tile WebM from an SDR source with FFmpeg and libaom, run
+
+```sh
+ffmpeg -i input.mp4 -map 0:v:0 -an -c:v libaom-av1 -pix_fmt yuv420p -tiles 2x2 -cpu-used 6 -crf 30 -b:v 0 -g 48 clip.webm
+```
+
+`-tiles 2x2` sets the layout in the bitstream. Changing the encoder's thread count alone does not add tiles. The example uses 4:2:0 to save memory and allows at most 48 frames between keyframes for seeking. Try `yuv422p` or `yuv444p` when fine colour detail matters.
+
+In a short 1080p test on a 2 GB Pi 5 with four decoder workers, switching from one tile to four raised decode throughput from 33.5 to 62.1 frames per second. This excludes colour conversion and display. More tiles can increase file size at similar quality and add scheduling overhead. For small clips, compare two and four tiles on the target console while the game is running.
+
+**Checking an asset.** `av1Open` checks the first random access point. The player checks every newly coded frame, including hidden reference frames, before decoding. A single tile returns `WC_TILES_REQUIRED` from the reader or reaches the decoder error callback for submitted chunks. Showing an existing reference frame requires no new tiles. The codec string alone cannot tell `wcVideoDecoderIsConfigSupported` how many tiles the encoder used. Even with `maxDecodeThreads = 1`, the file must be tiled. A picture that fits in a single AV1 superblock cannot be split.
+
+To inspect the first frame, use `ffmpeg -i clip.webm -frames:v 1 -c:v copy -bsf:v trace_headers -f null -`. For a uniformly spaced 2×2 grid, look for `tile_cols_log2` and `tile_rows_log2` both equal to 1. Both zero means the frame has one tile. Re-encode single-tile assets. Remuxing into another container preserves the original tile layout.
+
+#### Reading and decoding
+
+1. Call `av1Open("clip.webm", &reader, &config)`. The reader indexes the first AV1 video track with 64-bit `fetchRange` offsets. Keep it open while using its codec string. Check `wcVideoDecoderIsConfigSupported(&config)` for a hand-built config such as `{.codec = "av01.0.08M.08"}`. Width and height may both be zero.
+2. On the rank's main thread, create a decoder with `wcVideoDecoderCreate` and output and error callbacks. Call `wcVideoDecoderConfigure`. Each decoder and frame handle belongs to its creating rank. The SDK dispatches output, errors and coalesced dequeue notifications before animation callbacks. No callback runs on a helper thread.
+3. `av1Read` returns 1 for a borrowed chunk, 0 at EOF or a negative `WCStatus`. The next read, seek or close invalidates the data. `wcVideoDecoderDecode` copies one [low-overhead AV1 temporal unit](https://www.w3.org/TR/webcodecs-av1-codec-registration/#encodedvideochunk-data) on acceptance. Send a key chunk with a sequence header first. For raw input, use microsecond timestamps and durations, with -1 for unknown duration. On `WC_BUSY`, keep the same chunk and retry later. Use `wcVideoDecoderGetDecodeQueueSize` and `ondequeue` to pace submissions.
+4. The output callback owns one frame. Use `wcVideoFrameGetInfo` for timestamp, coded and display dimensions, orientation and colour metadata. Schedule it against the playback clock. Close it with `wcVideoFrameClose`, including skipped frames. `wcVideoFrameClone` shares picture storage. Frame handles survive a decoder reset or close.
+5. At EOF, `wcVideoDecoderFlush` completes after earlier outputs. Supply a key chunk to continue. To seek, reset the decoder, release any queued game frames, call `av1Seek(reader, timeUs, &actualUs)`, configure again and decode from the returned keyframe. Skip output before the target. Reset and close cancel pending flush callbacks with `WC_ABORTED`. A fatal asynchronous error closes the decoder before the error callback.
+
+The reader accepts single-file MP4 including movie fragments, WebM with unlaced video blocks and AV1 IVF. It builds an index of at most 1,048,576 samples and keeps one compressed packet at a time. Use an unencrypted video track starting with a keyframe. Multiple sample descriptions, complex edit lists and separate initialization and media files are outside the reader's scope. Play sound separately with Web Audio.
+
+#### Frame storage and WebGPU
+
+Use `wcVideoFrameAllocationSize` and `wcVideoFrameCopyTo` for a CPU copy into WASM. `WC_NATIVE` returns tightly packed Y, U, V planes, with Y alone for `WC_I400`. Plane offsets and strides are in bytes. Chroma dimensions round up. `WC_RGBA` returns opaque RGBA8. Matrix coefficients and range come from the stream or configuration, with BT.709 as the default matrix. Identity-matrix 4:4:4 stores G, B, R in plane order. Rotation and flip are metadata for the renderer.
+
+For display, upload straight from the handle without copying pixels through WASM. Create a single-sample 2D texture with `WGPUTextureUsage_CopyDst` and enough space at the destination mip and origin. Use RGBA8Unorm or RGBA8UnormSrgb for colour, or `wcVideoFrameCopyPlaneToTexture` with R8Unorm for an individual native plane.
+
+```c
+WGPUTexelCopyTextureInfo to = WGPU_TEXEL_COPY_TEXTURE_INFO_INIT;
+to.texture = texture;
+WCStatus result = wcVideoFrameCopyToTexture(frame, queue, &to);
+wcVideoFrameClose(frame);
+```
+
+#### CPU and memory limits
+
+The player creates a queue thread only when a game creates a decoder. Up to four native AV1 workers are available across the cartridge, including Turbo ranks. The decoder can overlap two frames. Set `config.optimizeForLatency = true` to keep only one frame in flight while retaining tile parallelism. `config.maxDecodeThreads` is a Zeus hint. Zero selects the automatic limit and 1 through 4 cap the decoder's parallelism. A stream can fall back to its queue thread when cores, workers or memory are scarce.
+
+The cartridge can hold four decoders and 256 frame handles. Each decoder accepts up to eight queued chunks. Individual chunks are limited to 64 MiB and outstanding compressed input to 128 MiB across ranks. Decoder working storage, pictures, worker stacks and temporary copies draw on the game's shared memory allowance. Release frames promptly. Retaining even one frame can keep a decoder's picture reservation alive.
 
 ## Cartridge profile
 

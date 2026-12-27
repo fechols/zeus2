@@ -654,9 +654,46 @@ impl Engine {
     /// returns (0 for those that return nothing, and for one refused).
     pub fn call(&mut self, memory: &dyn Memory, function: u32, args: &[u64]) -> u64 {
         let g = Guest(memory);
-        let value = match catch_unwind(AssertUnwindSafe(|| {
-            calls::Calls::dispatch(self, &g, function, args)
-        })) {
+        self.checked(function, |e| calls::Calls::dispatch(e, &g, function, args))
+    }
+
+    /// Native staging bytes from the video decoder. Only the destination
+    /// descriptor comes from guest memory. Use the ordinary queue error scopes.
+    pub fn upload_video(&mut self, memory: &dyn Memory, queue: u64, destination: u64,
+                        rgba: bool, width: u32, height: u32, bytes: &[u8]) -> bool {
+        self.checked(call::QUEUE_WRITE_TEXTURE, |e| {
+            if !matches!(e.object(queue)?, Object::Queue(_)) {
+                return Err("a video upload needs a queue".into());
+            }
+            e.device(queue)?;
+            let to: abi::abi32::TexelCopyTextureInfo = Guest(memory).get(destination)?;
+            let t = e.texture(to.texture)?;
+            let format = t.format().remove_srgb_suffix();
+            let expected = if rgba { wgpu::TextureFormat::Rgba8Unorm } else { wgpu::TextureFormat::R8Unorm };
+            let row = width.checked_mul(if rgba { 4 } else { 1 }).ok_or("video row too wide")?;
+            let mip = to.mip_level;
+            if format != expected || t.dimension() != wgpu::TextureDimension::D2 || t.sample_count() != 1
+                || !t.usage().contains(wgpu::TextureUsages::COPY_DST) || mip >= t.mip_level_count()
+                || width == 0 || height == 0 || row as u64 * height as u64 != bytes.len() as u64
+                || to.origin.x as u64 + width as u64 > (t.width() >> mip).max(1) as u64
+                || to.origin.y as u64 + height as u64 > (t.height() >> mip).max(1) as u64
+                || to.origin.z >= t.depth_or_array_layers() || conv::aspect(to.aspect)? != wgpu::TextureAspect::All {
+                return Err(format!("invalid video destination for {width}x{height} {expected:?}"));
+            }
+            e.queue.write_texture(
+                wgpu::TexelCopyTextureInfo {
+                    texture: &t, mip_level: mip, aspect: wgpu::TextureAspect::All,
+                    origin: wgpu::Origin3d { x: to.origin.x, y: to.origin.y, z: to.origin.z },
+                }, bytes,
+                wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(row), rows_per_image: Some(height) },
+                wgpu::Extent3d { width, height, depth_or_array_layers: 1 },
+            );
+            Ok(1)
+        }) == 1
+    }
+
+    fn checked(&mut self, function: u32, f: impl FnOnce(&mut Self) -> R<u64>) -> u64 {
+        let value = match catch_unwind(AssertUnwindSafe(|| f(self))) {
             Ok(Ok(v)) => v,
             Ok(Err(why)) => {
                 self.refuse(function, why);
