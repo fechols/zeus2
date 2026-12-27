@@ -181,6 +181,7 @@ void (*__wc_dispatch)(void);
 void (*__wa_dispatch)(void);
 extern int __web_gpu_active(void) __attribute__((weak));
 extern int __web_tasks_active(void) __attribute__((weak));
+extern int __web_tasks_runnable(void) __attribute__((weak));
 extern void webStartup(void) __attribute__((weak));
 static int starting;
 void webReady(int status) {
@@ -201,12 +202,12 @@ __attribute__((export_name("__web_pending"))) int __web_pending(void) {
     for (WebPromise p = __web_first; p; p = p->next)
         if (!p->passive || p->ready)
             return 1;
-    return (__web_tasks_active && __web_tasks_active()) || (__web_gpu_active && __web_gpu_active());
+    return (__web_tasks_runnable && __web_tasks_runnable()) || (__web_gpu_active && __web_gpu_active());
 }
 
 /* A Turbo main with no listeners or animation callbacks can retire. */
 __attribute__((export_name("__web_active"))) int __web_active(void) {
-    if (__web_first || __wc_dispatch || __wa_dispatch || __web_pending())
+    if (__web_first || __wc_dispatch || __wa_dispatch || (__web_tasks_active && __web_tasks_active()) || __web_pending())
         return 1;
     for (int i = 0; i < FRAMES; i++)
         if (frames[i].callback)

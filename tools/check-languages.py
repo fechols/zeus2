@@ -4,6 +4,7 @@ import json
 import os
 from pathlib import Path
 import shutil
+import statistics
 import subprocess
 import sys
 import tempfile
@@ -50,7 +51,7 @@ def reload_rust(cart, project, env):
     print("Rust hot reload passed", flush=True)
 
 
-def exercise(work, packaged):
+def exercise(work, packaged, build_only):
     env = os.environ.copy()
     if packaged:
         # Exercise the same SDK discovery a new user gets after unpacking.
@@ -71,18 +72,26 @@ def exercise(work, packaged):
         packed = work / f"{language}.zcart"
         run(cart, "new", "--lang", language, project, env=env)
 
-        def play():
+        def build():
             if language == "rust":
                 # A packaged Cargo game must not call clang, Python or a shell.
                 run(cart, "build", project, env=dict(env, PYTHON="missing", WASI_SDK="missing"))
             else:
                 run(shell, sdk / "build.sh", "-o", game / "main.wasm", project / entry, env=env)
             run(cart, "pack", game, "-o", packed)
+
+        def play():
+            build()
             r = run(player, packed, "--headless", "--ranks", "2", "--fixed-step", "16", "--frames", "20",
                     "--data", work / language, stdout=subprocess.PIPE)
             report = json.loads(r.stdout)
             assert report["errors"] == 0 and not report["error"], report
             return report
+
+        if build_only:
+            build()
+            print(language, "built and packed", flush=True)
+            continue
 
         report = play()
         assert report["presented"] == report["frames"] == 20, report
@@ -93,9 +102,46 @@ def exercise(work, packaged):
             results.append((report["first_image_sha256"], report["image_sha256"]))
             suffix = entry.split(".")[-1]
             shutil.copyfile(sdk / "examples" / ("checkpoint." + suffix), project / entry)
-            for count in (1, 2):
-                saved = play()["log"]
-                assert f"Run {count}" in saved and "Checkpoint committed" in saved, saved
+
+            def checkpoints():
+                delays = []
+                for count in (1, 2, 3):
+                    result = play()
+                    saved = result["log"]
+                    assert f"Run {count}" in saved and "Checkpoint committed" in saved, saved
+                    delays.append(result["elapsed_ms"] - result["ready_ms"] - result["play_ms"])
+                return statistics.median(delays)
+
+            baseline = checkpoints()
+            if language == "rust":
+                # Compare like-for-like shutdown with and without a parked listener.
+                source = project / entry
+                start = "async fn load() -> Result<()> {"
+                watch = """
+    let display = zeus::gpu::Screen::new().await?;
+    zeus::spawn_local(async move {
+        let _ = display.device.lost().await;
+        drop(display);
+    });"""
+                original = source.read_text(encoding="utf-8")
+                assert start in original
+                source.write_text(original.replace(start, start + watch), encoding="utf-8")
+                observed = checkpoints()
+                print(f"Rust shutdown median {baseline} ms, with listener {observed} ms", flush=True)
+                assert observed - baseline < 250, (baseline, observed)
+
+                # A rejected pagehide write must fail the session even if the
+                # game logs the error and returns success from its callback.
+                broken = original.replace('zeus::save("runs"', 'zeus::save("absent/runs"')
+                assert broken != original
+                source.write_text(broken, encoding="utf-8")
+                build()
+                failed = subprocess.run(
+                    [player, packed, "--headless", "--data", work / language, "--frames", "20"],
+                    cwd=root, capture_output=True, timeout=30)
+                error = json.loads(failed.stdout)
+                assert failed.returncode and "saving the game on exit failed" in error["error"], error
+                assert "Checkpoint failed" in error["log"], error
             shutil.copyfile(root / "tests/languages" / ("shared." + suffix), project / entry)
             shutil.copyfile(root / "audio/src/testdata/tone.opus", game / "tone.opus")
             if language == "rust":
@@ -116,13 +162,16 @@ def exercise(work, packaged):
                 for rank in range(report["startup"]["ranks"]):
                     assert f"Rust movie passed on rank {rank}" in report["log"], report
         print(language, "passed", flush=True)
-    assert results[0] == results[1], results
+    if not build_only:
+        assert results[0] == results[1], results
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--packaged", action="store_true",
                         help="use the installed SDK beside zeus-cart instead of staging from source")
+    parser.add_argument("--build-only", action="store_true",
+                        help="build and pack each starter on hosts without a Vulkan driver")
     args = parser.parse_args()
     with tempfile.TemporaryDirectory(dir=root / "target") as tmp:
-        exercise(Path(tmp), args.packaged)
+        exercise(Path(tmp), args.packaged, args.build_only)

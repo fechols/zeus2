@@ -272,6 +272,12 @@ pub fn spawn_local(f: impl Future<Output = ()> + 'static) {
 extern "C" fn __web_tasks_active() -> i32 {
     TASKS.with_borrow(|v| !v.is_empty() as i32)
 }
+// A parked task still owns its listeners while the game runs. During
+// shutdown only a wake-up or an outstanding host operation needs a turn.
+#[unsafe(no_mangle)]
+extern "C" fn __web_tasks_runnable() -> i32 {
+    TASKS.with_borrow(|v| v.iter().any(|task| task.signal.0.load(Ordering::Acquire)) as i32)
+}
 #[unsafe(no_mangle)]
 extern "C" fn __web_tasks() {
     let tasks = TASKS.with_borrow_mut(std::mem::take);

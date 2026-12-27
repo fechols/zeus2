@@ -37,6 +37,12 @@ async fn load() -> Result<()> {
     let lost = device.lost();
     device.destroy();
     assert_eq!(lost.await?, sys::WGPUDeviceLostReason_Destroyed);
+    // Keep a second loss listener parked while the pagehide task chains I/O.
+    let watched = adapter.device().await?;
+    zeus::spawn_local(async move {
+        let _ = watched.lost().await;
+        drop(watched);
+    });
     let original = zeus::fetch("tone.opus").await?;
     let input = original.clone();
     let audio = AudioContext::new()?;

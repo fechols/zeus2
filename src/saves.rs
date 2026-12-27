@@ -504,6 +504,36 @@ mod tests {
         }
     }
     #[test]
+    fn interruption_before_catalog_publish_keeps_the_last_checkpoint() -> Result<()> {
+        use std::io::Write;
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("slot.zst");
+        let mut store = Store::open(path.clone())?;
+        store.handle(request("write", "checkpoint", vec![1, 2, 3]))?;
+        let catalog = fs::read(&path)?;
+        let failed = store.stage(4, |file, _| {
+            file.write_all(&[4, 5])?;
+            bail!("interrupted write")
+        });
+        assert!(failed.is_err());
+        assert_eq!(fs::read_dir(path.with_extension("files"))?.count(), 1);
+
+        // The next write reached disk but shutdown interrupted publication.
+        let staged = store.stage(2, |f, _| Ok(zstd::write(f, &[6, 7])?))?;
+        let orphan = blob_path(&path, staged.id);
+        assert!(orphan.exists());
+        drop(store);
+        let mut reopened = Store::open(path.clone())?;
+        assert_eq!(fs::read(&path)?, catalog);
+        assert_eq!(reopened.handle(request("read", "checkpoint", vec![]))?, [1, 2, 3]);
+        assert!(!orphan.exists());
+        reopened.handle(request("write", "checkpoint", vec![8]))?;
+        drop(reopened);
+        assert_eq!(Store::open(path)?.handle(request("read", "checkpoint", vec![]))?, [8]);
+        Ok(())
+    }
+
+    #[test]
     fn backup_survives_player_removal_and_restart() -> anyhow::Result<()> {
         use crate::library::{Settings, copy_save};
         let local = tempfile::tempdir()?;
