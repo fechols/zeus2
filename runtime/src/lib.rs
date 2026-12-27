@@ -449,8 +449,9 @@ pub fn play(
         None
     } else {
         let mut cpu = linker.instantiate(&module, Cpu::new(&shared, 0))?;
-        ended(startup(&mut cpu, &module))?;
+        // Before its constructors run: the console sends no input until then.
         if early { ready()? }
+        ended(startup(&mut cpu, &module))?;
         ended(run(&mut cpu, &module, "main"))?;
         if module.export_type("__web_frame").is_none() { shared.finish() }
         Some(cpu)
