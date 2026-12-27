@@ -717,6 +717,12 @@ impl<T> Instance<T> {
                 TABLE_BOUNDS => bail!("table out of bounds"),
                 INVALID_CALL => bail!("invalid indirect call"),
                 BAD_SIGNATURE => bail!("indirect call type mismatch"),
+                // (Each check follows the instruction it is about, and the
+                // next one's place is what the function last noted.)
+                CANARY => bail!(
+                    "canary: compiled code changed a register that was not its own, in the instruction before offset {:#x} of the module",
+                    self.state.trace.first().map_or(0, |v| v >> 32)
+                ),
                 THROWN => bail!("uncaught WebAssembly exception"),
                 _ => Err(self
                     .state

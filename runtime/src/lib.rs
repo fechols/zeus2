@@ -289,6 +289,21 @@ impl zeus_gpu::SharedBudget for Ram {
     fn give(&self, pages: u64) { self.0.give(pages) }
 }
 
+/// Whether cartridges are compiled with Zap's register checks: what
+/// `ZEUS_ZAP_CANARY` says, in a player built with the `canary` feature
+/// and in no other.
+fn canary(asked: Option<&std::ffi::OsStr>) -> bool {
+    cfg!(feature = "canary") && asked.is_some_and(|v| v == "1")
+}
+
+#[test]
+fn only_a_development_player_takes_the_canary() {
+    assert!(!canary(None));
+    assert_eq!(canary(Some("1".as_ref())), cfg!(feature = "canary"));
+    let asked = zap::Config { canary: true, ..Default::default() };
+    assert_eq!(zap::Engine::for_cartridge(asked).is_ok(), cfg!(feature = "canary"));
+}
+
 fn compiler(available: u64, input: u64) -> Result<(zap::Config, u64)> {
     const MIB: u64 = 1 << 20;
     // Leave room for the worker, driver and generated image. Bound both
@@ -304,6 +319,8 @@ fn compiler(available: u64, input: u64) -> Result<(zap::Config, u64)> {
         rom: false,
         ..Default::default()
     };
+    // (Only a player built for development with the `canary` feature.)
+    cfg.canary = canary(std::env::var_os("ZEUS_ZAP_CANARY").as_deref());
     cfg.working_bytes = cfg.working_bytes.min((free / 2).max(16 * MIB) as usize);
     cfg.threads = cfg.threads.min(cfg.working_bytes / (16 << 20)).max(1);
     Ok((cfg, free))

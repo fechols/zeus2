@@ -322,7 +322,7 @@ fn headless(opts: Options, root: PathBuf, mut settings: library::Settings, repor
     let (mut frames, mut presented, mut samples, mut startup_ms) = (0, 0, 0, 0);
     let (mut first_image, mut picture) = (None, None);
     let digest_frame = |pixels: std::sync::Arc<Vec<u8>>| std::thread::spawn(move || hex::encode(Sha256::digest(&*pixels)));
-    let (mut timing, mut readback) = (Vec::new(), Vec::new());
+    let (mut timing, mut readback, mut game) = (Vec::new(), Vec::new(), Vec::new());
     let (mut driver, mut undeclared, mut errors, mut peak) = (None, 0, 0, 0f32);
     let mut wanted = 0;
     let mut locked = false;
@@ -421,6 +421,7 @@ fn headless(opts: Options, root: PathBuf, mut settings: library::Settings, repor
                 } else {
                     timing.push(tick.elapsed().as_micros() as u64);
                     readback.push(out.readback_us);
+                    game.push(out.render_us);
                 }
                 presented += 1;
                 picture = Some((out.width, out.height, pixels));
@@ -452,6 +453,7 @@ fn headless(opts: Options, root: PathBuf, mut settings: library::Settings, repor
     let image = final_image.map(hashed).transpose()?.or_else(|| first_image.clone());
     timing.sort_unstable();
     readback.sort_unstable();
+    game.sort_unstable();
     *report = serde_json::json!({
         "end_reason": reason, "guest_exit_status": guest_exit, "startup": startup,
         "title": title, "sha256": digest, "driver": driver,
@@ -459,6 +461,7 @@ fn headless(opts: Options, root: PathBuf, mut settings: library::Settings, repor
         "startup_ms": startup_ms, "elapsed_ms": loading.elapsed().as_millis(), "play_ms": elapsed.as_millis(),
         "ready_ms": start.map(|s| s.duration_since(loading).as_millis()), "fixed_step_ms": opts.fixed_step,
         "frame_p50_us": percentile(&timing, 50), "frame_p95_us": percentile(&timing, 95),
+        "render_p50_us": percentile(&game, 50), "render_p95_us": percentile(&game, 95),
         "display_read_p50_us": percentile(&readback, 50),
         "undeclared_pipelines": undeclared, "errors": errors,
         "first_image_sha256": first_image, "image_sha256": image,

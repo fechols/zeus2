@@ -52,6 +52,16 @@
 //! - The "never" registers belong to the caller, and no prologue saves them.
 //! - A lowering that changes rax/x9 clears `top` or ends in `store`:
 //!   `top` says which value that register still holds.
+//! - `Config::canary` checks these rules as the code runs. Between two
+//!   instructions it marks each register of waiting integer results that
+//!   holds none, copies each waiting integer and float to its frame slot,
+//!   and after the next instruction traps (`CANARY`) if a mark or a value
+//!   that still waits has changed, or if x17 is not the address `near`
+//!   says it is. It sees only the instructions that run: `ZAP_CANARY=1`
+//!   turns it on for every engine the tests make, `bench --canary` for
+//!   the kernels, and a player built with the `canary` feature compiles
+//!   a cartridge with it when `ZEUS_ZAP_CANARY=1`. It does not check the
+//!   float registers that hold no waiting value, nor the locals.
 //! - A new register for waiting results is first shown to be unused: by
 //!   reading these modules, and by disassembling a large cartridge for
 //!   the target (`cargo run -p zap --release --example bench -- --target
@@ -59,7 +69,7 @@
 use crate::Target;
 use anyhow::{Result, ensure};
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq)]
 pub(crate) enum Arg {
     Slot(u32),
     Imm(u64),
@@ -104,6 +114,9 @@ pub(crate) struct Cpu {
     pub lzcnt: bool,
     pub bmi1: bool,
     pub lse: bool,
+    /// For the test of `Config::canary`: a `nop` breaks a rule (see
+    /// `Code::spoil`).
+    pub spoil: u8,
 }
 impl Cpu {
     pub fn detect(target: Target) -> Self {
@@ -149,6 +162,12 @@ pub(crate) const UNALIGNED: u32 = 9;
 pub(crate) const TABLE_BOUNDS: u32 = 10;
 pub(crate) const INVALID_CALL: u32 = 11;
 pub(crate) const BAD_SIGNATURE: u32 = 12;
+/// With `Config::canary`: a register was not what the compiler took it
+/// to be.
+pub(crate) const CANARY: u32 = 13;
+/// What a scratch register with no waiting value holds under
+/// `Config::canary`.
+const UNUSED: u64 = 0x5a17_c0de;
 pub(crate) type Label = usize;
 /// In `Code::top`, an integer register (the number in an `Arg::Reg`)
 /// and not a slot.
@@ -157,7 +176,7 @@ pub(crate) struct Code {
     #[cfg(test)]
     pub service: Option<u32>,
     pub cpu: Cpu,
-    traps: [Option<Label>; 7],
+    traps: [Option<Label>; 8],
     pub bytes: Vec<u8>,
     pub target: Target,
     pub function: Option<u32>,
@@ -170,6 +189,11 @@ pub(crate) struct Code {
     pub functions: u32,
     pub sites: Vec<(u32, u32)>,
     first_site: usize,
+    /// Whether a call of a function known by its number is a branch to
+    /// it, and where the distance of each such branch goes once every
+    /// function has its place: the position, and the function called.
+    pub linked: bool,
+    pub calls: Vec<(u32, u32)>,
     pub locations: bool,
     labels: Vec<usize>,
     /// Where a branch's offset goes, its target, and whether the branch is
@@ -189,6 +213,10 @@ pub(crate) struct Code {
     /// instruction, each by its label and its targets' place in `cases`.
     tables: Vec<(Label, usize)>,
     cases: Vec<Label>,
+    /// Counts the calls made, of compiled code and of helpers: between
+    /// two instructions with the same count, nothing outside this code
+    /// wrote a register.
+    pub epoch: u64,
     /// On AArch64, what the accesses so far in this straight run have
     /// shown of the memory at one local.
     near: Option<Near>,
@@ -229,7 +257,7 @@ impl Code {
             #[cfg(test)]
             service: None,
             cpu: Cpu::default(),
-            traps: [None; 7],
+            traps: [None; 8],
             function: None,
             unguarded: false,
             guard_pages: false,
@@ -238,6 +266,8 @@ impl Code {
             functions: 0,
             sites: vec![],
             first_site: 0,
+            linked: false,
+            calls: vec![],
             locations: false,
             bytes: Vec::new(),
             labels: vec![],
@@ -248,6 +278,7 @@ impl Code {
             entries: vec![],
             tables: vec![],
             cases: vec![],
+            epoch: 0,
             near: None,
             via: 10,
             scaled: false,
@@ -574,7 +605,7 @@ impl Code {
         self.cond(2, 3, self.stack);
     }
     pub fn begin(&mut self) {
-        self.traps = [None; 7];
+        self.traps = [None; 8];
         self.vectors = [u32::MAX; 12];
         self.labels.clear();
         self.fixups.clear();
@@ -1121,6 +1152,7 @@ impl Code {
         }
         self.spill(true);
         self.near = None;
+        self.epoch += 1;
         self.args(slot);
         if self.arm() {
             self.ai(2, imm);
@@ -1140,10 +1172,23 @@ impl Code {
     pub fn call(&mut self, f: Option<u32>, slot: u32, fail: Label) {
         self.spill(true);
         self.near = None;
+        self.epoch += 1;
         self.args(slot);
-        // A table of immutable native addresses gives constant-size relocations,
-        // including across the ARM BL range. Indirect calls already have the checked address in x9/rax.
-        if self.arm() {
+        // A function known by its number is called by a branch, whose
+        // distance `Engine::compile` writes. Where that is off, the table
+        // of immutable native addresses gives constant-size relocations,
+        // including across the ARM BL range. Indirect calls already have
+        // the checked address in x9/rax.
+        if let (Some(i), true) = (f, self.linked) {
+            if self.arm() {
+                self.calls.push((self.bytes.len() as u32, i));
+                self.w(0x94000000) // bl
+            } else {
+                self.x(&[0xe8]); // call rel32
+                self.calls.push((self.bytes.len() as u32, i));
+                self.w(0)
+            }
+        } else if self.arm() {
             if let Some(i) = f {
                 self.w(0xf9400689);
                 self.amem(0xf9400000, 9, 9, i * 8, 3)
@@ -1168,6 +1213,99 @@ impl Code {
         // (Windows keeps rsi across a call.)
         if !self.win() {
             self.base()
+        }
+    }
+    /// Under `Config::canary`: scratch register `r` waits for no value.
+    pub fn unused(&mut self, r: u8) {
+        if self.arm() {
+            self.ai(Self::gpr(r), UNUSED)
+        } else {
+            self.xi(8 + Self::xr(r), UNUSED)
+        }
+    }
+    /// Under `Config::canary`: `r` was left `unused` and must still be.
+    /// (Nothing here writes rax/x9, which may hold a value, and x10 and
+    /// the flags belong to no instruction across another.)
+    pub fn still_unused(&mut self, r: u8) {
+        if self.arm() {
+            self.ai(10, UNUSED);
+            self.w(0xeb0a001f | (Self::gpr(r) << 5)) // cmp x<r>,x10
+        } else {
+            self.x(&[0x49, 0x81, 0xf8 | (Self::xr(r) & 7)]); // cmp r<r>,imm32
+            self.w(UNUSED as u32)
+        }
+        let l = self.trap_label(CANARY);
+        self.cond(5, 1, l)
+    }
+    /// Under `Config::canary`: the value waiting in integer register `r`
+    /// is copied to its slot `s`, which nothing reads while it waits.
+    pub fn remember(&mut self, r: u8, s: u32) {
+        let top = self.top;
+        self.save(r, s);
+        self.top = top
+    }
+    /// Under `Config::canary`: `r` must still hold what `remember` wrote
+    /// to `s`.
+    pub fn still_holds(&mut self, r: u8, s: u32) {
+        if self.arm() {
+            self.amem(0xf9400000, 10, 19, s * 16, 3);
+            self.w(0xeb0a001f | (Self::gpr(r) << 5))
+        } else {
+            self.x(&[0x4c, 0x3b]); // cmp r<r>,[rbx+s*16]
+            self.xm(Self::xr(r), 3, s * 16)
+        }
+        let l = self.trap_label(CANARY);
+        self.cond(5, 1, l)
+    }
+    /// As `remember`, for the float or vector waiting in register `r`.
+    pub fn remember_float(&mut self, r: u8, s: u32) {
+        self.vstore(r, s)
+    }
+    /// As `still_holds`, for the low half of vector register `r`.
+    pub fn still_holds_float(&mut self, r: u8, s: u32) {
+        if self.arm() {
+            self.w(0x9e66000a | ((r as u32) << 5)); // fmov x10,d<r>
+            self.amem(0xf9400000, 11, 19, s * 16, 3);
+            self.w(0xeb0b015f) // cmp x10,x11
+        } else {
+            self.x(&[0x66, 0x48, 0x0f, 0x7e, 0xc1 | ((r & 7) << 3)]); // movq rcx,xmm<r>
+            self.x(&[0x48, 0x3b]); // cmp rcx,[rbx+s*16]
+            self.xm(1, 3, s * 16)
+        }
+        let l = self.trap_label(CANARY);
+        self.cond(5, 1, l)
+    }
+    /// Under `Config::canary` on AArch64: where `near` says that x17 is
+    /// the address a local points to, it must be.
+    pub fn still_near(&mut self) {
+        if let Some(Near { reg, held: true, .. }) = self.near {
+            self.w(0x8b20410a | (reg << 16)); // add x10,x8,w<reg>,uxtw
+            self.w(0xeb0a023f); // cmp x17,x10
+            let l = self.trap_label(CANARY);
+            self.cond(5, 1, l)
+        }
+    }
+    /// For the test of the canary itself: what an instruction that broke
+    /// each rule would do.
+    pub fn spoil(&mut self, how: u8) {
+        let add = |c: &mut Self, r: u8| {
+            if c.arm() {
+                c.w(0x91000400 | (Self::gpr(r) << 5) | Self::gpr(r)) // add x<r>,x<r>,#1
+            } else {
+                c.x(&[0x49, 0xff, 0xc0 | Self::xr(r)]) // inc r<r>
+            }
+        };
+        match (how, self.arm()) {
+            // The last scratch register, which waits for nothing, and
+            // the first, where a value waits.
+            (1, _) => add(self, self.temps().end - 1),
+            (2, _) => add(self, self.temps().start),
+            // The registers of waiting floats.
+            (3, true) => (24..32).for_each(|r| self.w(0x6f00e400 | r)), // movi v<r>.2d,#0
+            (3, false) => (2..6).for_each(|r| self.x(&[0x0f, 0x57, 0xc0 | r << 3 | r])), // xorps xmm<r>,xmm<r>
+            // The address kept for a local.
+            (4, true) => self.w(0x91002231), // add x17,x17,#8
+            _ => {}
         }
     }
     pub fn catch(&mut self, l: Label) {

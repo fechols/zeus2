@@ -236,9 +236,84 @@ Chopper 2's physics `main.wasm`, 16 workers on the PC, six runs each.
 - **Relaxing the float rules** (ignoring NaNs and the sign of zero). The instructions where exact Wasm results cost anything are float `eq` and `ne`, `min` and `max` and float to integer conversions, on x64 only: 7,300 of Chopper 2's 3.1 million instructions, each a branch or a few instructions longer. Fast math is a matter for the compiler that builds the game.
 - **Arguments and results in registers.** Not done: it changes the calling convention for the host entry, indirect calls, exceptions and thread start. The call sequence, prologue and epilogue were 12% of the Pi profile before this round's changes to them, and `calls` is still 1.7 to 1.9 times native. The profile was not taken again after the changes.
 
+### Fourth round: direct calls, and a check of the register rules
+
+December 27, 2026. Working tree on top of `3914bc0`, compared with that commit. Chopper 2 at `1d6ea75`.
+
+**A call of a known function is now one branch, which makes Chopper 2's AArch64 code 5.4% smaller and the `calls` kernel 5% faster on the Pi 5. Chopper 2's physics step did not change by more than a microsecond.** The same tree adds `Config::canary`, which checks the rules of [code.rs](zap/src/code.rs) for the registers that hold waiting values while the code runs.
+
+- **Direct calls.** A call of a function known by its number was two loads from the instance's address table and an indirect branch. It is now `bl` or `call rel32`, whose distance `Engine::compile` writes once every function has its place and before the image is sealed. Indirect calls and exports still go through the table. A module whose code is too large for the branch to reach (128 MiB on AArch64, 2 GiB on x64) is compiled a second time with every call through the table; `Config::direct_calls` off does the same.
+- **`nop`** no longer writes the waiting values to the frame.
+
+#### Kernels with calls in their loops
+
+Milliseconds, the range over six runs on the Pi and four on Windows, the same build with `bench --table-calls` and without.
+
+| Kernel | Pi 5, table | Pi 5, direct | Windows, table | Windows, direct |
+| --- | ---: | ---: | ---: | ---: |
+| calls | 134.9 to 138.7 | 128.6 to 129.8 | 71.3 to 74.3 | 68.0 to 72.3 |
+| sort | 87.3 to 91.2 | 83.5 to 83.6 | 36.6 to 37.1 | 37.0 to 37.8 |
+| hash | 153.8 to 156.3 | 150.8 to 153.0 | 67.2 to 73.2 | 67.4 to 75.2 |
+| interp | 199.8 to 200.8 | 203.3 | 243.7 to 248.9 | 249.9 to 255.0 |
+
+- **`interp`** makes no call in its loop: its 2% is where the loop lands, as in the rounds before.
+- **The PC was in use** during the Windows runs, so only `calls` shows there.
+
+#### Chopper 2, fourth round
+
+The physics cartridge's three Rapier means in microseconds, players built from `3914bc0` and from this tree, interleaved.
+
+| Machine | Runs | Last commit | Now |
+| --- | ---: | --- | --- |
+| Pi 5 | 7 | 21 to 23 / 21 to 22 / 47 to 48 | 21 to 22 / 21 to 22 / 47 |
+| Windows x64 | 4 | 11 to 24 / 11 to 16 / 31 to 51 | 12 to 14 / 10 to 17 / 30 to 47 |
+
+- **The Windows figures** were taken while another build used the PC, and show no difference beyond that noise.
+- **Compile time on the Pi** went from 126 to 142 ms to 132 to 136 ms for this cartridge, about 4 ms more at the median. On the PC it is 42 to 43 ms with either kind of call.
+- **Code size**, the whole game's `main.wasm` (9,643 functions, 6,930,064 bytes of bodies):
+
+| Target | Calls through the table | Direct calls |
+| --- | ---: | ---: |
+| AArch64 | 14,290,036 bytes | 13,521,120 bytes |
+| Windows x64 | 18,121,778 bytes | 17,859,693 bytes |
+| Linux x64 | 20,020,421 bytes | 19,758,336 bytes |
+
+- **Same results.** The integration cartridge printed identical aircraft samples with both players on both machines, and the same on the Pi as on Windows. On Windows its final image and Stress's are identical too. On the Pi the final image is one of four that all three players measured (`3914bc0`'s among them) produce from run to run, so it shows nothing there.
+
+#### The canary
+
+`Config::canary` marks every scratch register that holds no waiting value, copies each waiting integer and float to its frame slot, and after the next instruction returns a trap of its own if a mark or a value that still waits has changed, or if x17 is not the address `Code::near` says it holds. A test makes `nop` break each rule in turn and requires the trap.
+
+- **What ran under it without a trap:** Zap's tests on Windows, Linux x64 and the Pi (`ZAP_CANARY=1`), the twelve kernels with native checksums on Windows, and Chopper 2's integration and physics cartridges on Windows and the Pi, with identical aircraft samples and the physics cartridge's own checks passing.
+- **What it found:** no lowering that breaks a rule. It trapped three times on its own account, and each time the check was at fault: a comparison lowered together with the `select` after it takes that instruction's operands too, and a result written straight to a local's register leaves the address kept for that local stale until the `local.set` that follows, which nothing reads in between (twice, the second time only in Chopper 2 on the Pi).
+- **Cost.** Checked code ran the kernels 6.7 times slower on Windows. Chopper 2's code is 162,708,857 bytes for Windows x64 (9.1 times) and 402,330,156 bytes for AArch64 (30 times), where it is then compiled with calls through the table.
+- **Final image under the canary.** On Windows the integration cartridge's final image differs from the normal player's and is the same from run to run; the aircraft samples are identical through 1,200 frames. The pictures differ in how much terrain detail has been built, and a frame took 25 ms against 8.5 ms. That the difference is one of timing is likely and was not shown.
+- **Limits.** It sees only the instructions that run. It does not check the float registers that hold no waiting value, nor the registers of locals.
+
+### Where a Chopper 2 frame goes on the Pi 5
+
+December 27, 2026. Player built from `3914bc0`, Chopper 2 at `1d6ea75`, the whole game in a window on the Pi's Wayland desktop for 25 seconds, `perf record` at 2,000 Hz over the last 20.
+
+**The game holds 60 Hz with its busiest thread at half a core, and half of all CPU time the player uses is code that Zap generated.** The frame interval was 16.7 ms at the median and 18.8 ms at the 95th percentile, 59.2 frames a second, with two audio underruns in the run.
+
+| Thread | Share of samples | Of which generated code | Player | libc | GPU driver |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| The four game ranks | 80.4% | 63% | 24% | 8% | 4% |
+| Audio streams | 7.0% | 0% | 81% | 19% | 0% |
+| Main thread | 6.4% | 0% | 31% | 41% | 18% |
+| GPU progress | 2.1% | 0% | 53% | 19% | 21% |
+| Everything else | 4.1% | | | | |
+| All threads | 100% | 51.1% | 30.4% | 12.3% | 4.8% |
+
+- **By rank:** 0.13, 0.50, 0.18 and 0.09 of a core, of which generated code is 85%, 50%, 71% and 90%. All threads together used 1.1 cores.
+- **Inside the generated code**, by the kind of instruction sampled: integer operations 21.6%, constants built in place 13.6%, float and vector operations 9.8%, branches 9.4%, frame slot stores 9.2% and loads 8.2%, memory loads 8.0% and stores 3.2%, the call sequence 7.3%, function entry and exit 4.2%, copies between registers 3.5%, address arithmetic 1.2%, store probes 0.6%, reloads of the memory's address 0.2%. This player still called through the table.
+- **Headless is no frame benchmark on the Pi.** 600 fixed-step frames took 13.0 to 13.5 s, bounded by the 34 ms it takes to read each picture back, and a third of all samples were libc's copy in that thread. On Windows the same run has a median frame of 6.8 to 7.1 ms.
+- **The headless report** now carries `render_p50_us` and `render_p95_us`, as the windowed one does. With ranks it times the hand-off to the presenter's rank: 4.4 to 4.5 ms on Windows, and 2 to 3 µs on the Pi, which was not looked into.
+
 ### What is still slow
 
-- **Calls (`calls` 1.9 on the Pi, 1.7 on Windows).** Arguments and results travel through the frame, and every call loads its target from the address table, which takes up to four instructions on AArch64.
+- **Calls (`calls` 1.8 on the Pi, 1.6 to 1.7 on Windows).** Arguments and results travel through the frame. The call itself is one branch since the fourth round.
+- **Constants and frame slots in real code.** In Chopper 2 on the Pi, constants built in place are 14% of the time in generated code and frame slot traffic 17% (see the whole-frame profile above).
 - **Float loops on the Pi: `nbody` 2.3, `saxpy` 2.0.** Their loops are now close to one instruction for each Wasm instruction. What remains is the host compiler's work on the whole loop: it unrolls and vectorises them, and keeps constants in registers across iterations where Zap builds them again each time.
 - **`hash` (2.2 on the Pi).** It makes no calls: its loop builds three 32-bit constants each time round, divides by a constant, and stores through addresses that are computed and not held in a local, so each store keeps its check.
 - **`vec` on x64 (1.7).** A float `select` on an integer condition goes through the integer registers, and a function with more than ten float locals keeps the rest in the frame.

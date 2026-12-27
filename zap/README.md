@@ -29,7 +29,7 @@ Create one `Engine::new(Default::default())?` and keep its worker pool alive. Ca
 
 ## Compilation and storage
 
-Functions are validated while lowering to machine instructions. The compiler reuses parser allocations, keeps frequently used locals in registers and the values between an instruction and its use in scratch registers, folds integer constants and fuses integer and float comparisons with the branch or `select` that follows. The memory's address stays in a register, and a `br_table` of four or more targets jumps through a table. It emits scalar arithmetic, SIMD and atomic data operations inline, using the host CPU's available instructions. Bulk operations, allocation, thread waits, notifications and exceptions use dedicated runtime routines. Calls use an indexed array of resolved addresses, so large AArch64 images can call across the branch range without relinking whole modules.
+Functions are validated while lowering to machine instructions. The compiler reuses parser allocations, keeps frequently used locals in registers and the values between an instruction and its use in scratch registers, folds integer constants and fuses integer and float comparisons with the branch or `select` that follows. The memory's address stays in a register, and a `br_table` of four or more targets jumps through a table. It emits scalar arithmetic, SIMD and atomic data operations inline, using the host CPU's available instructions. Bulk operations, allocation, thread waits, notifications and exceptions use dedicated runtime routines. A call of a function known by its number is a branch to it, whose distance is written once every function has its place. Indirect calls and exports use an indexed array of resolved addresses, and so does every call of a module whose code is too large for a branch to reach, which is compiled a second time for it.
 
 Workers compile independent groups of functions. One writer copies the previous group into its final memory location in Wasm order while the next group compiles. Output is deterministic across worker counts. `Config::threads` defaults to the physical core count. `working_bytes` defaults to 192 MiB and guides batching and maximum function size. It is a scheduling budget. The input, native image, module metadata, individual large code expansions and runtime memory require additional space.
 
@@ -51,6 +51,8 @@ cargo test -p zap --locked --release
 cargo clippy -p zap --locked --release --all-targets -- -D warnings
 cargo test -p zeus-runtime --locked --release
 ```
+
+The code generator keeps values in registers by rules that only its own lowerings can break ([code.rs](src/code.rs) lists them). `Config::canary` checks them while the code runs and traps where one is broken: `ZAP_CANARY=1 cargo test -p zap --release` runs every test under it, and a player built with `--features canary` (`tools/build.py --canary`, never a release) compiles a cartridge under it when `ZEUS_ZAP_CANARY=1`. Checked code is about ten times slower, and nine times larger on x64 and thirty times on AArch64, where a large module then no longer fits the reach of a direct call.
 
 To measure the generated code, `cargo run -p zap --release --example bench` builds the kernels in [bench/kernels](bench/kernels/src/lib.rs) for wasm32 and for the host, times both and compares their checksums. It needs the `wasm32-wasip1-threads` target. The [example](examples/bench.rs) lists the options for compile-only runs, other machines, native code dumps and a count of a module's instructions.
 

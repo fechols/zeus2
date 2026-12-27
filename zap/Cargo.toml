@@ -5,6 +5,10 @@ edition = "2024"
 license = "MIT"
 description = "An eager WebAssembly compiler for games on x86-64 and AArch64"
 
+[features]
+# For development: lets a player compile cartridges with `Config::canary`.
+canary = []
+
 [dependencies]
 anyhow = "1"
 num_cpus = "1"

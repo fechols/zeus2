@@ -4,6 +4,10 @@ version = "0.1.0"
 edition = "2024"
 license = "MIT"
 
+[features]
+# For development: `ZEUS_ZAP_CANARY=1` compiles cartridges with Zap's register checks.
+canary = ["zap/canary"]
+
 [dependencies]
 zap = { path = "../zap" }
 zeus-cart = { path = "../cart" }

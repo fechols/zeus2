@@ -12,6 +12,11 @@ version = "0.1.0"
 edition = "2024"
 license = "MIT"
 
+[features]
+# For development only, never in a release: `ZEUS_ZAP_CANARY=1` compiles
+# cartridges with Zap's register checks (see `zap::Config::canary`).
+canary = ["zeus-runtime/canary"]
+
 [dependencies]
 zeus-audio = { path = "audio" }
 zeus-cart = { path = "cart" }

@@ -888,3 +888,51 @@ fn feature_selection() {
         }
     }
 }
+
+/// `Config::canary` is only worth its name if it traps when a lowering
+/// writes a register that is not its own. Here `nop` is made to do so,
+/// one rule at a time.
+#[test]
+fn the_canary_finds_a_register_that_was_written() -> Result<()> {
+    let wat = r#"(module (memory 1)
+        (func (export "f") (param i32 i32 f64 f64) (result i32)
+            local.get 0
+            local.get 1
+            i32.mul
+            local.get 0
+            i32.load offset=4
+            nop
+            i32.add
+            local.get 2
+            local.get 3
+            f64.mul
+            nop
+            i32.trunc_sat_f64_s
+            i32.add
+            local.get 0
+            i32.add
+            local.get 0
+            i32.add))"#;
+    let bytes = wat::parse_str(wat)?;
+    let run = |spoil: u8, canary: bool| {
+        let mut e = Engine::new(Config { threads: 1, canary, ..Default::default() }).unwrap();
+        e.cpu.spoil = spoil;
+        let mut i = instantiate(&e, &bytes);
+        i.call::<_, u32>("f", (8u32, 5u32, 1.5f64, 4.0f64))
+    };
+    assert_eq!(run(0, true)?, 8 * 5 + 6 + 16);
+    let rules = if Target::host() == Target::Aarch64Linux { 1..=4 } else { 1..=3 };
+    for rule in rules {
+        let found = match run(rule, true) {
+            Err(e) => format!("{e:#}"),
+            Ok(n) => panic!("rule {rule}: the canary let a written register pass, with {n}"),
+        };
+        assert!(found.contains("canary"), "rule {rule}: {found}");
+        // (And without the canary nothing says so: the answer is just
+        // wrong, or by luck right.)
+        if std::env::var_os("ZAP_CANARY").is_none() {
+            assert!(run(rule, false).is_ok(), "rule {rule}");
+        }
+    }
+    Ok(())
+}

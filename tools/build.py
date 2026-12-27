@@ -125,6 +125,9 @@ def main():
     args.add_argument("--cart", action="store_true", help="build zeus-cart separately")
     args.add_argument("--out", type=Path, help="stage the executable and notices, packing the player with UPX")
     args.add_argument("--no-upx", action="store_true", help="stage an unpacked player for comparison")
+    args.add_argument("--canary", action="store_true",
+                      help="a development player, never a release: ZEUS_ZAP_CANARY=1 compiles "
+                           "cartridges with Zap's register checks")
     options = args.parse_args()
     system, opt = options.platform, options.opt
     target = TARGETS[system]
@@ -140,6 +143,11 @@ def main():
     env["CARGO_TARGET_DIR"] = str(folder.resolve())
     name = "zeus-cart" if options.cart else "zeus2"
     flags = notices.features(name)
+    if options.canary:
+        if options.cart or not (options.out and options.no_upx):
+            sys.exit("--canary builds a player, with --out and --no-upx: it is not one to give out")
+        flags = [*flags, "--features", "canary"]
+        print("A development player with Zap's register checks: not for release")
     subprocess.run(["cargo", "+" + NIGHTLY, "build", "--locked", "--release",
                     "--target", target, "-Zbuild-std=std,panic_unwind",
                     "-p", name, *flags], env=env, check=True)

@@ -91,6 +91,15 @@ pub struct Config {
     pub rom: bool,
     pub unguarded: bool,
     pub address_map: bool,
+    /// A call of a function known by its number is a branch to it. Off,
+    /// it goes by way of the table of function addresses, as every call
+    /// of a module does whose code is too large for a branch to reach.
+    pub direct_calls: bool,
+    /// For tests: check after every instruction that the registers that
+    /// hold waiting values, and the address kept for a local, are as the
+    /// compiler takes them to be, and trap if one is not. A cartridge is
+    /// compiled with it only by a player built with the `canary` feature.
+    pub canary: bool,
     /// Upper bound on compiler workers.
     pub threads: usize,
     /// Budget for in-flight compiler batches, excluding the input and native image.
@@ -110,6 +119,8 @@ impl Default for Config {
             rom: false,
             unguarded: false,
             address_map: false,
+            direct_calls: true,
+            canary: false,
             threads: num_cpus::get_physical().max(1),
             working_bytes: 192 << 20,
             stack_bytes: 16 << 20,
@@ -147,13 +158,20 @@ impl Engine {
     pub fn for_cartridge(config: Config) -> Result<Self> {
         anyhow::ensure!(
             config.target == Target::host() && config.guard_pages && !config.unguarded
-                && !config.debug && !config.rom && !config.metered && !config.address_map,
+                && !config.debug && !config.rom && !config.metered && !config.address_map
+                && (cfg!(feature = "canary") || !config.canary),
             "invalid cartridge compilation profile"
         );
-        Self::new(config)
+        Self::build(config)
     }
 
-    pub fn new(config: Config) -> Result<Self> {
+    /// For tests and tools. `ZAP_CANARY=1` in the environment turns
+    /// `Config::canary` on here, so that a whole test run is checked.
+    pub fn new(mut config: Config) -> Result<Self> {
+        config.canary |= std::env::var_os("ZAP_CANARY").is_some_and(|v| v == "1");
+        Self::build(config)
+    }
+    fn build(config: Config) -> Result<Self> {
         anyhow::ensure!(
             config.threads > 0 && config.working_bytes >= 4 << 20,
             "invalid compiler budget"

@@ -10,7 +10,9 @@
 //! no Rust toolchain pass the two files built elsewhere:
 //! `bench --wasm zap_kernels.wasm --native ./native`. `--no-native` leaves
 //! the host's build out. `--interruptible` compiles as a Turbo cartridge
-//! is compiled. `--json FILE` also writes the table. Any other argument is
+//! is compiled, `--canary` with the checks of `Config::canary`, and
+//! `--table-calls` with every call by way of the function table.
+//! `--json FILE` also writes the table. Any other argument is
 //! the name of a kernel to run, and with none all run. `--dump FILE` with
 //! one name writes that kernel's native code instead of running it, and
 //! `--target aarch64-linux` (or `x64-linux`, `x64-windows`) before it
@@ -61,6 +63,8 @@ fn main() -> Result<()> {
             "--dump" => dump = Some(path()?),
             "--no-native" => use_native = false,
             "--interruptible" => config.interruptible = true,
+            "--canary" => config.canary = true,
+            "--table-calls" => config.direct_calls = false,
             "--target" => {
                 config.target = match args.next().as_deref() {
                     Some("aarch64-linux") => zap::Target::Aarch64Linux,
@@ -249,6 +253,8 @@ fn cargo(package: &Path, target: &Path, args: &[&str]) -> Result<()> {
 
 fn compile_only(engine: &Engine, file: &Path, dump: Option<&Path>) -> Result<()> {
     let bytes = std::fs::read(file).with_context(|| format!("reading {}", file.display()))?;
+    // (A module in the text format is taken too.)
+    let bytes = wat::parse_bytes(&bytes)?.into_owned();
     if let Some(out) = dump {
         let module = engine.compile(&bytes)?;
         return std::fs::write(out, module.native_code()).with_context(|| format!("writing {}", out.display()));

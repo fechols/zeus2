@@ -1585,3 +1585,66 @@ fn globals_results_and_memory_after_calls() -> Result<()> {
     assert_eq!(i.call::<_, i32>("thrown", 2 * 65536 + 8)?, 0x0a0b_0c0d + 43 + 3);
     Ok(())
 }
+
+/// A call of a function known by its number is a branch whose distance
+/// is written once every function has its place: forward and back, into
+/// another batch of the compiler, to itself, to an import, and across a
+/// thrown exception. With `direct_calls` off the same calls go by way of
+/// the function table, and give the same.
+#[test]
+fn calls_by_a_branch_and_by_the_table_give_the_same() -> Result<()> {
+    // (More functions than one batch holds.)
+    let count = 6000;
+    let mut text = String::from(
+        r#"(module (import "env" "twice" (func $twice (param i64) (result i64))) (tag $t (param i64))
+        (func (export "chain") (param i64) (result i64) (call $f0 (local.get 0)))
+        (func $fib (export "fib") (param i64) (result i64)
+            (if (result i64) (i64.lt_u (local.get 0) (i64.const 2)) (then (local.get 0))
+                (else (i64.add (call $fib (i64.sub (local.get 0) (i64.const 1))) (call $fib (i64.sub (local.get 0) (i64.const 2)))))))
+        (func $throws (param i64) (throw $t (i64.add (local.get 0) (i64.const 1))))
+        (func (export "caught") (param i64) (result i64)
+            (block $h (result i64) (try_table (catch $t $h) (call $throws (local.get 0))) (i64.const 0)))
+        (func (export "host") (param i64) (result i64) (i64.add (call $twice (local.get 0)) (call $last (i64.const 1))))
+"#,
+    );
+    for i in 0..count {
+        // Each calls the one after it, and every third also one far back.
+        let next = if i + 1 < count { format!("(call $f{} (i64.add (local.get 0) (i64.const {i})))", i + 1) } else { "(local.get 0)".into() };
+        let back = if i % 3 == 2 { format!("(i64.xor (call $leaf{} (local.get 0)))", i / 3) } else { String::new() };
+        text += &format!("(func $f{i} (param i64) (result i64) {next} {back})\n");
+        if i % 3 == 0 {
+            text += &format!("(func $leaf{} (param i64) (result i64) (i64.rotl (local.get 0) (i64.const {})))\n", i / 3, i % 61);
+        }
+    }
+    text += "(func $last (param i64) (result i64) (i64.mul (local.get 0) (i64.const 7))))";
+    let wasm = wat::parse_str(&text)?;
+    let mut results = vec![];
+    for direct_calls in [true, false] {
+        let engine = Engine::new(Config { threads: 2, direct_calls, ..Default::default() })?;
+        let mut l = Linker::new();
+        l.func_wrap("env", "twice", |_, (n,): (u64,)| Ok(n * 2));
+        let mut i = l.instantiate(&engine.compile(&wasm)?, ())?;
+        results.push((
+            i.call::<_, u64>("chain", 5u64)?,
+            i.call::<_, u64>("fib", 20u64)?,
+            i.call::<_, u64>("caught", 41u64)?,
+            i.call::<_, u64>("host", 100u64)?,
+        ));
+    }
+    assert_eq!(results[0], results[1]);
+    assert_eq!(results[0].1, 6765);
+    assert_eq!(results[0].2, 42);
+    assert_eq!(results[0].3, 207);
+    // The chain, by hand.
+    let (mut given, mut folded) = (5u64, 0u64);
+    for i in 0..count as u64 {
+        if i % 3 == 2 {
+            folded ^= given.rotate_left((i / 3 * 3 % 61) as u32)
+        }
+        if i + 1 < count as u64 {
+            given = given.wrapping_add(i)
+        }
+    }
+    assert_eq!(results[0].0, given ^ folded);
+    Ok(())
+}

@@ -14,6 +14,20 @@ pub(crate) struct Batch {
     pub starts: Vec<u32>,
     pub sites: Vec<(u32, u32)>,
     pub lines: Vec<(u32, u32)>,
+    /// See `Code::calls`.
+    pub calls: Vec<(u32, u32)>,
+}
+
+/// What `Translator::watch` left in the registers for its next look.
+struct Watched {
+    /// `Code::epoch` then.
+    epoch: u64,
+    /// The scratch registers that hold the mark of an unused one.
+    unused: u32,
+    /// The integer and the float registers whose waiting values were
+    /// copied to their slots, each with its slot.
+    held: Vec<(u8, u32)>,
+    floats: Vec<(u8, u32)>,
 }
 
 #[derive(Copy, Clone)]
@@ -42,6 +56,13 @@ struct Translator<'a> {
     /// frame: a float result for it is made in a register that it can
     /// wait in, and not in the scratch one.
     tee: bool,
+    /// Under `Config::canary`, what the code before the instruction at
+    /// hand left behind.
+    canary: Option<Watched>,
+    /// The lowest slot that an operand was taken from since `watch`: an
+    /// instruction that is lowered together with the next ones takes
+    /// theirs too.
+    low: u32,
     validation: FuncValidatorAllocations,
     reader: OperatorsReaderAllocations,
 }
@@ -62,6 +83,7 @@ impl Batch {
             bytes: c.bytes,
             sites: vec![],
             lines: vec![],
+            calls: vec![],
             starts,
         })
     }
@@ -75,10 +97,13 @@ impl Batch {
             pending: vec![],
             vector_locals: vec![],
             tee: false,
+            canary: None,
+            low: u32::MAX,
             validation: Default::default(),
             reader: Default::default(),
         };
         t.c.cpu = cpu;
+        t.c.linked = config.direct_calls;
         let mut starts = Vec::with_capacity(jobs.len());
         t.c.bytes
             .reserve(jobs.iter().map(|j| j.1.as_bytes().len() * 5).sum());
@@ -95,14 +120,15 @@ impl Batch {
                     ty: f.ty,
                     features: f.features,
                 };
-                (again, b.clone(), t.c.sites.len(), t.lines.len())
+                (again, b.clone(), t.c.sites.len(), t.lines.len(), t.c.calls.len())
             });
             let mut done = t.function(f, b);
             // A conditional branch reaches a megabyte forward. In a
             // function where one would have to go further, each is
             // written as a branch over an unconditional one.
-            if let (true, Some((f, b, sites, lines))) = (done.is_err() && t.c.far, again) {
+            if let (true, Some((f, b, sites, lines, calls))) = (done.is_err() && t.c.far, again) {
                 t.c.bytes.truncate(start);
+                t.c.calls.truncate(calls);
                 t.c.sites.truncate(sites);
                 t.lines.truncate(lines);
                 t.blocks.clear();
@@ -117,6 +143,7 @@ impl Batch {
             bytes: t.c.bytes,
             sites: t.c.sites,
             lines: t.lines,
+            calls: t.c.calls,
             starts,
         })
     }
@@ -233,6 +260,77 @@ impl Translator<'_> {
         }
         self.c.temps().find(|r| used >> r & 1 == 0)
     }
+    /// Under `Config::canary`, between two instructions: what the last one
+    /// left in the registers that hold waiting values must be what was
+    /// there before it, wherever it did not put a result; then the
+    /// registers are marked and copied for the next one. `joined` is
+    /// whether code may arrive here from elsewhere, and `floor` the
+    /// first slot that the last instruction took an operand from: a
+    /// value at or above it is not the one that waited there before.
+    /// `set` is whether the instruction at hand sets a local, by itself
+    /// or as the `select` that was lowered with the comparison before it:
+    /// the last one may then have put its result in that local's register
+    /// already, and until this one has dropped the address kept for the
+    /// local, that address is the old one, which nothing reads.
+    fn watch(&mut self, joined: bool, floor: u32, set: bool) {
+        // (Each look is through all that waits: not through a run of
+        // thousands of operands, which no register holds anyway.)
+        let floor = floor.min(std::mem::replace(&mut self.low, u32::MAX));
+        if self.pending.len() > 64 {
+            self.canary = None;
+            return;
+        }
+        let arm = self.c.target == Target::Aarch64Linux;
+        let floats = if arm { 24..32u8 } else { 2..6 };
+        let temps = self.c.temps();
+        let waits = |p: &[(u32, Arg)], r: u8, s: u32| p.iter().any(|&(i, a)| i == s && a == Arg::Reg(r));
+        let used = self.pending.iter().fold(0u32, |m, &(_, a)| match a {
+            Arg::Reg(r) if temps.contains(&r) => m | 1 << r,
+            _ => m,
+        });
+        let before = self.canary.take().filter(|c| !joined && c.epoch == self.c.epoch);
+        let (mut marked, mut held, mut fheld) = (0u32, vec![], vec![]);
+        if let Some(Watched { unused: was, held: ints, floats: fps, .. }) = before {
+            for r in temps.clone().filter(|r| was >> r & 1 != 0 && used >> r & 1 == 0) {
+                self.c.still_unused(r);
+                marked |= 1 << r
+            }
+            for (r, s) in ints {
+                if s < floor && waits(&self.pending, r, s) {
+                    self.c.still_holds(r, s);
+                    held.push((r, s))
+                }
+            }
+            for (r, s) in fps {
+                if s < floor && self.pending.iter().any(|&(i, a)| i == s && a == Arg::Fp(r)) {
+                    self.c.still_holds_float(r, s);
+                    fheld.push((r, s))
+                }
+            }
+            if arm && !set {
+                self.c.still_near()
+            }
+        }
+        let checked = marked;
+        for r in temps.clone().filter(|r| (used | checked) >> r & 1 == 0) {
+            self.c.unused(r);
+            marked |= 1 << r
+        }
+        for p in 0..self.pending.len() {
+            match self.pending[p] {
+                (s, Arg::Reg(r)) if temps.contains(&r) && !held.contains(&(r, s)) => {
+                    self.c.remember(r, s);
+                    held.push((r, s))
+                }
+                (s, Arg::Fp(r)) if floats.contains(&r) && !fheld.contains(&(r, s)) => {
+                    self.c.remember_float(r, s);
+                    fheld.push((r, s))
+                }
+                _ => {}
+            }
+        }
+        self.canary = Some(Watched { epoch: self.c.epoch, unused: marked, held, floats: fheld })
+    }
     /// After an instruction that was offered `dest` for its result.
     fn kept(&mut self, slot: u32, dest: Option<u8>) {
         if self.c.placed()
@@ -258,6 +356,7 @@ impl Translator<'_> {
         }
     }
     fn operand(&mut self, slot: u32, top: bool) -> Arg {
+        self.low = self.low.min(slot);
         if let Some(&(i, v)) = self.pending.last()
             && i == slot
         {
@@ -508,7 +607,7 @@ impl Translator<'_> {
         let room = crate::intake::native(data.len());
         self.c.begin();
         self.c.function = Some(index);
-        self.c.locations = self.config.address_map;
+        self.c.locations = self.config.address_map || self.config.canary;
         // A concurrent unmap can revoke an explicitly checked memory32
         // load before the native instruction. Register its trap site too.
         self.c.sparse = self.config.sparse || self.config.rom;
@@ -572,6 +671,10 @@ impl Translator<'_> {
         let mut picked = false;
         let mut shifted = None;
         let mut canonical = 0;
+        // (Under `Config::canary`: the last instruction bound a label or
+        // branched, so what the registers held before it says nothing.)
+        let (mut joined, mut floor) = (true, 0);
+        self.canary = None;
         while !ops.eof() {
             let (op, pos) = ops.read_with_offset()?;
             let before = locals + v.operand_stack_height();
@@ -594,6 +697,11 @@ impl Translator<'_> {
                 ),
                 _ => {}
             }
+            // (For `watch`: the lowest slot that the instruction reads.)
+            let taken = match op.operator_arity(&v) {
+                Some((takes, _)) if self.config.canary => before.saturating_sub(takes),
+                _ => 0,
+            };
             v.op(pos, &op)?;
             if matches!(op, Block { .. } | Loop { .. } | If { .. } | TryTable { .. }) {
                 // (The function's own frame is one of them.)
@@ -636,6 +744,17 @@ impl Translator<'_> {
                     MemoryAtomicWait64 { .. } => Some(ATOMIC + 2),
                     _ => None,
                 };
+            }
+            if self.config.canary {
+                // (So that the trap can say where.)
+                self.c.site(pos as u32);
+                self.watch(joined, floor, matches!(bytes, [0x21 | 0x22, ..] | [0x1b, 0x21 | 0x22, ..]));
+                floor = taken;
+                joined = matches!(
+                    op,
+                    Block { .. } | Loop { .. } | If { .. } | Else | End | TryTable { .. } | Br { .. } | BrIf { .. }
+                        | BrTable { .. } | Return | Unreachable | Throw { .. } | ThrowRef
+                );
             }
             if self.config.address_map {
                 self.lines.push((self.c.bytes.len() as u32, pos as u32));
@@ -1244,6 +1363,11 @@ impl Translator<'_> {
             {
                 last.0 = 0;
                 placed = true
+            }
+            // (Nothing, and nothing that waits is written to the frame.)
+            if matches!(op, Nop) {
+                self.c.spoil(self.c.cpu.spoil);
+                continue;
             }
             self.settle(!matches!(op, Call { .. } | End | Br { .. } | Return));
             match op {

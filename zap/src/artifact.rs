@@ -5,7 +5,7 @@ use crate::{
     meta::Meta,
     reservation::{Reservation, Sealed},
 };
-use anyhow::{Result, ensure};
+use anyhow::{Context, Result, ensure};
 use rayon::prelude::*;
 use std::{sync::Arc, time::Instant};
 use wasmparser::{
@@ -163,7 +163,18 @@ struct Sink {
     offsets: Vec<u32>,
     sites: Vec<(u32, u32)>,
     lines: Vec<(u32, u32)>,
+    calls: Vec<(u32, u32)>,
 }
+/// A function is further from a call of it than a branch reaches: the
+/// module is compiled once more, with its calls by way of the table.
+#[derive(Debug)]
+struct Unreached;
+impl std::fmt::Display for Unreached {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("a call does not reach its function")
+    }
+}
+impl std::error::Error for Unreached {}
 impl Sink {
     fn append(&mut self, bytes: &[u8]) -> Result<()> {
         let end = self.len + bytes.len();
@@ -195,7 +206,35 @@ impl Sink {
         );
         self.lines
             .extend(b.lines.into_iter().map(|(a, w)| (base + a, w)));
+        self.calls
+            .extend(b.calls.into_iter().map(|(at, f)| (base + at, f)));
         self.offsets.extend(b.starts.into_iter().map(|v| v + base));
+        Ok(())
+    }
+    /// Every function has its place: each call by a branch gets its
+    /// distance.
+    fn link(&mut self, arm: bool) -> Result<()> {
+        for &(at, callee) in &self.calls {
+            let to = *self.offsets.get(callee as usize).context("a call of no function")? as i64;
+            let word = if arm {
+                let distance = to - at as i64;
+                if !(-(1 << 27)..1 << 27).contains(&distance) {
+                    return Err(Unreached.into());
+                }
+                0x94000000 | ((distance >> 2) as u32 & 0x03ff_ffff)
+            } else {
+                match i32::try_from(to - (at as i64 + 4)) {
+                    Ok(distance) => distance as u32,
+                    Err(_) => return Err(Unreached.into()),
+                }
+            };
+            ensure!(at as usize + 4 <= self.len, "a call outside the code");
+            // SAFETY: the writer has exclusive access to the image, which
+            // is committed and writable up to `len` until it is sealed.
+            unsafe {
+                std::ptr::copy_nonoverlapping(word.to_le_bytes().as_ptr(), self.code.as_ptr().add(at as usize), 4)
+            }
+        }
         Ok(())
     }
 }
@@ -212,6 +251,20 @@ impl Engine {
         wasm: &[u8],
         mut progress: impl FnMut(&CompileStats) -> bool,
     ) -> Result<Module> {
+        match self.assemble(wasm, &mut progress, &self.config) {
+            Err(e) if e.is::<Unreached>() => {
+                let config = crate::Config { direct_calls: false, ..self.config.clone() };
+                self.assemble(wasm, &mut progress, &config)
+            }
+            built => built,
+        }
+    }
+    fn assemble(
+        &self,
+        wasm: &[u8],
+        progress: &mut dyn FnMut(&CompileStats) -> bool,
+        config: &crate::Config,
+    ) -> Result<Module> {
         let start = Instant::now();
         let mut stats = CompileStats {
             wasm_bytes: wasm.len() as u64,
@@ -223,6 +276,7 @@ impl Engine {
             offsets: vec![],
             sites: vec![],
             lines: vec![],
+            calls: vec![],
         };
         let mut meta = Meta::default();
         crate::intake::module(wasm)?;
@@ -299,7 +353,7 @@ impl Engine {
                         || {
                             std::mem::take(&mut chunks)
                                 .into_par_iter()
-                                .map(|jobs| Batch::compile(jobs, &meta, &self.config, self.cpu))
+                                .map(|jobs| Batch::compile(jobs, &meta, config, self.cpu))
                                 .collect::<Result<Vec<_>>>()
                         },
                     )
@@ -320,6 +374,7 @@ impl Engine {
             sink.offsets.len() == meta.functions.len(),
             "missing compiled functions"
         );
+        sink.link(self.config.target == Target::Aarch64Linux)?;
         let signatures = if meta.tables.is_empty() {
             vec![]
         } else {
@@ -340,6 +395,7 @@ impl Engine {
             offsets,
             sites,
             lines,
+            calls: _,
         } = sink;
         ensure!(
             sites
