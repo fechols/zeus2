@@ -33,6 +33,12 @@ def indexed():
     return entries
 
 
+def anonymous(info):
+    info.uid = info.gid = 0
+    info.uname = info.gname = ""
+    return info
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--out", type=Path, required=True, help="path to zeus2-source.tar.gz")
@@ -58,6 +64,7 @@ def main():
                 source = ROOT / path
                 info = tar.gettarinfo(str(source), "zeus2/" + path)
                 info.mode = mode
+                anonymous(info)
                 if info.issym():
                     tar.addfile(info)
                 elif path == ".cargo/config.toml":
@@ -67,12 +74,12 @@ def main():
                 else:
                     with source.open("rb") as f:
                         tar.addfile(info, f)
-            tar.add(deps, "zeus2/crates")
+            tar.add(deps, "zeus2/crates", filter=anonymous)
             # -Zbuild-std also resolves the toolchain's own lock file.
             # Its cfg-if, libc, etc. may differ from this workspace's.
             for package in sorted(std_deps.iterdir()):
                 if package.is_dir() and not (deps / package.name).exists():
-                    tar.add(package, "zeus2/crates/" + package.name)
+                    tar.add(package, "zeus2/crates/" + package.name, filter=anonymous)
         archive.replace(dest)
     print(f"{dest} ({dest.stat().st_size:,} bytes)")
 

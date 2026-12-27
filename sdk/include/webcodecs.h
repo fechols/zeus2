@@ -30,6 +30,9 @@ typedef struct {
     /* Optional CICP defaults. Zero means unspecified, matrix is encoded
        as its CICP value plus one to distinguish GBR (identity) from absence. */
     uint8_t primaries, transfer, matrixPlusOne, range; /* 1 limited, 2 full */
+    /* Primaries, transfer and matrix apply where the stream leaves them
+       unspecified. A nonzero range replaces the stream's. The range digit
+       of a long codec string is checked and otherwise ignored. */
     uint8_t maxDecodeThreads; /* Zeus hint, 0 automatic or 1 through 4 */
 } WCVideoDecoderConfig;
 

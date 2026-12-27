@@ -273,7 +273,7 @@ impl Queue {
 
     fn run(&self) {
         let limit = std::thread::available_parallelism().map_or(1, usize::from);
-        let mut codec = None;
+        let mut codec: Option<Stream> = None;
         let mut headers = av1::Inspector::default();
         let mut cfg = Config::default();
         loop {
@@ -301,12 +301,18 @@ impl Queue {
                     }
                     Job::Flush | Job::Configure(_) => {
                         headers = av1::Inspector::default();
-                        if let Some(mut old) = codec.take() {
-                            Stream::drain(&mut old, &output)?
-                        }
                         if let Job::Configure(c) = job {
+                            if let Some(mut old) = codec.take() {
+                                old.drain(&output)?
+                            }
                             cfg = c
                         } else {
+                            // Keep the stream, its workers and its picture
+                            // reservation for the key chunk that follows.
+                            if let Some(stream) = codec.as_mut() {
+                                stream.drain(&output)?;
+                                stream.decoder.reset();
+                            }
                             output(Event::Flushed)?
                         }
                     }
@@ -356,6 +362,15 @@ impl Queue {
                 return;
             }
         }
+    }
+}
+
+/// Frames the game still holds count against the picture reservation.
+fn native(e: &rav1d_safe::Error) -> Error {
+    match e {
+        rav1d_safe::Error::OutOfMemory => Quota,
+        rav1d_safe::Error::Other(why) if why == "native picture storage limit exceeded" => Quota,
+        _ => Encoding,
     }
 }
 
@@ -414,7 +429,7 @@ impl Stream {
             match self
                 .decoder
                 .send_packet(&mut packet)
-                .map_err(|_| Encoding)?
+                .map_err(|e| native(e.error()))?
             {
                 SendStatus::Accepted => break,
                 SendStatus::ReceivePending => {
@@ -435,7 +450,7 @@ impl Stream {
     }
     fn receive(&mut self, output: &impl Fn(Event) -> R<()>, once: bool) -> R<bool> {
         loop {
-            let f = match self.decoder.receive().map_err(|_| Encoding)? {
+            let f = match self.decoder.receive().map_err(|e| native(e.error()))? {
                 ReceiveStatus::Frame(f) => f,
                 ReceiveStatus::NeedInput => return Ok(false),
                 ReceiveStatus::EndOfStream => return Ok(true),

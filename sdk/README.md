@@ -187,7 +187,7 @@ wcVideoFrameClose(frame);
 
 The player creates a queue thread only when a game creates a decoder. Up to four native AV1 workers are available across the cartridge, including Turbo ranks. The decoder can overlap two frames. Set `config.optimizeForLatency = true` to keep only one frame in flight while retaining tile parallelism. `config.maxDecodeThreads` is a Zeus hint. Zero selects the automatic limit and 1 through 4 cap the decoder's parallelism. A stream can fall back to its queue thread when cores, workers or memory are scarce.
 
-The cartridge can hold four decoders and 256 frame handles. Each decoder accepts up to eight queued chunks. Individual chunks are limited to 64 MiB and outstanding compressed input to 128 MiB across ranks. Decoder working storage, pictures, worker stacks and temporary copies draw on the game's shared memory allowance. Release frames promptly. Retaining even one frame can keep a decoder's picture reservation alive.
+The cartridge can hold four decoders and 256 frame handles. Each decoder accepts up to eight queued chunks. Individual chunks are limited to 64 MiB and outstanding compressed input to 128 MiB across ranks. Decoder working storage, pictures, worker stacks and temporary copies draw on the game's shared memory allowance. Release frames promptly. Retaining even one frame can keep a decoder's picture reservation alive. Frames a game holds also draw on that reservation, which covers about 20 full 4:4:4 pictures including references and queued output. A decoder that runs out reports `WC_QUOTA_EXCEEDED` through its error callback.
 
 ## Cartridge profile
 

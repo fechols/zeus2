@@ -6,9 +6,17 @@
 
 extern WCStatus __wc_probe(const void *, size_t, uint32_t info[6]);
 
-/* All offsets are absolute, all ends exclusive. The small cache makes a
-   sample table sequential I/O. Skip media payloads when indexing a movie. */
-enum { MAX_SAMPLES = 1 << 20, MAX_UNIT = 64 << 20, MAX_PRIVATE = 1 << 16 };
+/* All offsets are absolute, all ends exclusive. One cache window per MP4
+   sample table read in step makes each of them sequential I/O. Skip media
+   payloads when indexing a movie. */
+enum { MAX_SAMPLES = 1 << 20, MAX_UNIT = 64 << 20, MAX_PRIVATE = 1 << 16,
+       WINDOWS = 6, WINDOW = 16384 };
+typedef struct {
+    uint64_t start;
+    size_t buffered;
+    uint32_t used;
+    uint8_t data[WINDOW];
+} Window;
 typedef struct {
     uint64_t offset;
     int64_t pts, duration;
@@ -17,9 +25,9 @@ typedef struct {
 } Sample;
 struct AV1Reader {
     char *url;
-    uint64_t length, start;
-    size_t buffered;
-    uint8_t cache[16384];
+    uint64_t length;
+    Window cache[WINDOWS];
+    uint32_t clock;
     Sample *samples;
     size_t count, next, capacity;
     uint8_t *packet, *extra;
@@ -37,15 +45,23 @@ static bool fail(Reader *r, WCStatus error) {
 }
 static bool copy(Reader *r, uint64_t pos, void *dst, size_t n) {
     if (pos > r->length || n > r->length - pos) return fail(r, WC_DATA_ERROR);
-    if (n > sizeof r->cache)
+    if (n > WINDOW)
         return fetchRange(r->url, pos, dst, n) == n || fail(r, WC_DATA_ERROR);
-    if (pos < r->start || pos + n > r->start + r->buffered) {
-        int64_t got = fetchRange(r->url, pos, r->cache, sizeof r->cache);
-        if (got < (int64_t)n) return fail(r, WC_DATA_ERROR);
-        r->start = pos;
-        r->buffered = (size_t)got;
+    Window *w = NULL, *oldest = r->cache;
+    for (Window *c = r->cache; c < r->cache + WINDOWS; c++) {
+        if (pos >= c->start && pos + n <= c->start + c->buffered) w = c;
+        if (c->used < oldest->used) oldest = c;
     }
-    memcpy(dst, r->cache + (size_t)(pos - r->start), n);
+    if (!w) {
+        w = oldest;
+        w->buffered = 0;
+        int64_t got = fetchRange(r->url, pos, w->data, WINDOW);
+        if (got < (int64_t)n) return fail(r, WC_DATA_ERROR);
+        w->start = pos;
+        w->buffered = (size_t)got;
+    }
+    w->used = ++r->clock;
+    memcpy(dst, w->data + (size_t)(pos - w->start), n);
     return true;
 }
 static bool skip(Reader *r, Span *s, uint64_t n) {

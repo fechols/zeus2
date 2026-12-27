@@ -152,7 +152,8 @@ fn rgba(y: u8, u: u8, v: u8, matrix: u8, full: bool) -> [u8; 4] {
     let channel = |x: i32| ((y + x + 8192) >> 14).clamp(0, 255) as u8;
     if matrix == 8 {
         // YCgCo
-        let c = if full { 16384 } else { 19077 };
+        // Limited chroma spans 224 codes, luma 219.
+        let c = if full { 16384 } else { 18651 };
         return [
             channel(c * (v - u)),
             channel(c * u),
@@ -175,4 +176,5 @@ fn color_vectors() {
     assert_eq!(rgba(81, 90, 240, 6, false), [254, 0, 0, 255]);
     assert_eq!(rgba(128, 128, 128, 1, true), [128, 128, 128, 255]);
     assert_eq!(rgba(32, 80, 160, 0, true), [160, 32, 80, 255]);
+    assert_eq!(rgba(126, 128, 240, 8, false), [255, 128, 1, 255]);
 }

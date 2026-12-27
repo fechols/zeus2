@@ -79,11 +79,10 @@ impl Config {
             cfg.primaries = decimal(parts.next().ok_or(Invalid)?, 2)? as u8;
             cfg.transfer = decimal(parts.next().ok_or(Invalid)?, 2)? as u8;
             cfg.matrix = Some(decimal(parts.next().ok_or(Invalid)?, 2)? as u8);
-            cfg.full = Some(match parts.next() {
-                Some("0") => false,
-                Some("1") => true,
-                _ => return Err(Invalid),
-            });
+            // The stream always codes its range, so the suffix is only checked.
+            if !matches!(parts.next(), Some("0" | "1")) {
+                return Err(Invalid);
+            }
             if parts.next().is_some() {
                 return Err(Invalid);
             }
