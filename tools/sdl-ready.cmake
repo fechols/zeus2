@@ -19,10 +19,30 @@ function(zeus_sdl_ready)
     string(REPLACE "rendererData->swapchain, UINT64_MAX," "rendererData->swapchain, timeout," before "${before}")
     string(REPLACE "SET_ERROR_CODE(\"vkAcquireNextImageKHR()\", result);"
         "if (result != VK_TIMEOUT && result != VK_NOT_READY) { SET_ERROR_CODE(\"vkAcquireNextImageKHR()\", result); }" before "${before}")
+    # The first swapchain can precede SDL_SetRenderVSync. Require FIFO at
+    # creation, including every recreation after a resize or mode change.
+    string(FIND "${before}" "    VkPresentModeKHR presentMode = VK_PRESENT_MODE_FIFO_KHR;" mode)
+    string(FIND "${before}" "    VkCompositeAlphaFlagsKHR compositeAlphaFlag = 0;" alpha)
+    if(mode LESS 0 OR alpha LESS mode OR NOT before MATCHES "swapchainCreateInfo.presentMode = presentMode")
+        message(FATAL_ERROR "Review Vulkan FIFO selection for this version of SDL")
+    endif()
+    string(SUBSTRING "${before}" 0 ${mode} prefix)
+    string(SUBSTRING "${before}" ${alpha} -1 suffix)
+    set(before "${prefix}    const VkPresentModeKHR presentMode = VK_PRESENT_MODE_FIFO_KHR;\n${suffix}")
     set(poll [=[
         rendererData->pendingAcquisition = true;
     }
     return true;
+}
+
+// Only used after the last present. Do not acquire another image on exit,
+// since a minimized window can stay undrawable indefinitely.
+bool Zeus_SDLFinishCaptures(SDL_Renderer *renderer);
+bool Zeus_SDLFinishCaptures(SDL_Renderer *renderer)
+{
+    if (renderer->RenderPresent != VULKAN_RenderPresent) return false;
+    VULKAN_RenderData *d = (VULKAN_RenderData *)renderer->internal;
+    return d->device && vkQueueWaitIdle(d->graphicsQueue) == VK_SUCCESS;
 }
 
 // Zeus 2 extension. 1 = ready, 0 = still waiting, -1 = device error.
@@ -95,7 +115,7 @@ ${record}${barrier}
 bool Zeus_SDLCollect(SDL_Renderer *renderer, void *ticket, unsigned char *rgba)
 {
     ZeusCapture *shot = ticket;
-    bool ok = SDL_ConvertPixels(shot->w, shot->h, shot->format, shot->buffer.mappedBufferPtr,
+    bool ok = rgba && SDL_ConvertPixels(shot->w, shot->h, shot->format, shot->buffer.mappedBufferPtr,
         shot->pitch, SDL_PIXELFORMAT_RGBA32, rgba, shot->w * 4);
     VULKAN_DestroyBuffer((VULKAN_RenderData *)renderer->internal, &shot->buffer);
     SDL_free(shot);

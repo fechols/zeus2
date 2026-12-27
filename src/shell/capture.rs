@@ -7,6 +7,7 @@ use sdl3_sys::{rect::SDL_Rect, render::SDL_Renderer};
 use std::{ffi::c_void, path::PathBuf};
 
 unsafe extern "C" {
+    fn Zeus_SDLFinishCaptures(renderer: *mut SDL_Renderer) -> bool;
     fn Zeus_SDLCapture(renderer: *mut SDL_Renderer, area: *const SDL_Rect) -> *mut c_void;
     fn Zeus_SDLCollect(renderer: *mut SDL_Renderer, ticket: *mut c_void, bytes: *mut u8) -> bool;
 }
@@ -19,10 +20,7 @@ pub struct Captures {
     writing: usize,
 }
 impl Captures {
-    pub fn new(ui: &Ui) -> Result<Self> {
-        // SAFETY: the canvas owns the renderer for the whole session.
-        let vulkan =
-            unsafe { std::ffi::CStr::from_ptr(sdl3_sys::render::SDL_GetRendererName(ui.canvas.raw())) == c"vulkan" };
+    pub fn new(vulkan: bool) -> Result<Self> {
         let (writer, jobs) = crossbeam_channel::bounded::<(PathBuf, Image)>(4);
         let (done, results) = crossbeam_channel::unbounded();
         std::thread::Builder::new().name("screenshots".into()).spawn(move || {
@@ -60,6 +58,7 @@ impl Captures {
             self.pending.push((path, ticket, w, h));
             Ok(())
         } else {
+            // Only the menu and SDL's windowless software tests can get here.
             let surface = ui.canvas.read_pixels(None)?.convert_format(PixelFormat::RGBA32)?;
             let (w, pitch) = (surface.width(), surface.pitch() as usize);
             let data = surface.with_lock(|p| {
@@ -80,28 +79,50 @@ impl Captures {
     }
     /// Called after Zeus_SDLReady confirms the previous submission's fence.
     pub fn collect(&mut self, ui: &Ui) -> Result<()> {
+        self.drain(ui, true)
+    }
+    fn drain(&mut self, ui: &Ui, save: bool) -> Result<()> {
+        // Consume every ticket even if conversion or a previous write failed.
+        let mut result = Ok(());
         for (path, ticket, w, h) in std::mem::take(&mut self.pending) {
-            let mut bytes = vec![0; w as usize * h as usize * 4];
-            // SAFETY: each staging allocation is consumed once. The destination
-            // covers the complete area passed into Zeus_SDLCapture.
-            ensure!(
-                unsafe { Zeus_SDLCollect(ui.canvas.raw(), ticket, bytes.as_mut_ptr()) },
-                "collecting screenshot: {}",
-                sdl3::get_error()
-            );
-            self.write(path, (w, h, bytes))?;
+            let mut bytes = if save {
+                vec![0; w as usize * h as usize * 4]
+            } else {
+                Vec::new()
+            };
+            let dest = if save { bytes.as_mut_ptr() } else { std::ptr::null_mut() };
+            // SAFETY: each ticket is consumed once and its recorded extent
+            // matches the destination. A null destination discards the copy.
+            let ok = unsafe { Zeus_SDLCollect(ui.canvas.raw(), ticket, dest) };
+            if save {
+                result = result.and(if ok {
+                    self.write(path, (w, h, bytes))
+                } else {
+                    Err(anyhow::anyhow!("collecting screenshot: {}", sdl3::get_error()))
+                });
+            }
         }
-        Ok(())
+        result
     }
     pub fn poll(&mut self) -> Option<Result<PathBuf>> {
         let result = self.results.try_recv().ok()?;
         self.writing -= 1;
         Some(result)
     }
-    pub fn finish(self) -> Result<()> {
-        for _ in 0..self.writing {
-            self.results.recv()??;
+    pub fn finish(mut self, ui: &Ui, presented: bool) -> Result<()> {
+        let mut result = Ok(());
+        if !self.pending.is_empty() {
+            // SAFETY: the window is still alive. Only the last submission
+            // can be pending, and gameplay has already stopped.
+            let ready = unsafe { Zeus_SDLFinishCaptures(ui.canvas.raw()) };
+            result = self.drain(ui, ready && presented);
+            if !ready {
+                result = Err(anyhow::anyhow!("the last screenshot could not finish"));
+            }
         }
-        Ok(())
+        for _ in 0..self.writing {
+            result = result.and(self.results.recv()?.map(|_| ()));
+        }
+        result
     }
 }

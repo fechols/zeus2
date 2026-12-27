@@ -115,8 +115,10 @@ struct Stats {
     first: Option<Duration>,
     last: Option<Duration>,
     /// A picture not presented yet: the child's render and readback, and our upload.
-    fresh: Option<[u64; 3]>,
+    fresh: Option<(bool, [u64; 3])>,
     received: u64,
+    /// Includes the warmup and final picture, for comparison to the IPC sequence.
+    submitted: u64,
     samples: u64,
     missed: u64,
     previous_input: Option<Duration>,
@@ -133,11 +135,19 @@ impl Stats {
     fn warm(&self, now: Duration) -> bool {
         self.first.is_some_and(|f| now.saturating_sub(f).as_secs_f64() >= WARMUP)
     }
+    // Pick a single side of the warmup boundary for both counters. The
+    // display can cross it between receiving and submitting the picture.
+    fn received(&mut self, now: Duration, times: [u64; 3]) {
+        let measured = self.collect && self.warm(now);
+        self.received += u64::from(measured);
+        self.fresh = Some((measured, times));
+    }
     /// The window was presented, having taken `tick` to; perhaps with a new picture.
     fn presented(&mut self, tick: Instant, now: Duration) {
-        let Some([render, readback, upload]) = self.fresh.take() else { return };
+        let Some((measured, [render, readback, upload])) = self.fresh.take() else { return };
+        self.submitted += 1;
         self.first.get_or_insert(now);
-        if self.collect && self.warm(now) {
+        if measured {
             let since = self.last.map_or(0, |l| now.saturating_sub(l).as_micros() as u64);
             for (v, n) in self.series.iter_mut().zip([since, render, readback, upload, tick.elapsed().as_micros() as u64]) {
                 v.push(n)
@@ -163,6 +173,7 @@ impl Stats {
             "input_ticks": self.samples, "input_missed": self.missed,
             "input_interval_p95_us": p(&self.intervals, 95),
             "received": self.received, "presented": presented,
+            "pictures_submitted": self.submitted,
             "repeats": ((seconds * f64::from(hz)).round() as u64).saturating_sub(presented),
             "fps": presented as f64 / seconds.max(0.001),
             "interval_p50_us": p(interval, 50), "interval_p95_us": p(interval, 95),
@@ -179,10 +190,11 @@ impl Stats {
 const HOLD: Duration = Duration::from_secs(1);
 /// How long the console's mark takes to fade over a game's first picture, in seconds.
 const FADE: f32 = 0.5;
-/// The silence the sound device is given to stay ahead of the game's frames by, 24 ms in bytes,
-/// and the most of the game's sound that is played after the device ran dry, 48 ms.
-const MARGIN: usize = 9216;
-const LATE: usize = 18432;
+/// Stereo f32 at 48 kHz. Allow an extra input tick on the Pi, where a
+/// single Stress frame can exceed the usual 24 ms playback reserve.
+const BYTES_PER_MS: usize = 48 * 2 * size_of::<f32>();
+const MARGIN: usize = BYTES_PER_MS * if cfg!(target_arch = "aarch64") { 32 } else { 24 };
+const LATE: usize = BYTES_PER_MS * 48;
 /// How long a screenshot's note stays over the game.
 const NOTE: Duration = Duration::from_secs(2);
 struct Player {
@@ -233,6 +245,7 @@ impl Player {
         let elapsed = self.elapsed();
         if bench.collect {
             *report = self.stats.report(elapsed, ui, self.size, bench.fullscreen);
+            report["last_picture_sequence"] = self.last_picture.into();
             report["elapsed_ms"] = (elapsed.as_millis() as u64).into();
             report["end_reason"] = reason.into();
         }
@@ -295,24 +308,10 @@ impl Player {
         let ns = (u128::from(self.next_tick) * 1_000_000_000).div_ceil(INPUT_HZ.into());
         Duration::from_nanos(ns as u64).saturating_sub(self.elapsed())
     }
-    fn sample(&mut self, input: &mut Input, pads: &[u8], sound: Option<&AudioStreamOwner>, c: Console) -> Result<()> {
+    // Completed audio batches can arrive just after an input tick. Feed
+    // them to SDL during display waits instead of waiting another 8.33 ms.
+    fn feed_audio(&mut self, sound: Option<&AudioStreamOwner>, c: Console) -> Result<()> {
         let hidden = self.paused.is_some();
-        let elapsed = self.elapsed();
-        let tick = (elapsed.as_nanos() * INPUT_HZ as u128 / 1_000_000_000) as u64;
-        let visibility = hidden != self.input_hidden;
-        if !visibility && (hidden || tick < self.next_tick) { return Ok(()) }
-        self.input_hidden = hidden;
-        if !hidden {
-            let missed = tick.saturating_sub(self.next_tick);
-            self.next_tick = tick + 1;
-            self.sequence += missed;
-            self.stats.missed += missed;
-            self.stats.samples += 1;
-            if self.stats.collect && let Some(last) = self.stats.previous_input.replace(elapsed) {
-                self.stats.intervals.push(elapsed.saturating_sub(last).as_micros() as u64);
-            }
-        }
-        self.sequence += 1;
         while let Some(mut frame) = self.session.audio.as_ref().and_then(|rx| rx.try_recv().ok()) {
             self.sensors = frame.sensors;
             if !hidden {
@@ -341,6 +340,26 @@ impl Player {
                 }
             }
         }
+        Ok(())
+    }
+    fn sample(&mut self, input: &mut Input, pads: &[u8]) -> Result<()> {
+        let hidden = self.paused.is_some();
+        let elapsed = self.elapsed();
+        let tick = (elapsed.as_nanos() * INPUT_HZ as u128 / 1_000_000_000) as u64;
+        let visibility = hidden != self.input_hidden;
+        if !visibility && (hidden || tick < self.next_tick) { return Ok(()) }
+        self.input_hidden = hidden;
+        if !hidden {
+            let missed = tick.saturating_sub(self.next_tick);
+            self.next_tick = tick + 1;
+            self.sequence += missed;
+            self.stats.missed += missed;
+            self.stats.samples += 1;
+            if self.stats.collect && let Some(last) = self.stats.previous_input.replace(elapsed) {
+                self.stats.intervals.push(elapsed.saturating_sub(last).as_micros() as u64);
+            }
+        }
+        self.sequence += 1;
         let timestamp = elapsed.as_secs_f64() * 1000.;
         self.session.sample(InputTick {
             sequence: self.sequence, timestamp, hidden,
@@ -392,7 +411,8 @@ impl Player {
             if let Some((at, ..)) = &mut self.paused { *at = self.start; }
         }
         let hidden = self.paused.is_some();
-        self.sample(input, pads, sound, c)?;
+        self.feed_audio(sound, c)?;
+        self.sample(input, pads)?;
         self.ask(fps)?;
         if self.pending.is_some()
             && let Some(frame) = self.session.receive(self.input_delay().min(Duration::from_millis(2)))?
@@ -430,8 +450,7 @@ impl Player {
                         self.size = (frame.width, frame.height)
                     }
                 }
-                self.stats.received += u64::from(self.stats.warm(self.elapsed()));
-                self.stats.fresh = Some([frame.render_us, frame.readback_us, now.elapsed().as_micros() as u64]);
+                self.stats.received(self.elapsed(), [frame.render_us, frame.readback_us, now.elapsed().as_micros() as u64]);
                 self.pixels = (frame.width, frame.height, frame.rgba);
             }
             if !hidden {
@@ -818,13 +837,14 @@ fn until_closed(mut frame: impl FnMut() -> Result<bool>) -> Result<()> {
 /// aid: words played as if a player pressed them, a moment apart —
 /// `up down left right ok back more search lb rb pause f11`, `type:TEXT`,
 /// `click:X,Y` (layout units), `wait:MS`, and `shot:NAME`, which writes the
-/// window to `shots/NAME.png` in the data folder. The launcher closes at the end.
+/// window to `shots/NAME.png` in the data folder. `resize:WIDTHxHEIGHT` changes the
+/// window size. The launcher closes at the end.
 pub fn run(cart: Option<PathBuf>, mut roots: Vec<PathBuf>, script: Option<String>, root: PathBuf, mut settings: Settings, bench: Bench, report: &mut serde_json::Value) -> Result<()> {
     input::hints();
     let sdl = sdl3::init()?;
     let video = sdl.video()?;
-    // With Vulkan the console draws a game's pictures where the game made
-    // them; without, SDL draws as it likes and each picture is copied.
+    // Both shared and copied pictures use a Vulkan swapchain. The library
+    // and settings remain available even on a machine without Vulkan.
     let build = |vulkan| {
         let mut w = video.window("Zeus 2", 1280, 720);
         w.high_pixel_density().resizable();
@@ -844,8 +864,14 @@ pub fn run(cart: Option<PathBuf>, mut roots: Vec<PathBuf>, script: Option<String
                 unsafe { sdl3::render::Canvas::from_window_and_renderer(window, renderer) }
             }
             Err(e) => {
-                eprintln!("zeus2: games' pictures are copied, not shared: {e:#}");
-                window.into_canvas()
+                eprintln!("zeus2: using copied pictures: {e:#}");
+                match sdl3::render::create_renderer(window, Some(c"vulkan")) {
+                    Ok(canvas) => canvas,
+                    Err(e) => {
+                        eprintln!("zeus2: Vulkan presentation unavailable: {e}");
+                        build(false)?.into_canvas()
+                    }
+                }
             }
         },
         _ => build(false)?.into_canvas(),
@@ -856,11 +882,15 @@ pub fn run(cart: Option<PathBuf>, mut roots: Vec<PathBuf>, script: Option<String
     let creator = canvas.texture_creator();
     // Software VSync is an uninterruptible SDL sleep. Use our timer there.
     // SAFETY: canvas owns a valid renderer and its static driver name.
-    let software = unsafe {
-        std::ffi::CStr::from_ptr(sdl3::sys::render::SDL_GetRendererName(canvas.raw())) == c"software"
+    let renderer = unsafe {
+        std::ffi::CStr::from_ptr(sdl3::sys::render::SDL_GetRendererName(canvas.raw()))
     };
+    let vulkan = renderer == c"vulkan";
+    let software = renderer == c"software";
+    let test_display = software && video.current_video_driver() == "dummy";
+    let mut synced = false;
     let mut ui = Ui::new(canvas, &creator, gpu.as_ref().filter(|_| !bench.copy));
-    let mut captures = Captures::new(&ui)?;
+    let mut captures = Captures::new(vulkan)?;
     let mut input = Input::new(&sdl)?;
     let mut pump = sdl.event_pump()?;
     let sound = audio(&sdl).ok();
@@ -915,6 +945,9 @@ pub fn run(cart: Option<PathBuf>, mut roots: Vec<PathBuf>, script: Option<String
         let mut closing = false;
         let deadline = Instant::now() + Duration::from_millis(20);
         loop {
+            if let Some(p) = &mut player && early_error.is_none() {
+                early_error = p.feed_audio(sound.as_ref(), c).err();
+            }
             let delay = player.as_ref().filter(|_| !reserved && !gesture && early_error.is_none()).map_or(Duration::MAX, Player::input_delay);
             let timeout = delay.min(Duration::from_millis(4));
             // SAFETY: no renderer calls between present and successful acquisition.
@@ -963,7 +996,7 @@ pub fn run(cart: Option<PathBuf>, mut roots: Vec<PathBuf>, script: Option<String
                 gesture = p.gestures.poll(&pads, Instant::now(), true);
                 reserved |= input.lost;
                 if !gesture && !reserved {
-                    early_error = p.sample(&mut input, &pads, sound.as_ref(), c).err();
+                    early_error = p.sample(&mut input, &pads).err();
                 }
             }
         }
@@ -1016,8 +1049,13 @@ pub fn run(cart: Option<PathBuf>, mut roots: Vec<PathBuf>, script: Option<String
                     }
                 }
             }
-            // FIFO is mandatory, including the display refresh setting.
-            unsafe { sdl3::sys::render::SDL_SetRenderVSync(ui.canvas.raw(), i32::from(!software)) };
+            // SDL can simulate VSync on unsupported backends. Only our Vulkan
+            // renderer enforces FIFO on every actual swapchain creation.
+            // SAFETY: the canvas and renderer remain on the window thread.
+            synced = vulkan && unsafe { sdl3::sys::render::SDL_SetRenderVSync(ui.canvas.raw(), 1) };
+            if player.is_some() && !synced && !test_display {
+                early_error = Some(anyhow::anyhow!("{}", strings[&settings.locale]["fifoRequired"]));
+            }
             input.deadzone = c.deadzone;
             if !c.vibration && applied.is_none_or(|old| old.vibration) {
                 input.stop_vibration();
@@ -1145,6 +1183,10 @@ pub fn run(cart: Option<PathBuf>, mut roots: Vec<PathBuf>, script: Option<String
                 ("f12", _) => shot = true,
                 ("type", text) => ui.typed += text,
                 ("wait", ms) => *due = now + Duration::from_millis(ms.parse()?),
+                ("resize", size) => {
+                    let (w, h) = size.split_once('x').context("resize:WIDTHxHEIGHT")?;
+                    ui.canvas.window_mut().set_size(w.parse()?, h.parse()?)?;
+                }
                 ("shot", name) => snap = Some(root.join("shots").join(format!("{name}.png"))),
                 ("click", at) => {
                     let (x, y) = at.split_once(',').context("click:X,Y")?;
@@ -1248,7 +1290,7 @@ pub fn run(cart: Option<PathBuf>, mut roots: Vec<PathBuf>, script: Option<String
             if stop {
                 // Submit the final picture before releasing its shared image.
                 let tick = Instant::now();
-                ui.canvas.present();
+                ensure!(ui.canvas.present(), "presenting the display: {}", sdl3::get_error());
                 p.stats.presented(tick, p.elapsed());
                 let finished = player.take().unwrap();
                 ui.forget();
@@ -1290,7 +1332,11 @@ pub fn run(cart: Option<PathBuf>, mut roots: Vec<PathBuf>, script: Option<String
         } else if let Some(o) = &mut opening {
             // Hold the inspected snapshot, so the user's choice applies to
             // exactly the version that will receive the previous saves.
-            let mut ready = o.session.try_recv().ok();
+            let mut ready = if synced || test_display {
+                o.session.try_recv().ok()
+            } else {
+                Some(Err(anyhow::anyhow!("{}", strings[&settings.locale]["fifoRequired"])))
+            };
             if cart.is_some() && !bench.dev_saves && !bench.watch && o.expected.is_none()
                 && let Some(Ok(s)) = &ready
                 && settings.player().can_play(&s.manifest)
@@ -1298,7 +1344,7 @@ pub fn run(cart: Option<PathBuf>, mut roots: Vec<PathBuf>, script: Option<String
             {
                 o.approval = ready.take().and_then(Result::ok);
             }
-            if let Some(s) = &o.approval {
+            if let Some(s) = &o.approval && ready.is_none() {
                 let t = &strings[&settings.locale];
                 let (x, bottom) = ((ui.w - 640.) / 2., ui.h - 24.);
                 o.nav.begin(&mut ui, keys, x, 54., 640., bottom);
@@ -1439,7 +1485,7 @@ pub fn run(cart: Option<PathBuf>, mut roots: Vec<PathBuf>, script: Option<String
             captures.request(&ui, path, None)?
         }
         let tick = Instant::now();
-        ui.canvas.present();
+        ensure!(ui.canvas.present(), "presenting the display: {}", sdl3::get_error());
         if let Some(p) = &mut player {
             p.stats.presented(tick, p.elapsed())
         }
@@ -1453,9 +1499,10 @@ pub fn run(cart: Option<PathBuf>, mut roots: Vec<PathBuf>, script: Option<String
     input.silence();
     drop(desktop);
     menu.finish_saves();
+    let screenshots = captures.finish(&ui, run.is_ok());
     run?;
     finish.transpose()?;
-    captures.finish()?;
+    screenshots?;
     settings.save(&root)
 }
 #[cfg(test)]
@@ -1490,15 +1537,31 @@ mod tests {
         assert_eq!(audio, [0.25, -1., 1., 0., 0., 0.].map(f32::to_le_bytes).concat());
     }
     #[test]
+    fn both_picture_counters_use_the_same_warmup_boundary() {
+        let mut stats = Stats { collect: true, ..Stats::default() };
+        let end = Duration::from_secs_f64(WARMUP);
+        for (arrival, submit) in [
+            (Duration::ZERO, Duration::ZERO),
+            (end - Duration::from_millis(1), end),
+            (end + Duration::from_millis(1), end + Duration::from_millis(2)),
+        ] {
+            stats.received(arrival, [1, 2, 3]);
+            stats.presented(Instant::now(), submit);
+        }
+        assert_eq!(stats.received, 1);
+        assert_eq!(stats.series[0].len(), 1);
+        assert_eq!(stats.submitted, 3);
+    }
+    #[test]
     fn only_requested_reports_keep_frame_samples() {
         let mut stats = Stats::default();
         for second in 0..100 {
-            stats.fresh = Some([1, 2, 3]);
+            stats.received(Duration::from_secs(second), [1, 2, 3]);
             stats.presented(Instant::now(), Duration::from_secs(second));
         }
         assert!(stats.series.iter().all(Vec::is_empty));
         stats.collect = true;
-        stats.fresh = Some([1, 2, 3]);
+        stats.received(Duration::from_secs(100), [1, 2, 3]);
         stats.presented(Instant::now(), Duration::from_secs(100));
         assert_eq!(stats.series[0], [1_000_000]);
     }

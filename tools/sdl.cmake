@@ -1,5 +1,5 @@
-# Use the Vulkan 2D renderer for shared images. Keep SDL's software
-# renderer for the copy path, as well as audio, HIDAPI, sensors and rumble.
+# Use the Vulkan 2D renderer for shared and copied pictures. Keep SDL's
+# software renderer for menus and tests, plus audio, HIDAPI, sensors and rumble.
 foreach(option SHARED X11_XTEST TEST_LIBRARY CAMERA DIALOG TRAY GPU RENDER_GPU
                OPENGL OPENGLES RENDER_D3D RENDER_D3D11 RENDER_D3D12)
     set(SDL_${option} OFF CACHE BOOL "" FORCE)
