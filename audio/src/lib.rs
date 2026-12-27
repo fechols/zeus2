@@ -390,8 +390,22 @@ impl Engine {
         true
     }
 
-    /// Releasing a context may need to stop the mixer. Serialize it with
-    /// explicit control operations. Handles invalidated by close are inert.
+    /// Let a released context go at once, so that the next can be made, and
+    /// answer what is left to do: stopping its mixer, which can take a while
+    /// and belongs on the audio control worker.
+    pub fn detach(&self, handle: u64) -> Option<Box<dyn FnOnce() + Send>> {
+        let mut state = lock(&self.state);
+        if state.context_handle != handle || handle == 0 { return None }
+        let context = state.context.take();
+        state.close(&self.shared);
+        state.context_handle = 0;
+        let _ = state.remove(&self.shared, handle);
+        drop(state);
+        context.map(|context| Box::new(move || context.close_sync()) as Box<dyn FnOnce() + Send>)
+    }
+
+    /// Releasing a context may need to stop the mixer. Handles invalidated
+    /// by close are inert.
     pub fn release_kind(&self, op: u32, handle: u64) -> Option<bool> {
         if !matches!(F::of(op),Some(F::Release)) {return None}
         let state=lock(&self.state);

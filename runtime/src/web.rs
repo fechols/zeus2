@@ -266,8 +266,8 @@ fn audio(c: &mut Call<'_>, a: &[u64]) -> Result<u64> {
         return Ok(0);
     }
     if let Some(release) = c.data.audio.release_kind(op, words[0]) {
-        if release {
-            c.data.jobs.release_context(c.data.shared.clone(), words[0] as u32)?;
+        if release && let Some(close) = c.data.audio.detach(words[0]) {
+            c.data.jobs.release_context(close);
         }
         return Ok(0);
     }

@@ -81,6 +81,12 @@ static void frame(double ms) {
         wait_for_peer(ms);
         return;
     }
+#else
+    /* A released context is gone at once: the next can be made. */
+    for (int i = 0; i < 8; i++) {
+        waRelease(context);
+        CHECK((context = waAudioContextCreate()));
+    }
 #endif
     windowClose();
 }

@@ -4,7 +4,7 @@ use super::*;
 use crate::compression::Stream;
 use std::{
     collections::HashMap,
-    sync::mpsc::{Sender, channel},
+    sync::mpsc::{SendError, Sender, channel},
 };
 
 /// The operations one rank may have unfinished at a time. A finished one
@@ -143,12 +143,12 @@ impl Jobs {
                 .clone(),
         )
     }
-    pub fn release_context(&self, shared: Arc<Shared>, handle: u32) -> Result<()> {
-        self.controls
-            .send(Box::new(move || {
-                shared.audio.control(handle, 3);
-            }))
-            .map_err(|_| anyhow::anyhow!("audio control queue full"))
+    /// Stop a released context's mixer on the audio control worker: here, if
+    /// that is gone.
+    pub fn release_context(&self, close: Job) {
+        if let Err(SendError(close)) = self.controls.send(close) {
+            close()
+        }
     }
     pub fn writing(&self) -> bool {
         self.writes.load(Acquire) != 0
