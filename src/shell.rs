@@ -8,7 +8,6 @@ use crate::{
 };
 use anyhow::{Context, Result, ensure};
 use sdl3::{
-    audio::AudioStreamOwner,
     event::{Event, WindowEvent},
     keyboard::{Keycode, Mod},
     mouse::MouseButton,
@@ -33,7 +32,9 @@ mod draw;
 mod gestures;
 mod menu;
 mod preview;
+mod sound;
 use preview::Preview;
+use sound::Sound;
 use draw::{AMBER, CYAN, INK, Keys, Nav, Ui, WHITE};
 use menu::{Action, Menu};
 
@@ -194,11 +195,6 @@ impl Stats {
 const HOLD: Duration = Duration::from_secs(1);
 /// How long the console's mark takes to fade over a game's first picture, in seconds.
 const FADE: f32 = 0.5;
-/// Stereo f32 at 48 kHz. Allow an extra input tick on the Pi, where a
-/// single Stress frame can exceed the usual 24 ms playback reserve.
-const BYTES_PER_MS: usize = 48 * 2 * size_of::<f32>();
-const MARGIN: usize = BYTES_PER_MS * if cfg!(target_arch = "aarch64") { 32 } else { 24 };
-const LATE: usize = BYTES_PER_MS * 48;
 /// How long a screenshot's note stays over the game.
 const NOTE: Duration = Duration::from_secs(2);
 /// How long a game asked to end may take over the frame it is making.
@@ -277,14 +273,14 @@ impl Player {
         if self.stats.startup.is_none() { return Duration::ZERO; }
         self.paused.as_ref().map_or_else(Instant::now, |v| v.0).saturating_duration_since(self.start)
     }
-    fn pause(&mut self, input: &mut Input, sound: Option<&AudioStreamOwner>) {
+    fn pause(&mut self, input: &mut Input, sound: Option<&Sound>) {
         self.gestures = Default::default();
         self.paused.get_or_insert_with(|| (Instant::now(), Nav::default(), String::new()));
         self.pressed.cancel();
         input.silence();
         self.sounded = false;
         if let Some(s) = sound {
-            let _ = s.clear();
+            s.clear_game();
         }
     }
     fn resume(&mut self, input: &mut Input) {
@@ -323,35 +319,20 @@ impl Player {
     }
     // Completed audio batches can arrive just after an input tick. Feed
     // them to SDL during display waits instead of waiting another 8.33 ms.
-    fn feed_audio(&mut self, sound: Option<&AudioStreamOwner>, c: Console) -> Result<()> {
+    fn feed_audio(&mut self, sound: Option<&Sound>, c: Console) -> Result<()> {
         let hidden = self.paused.is_some();
         while let Some(mut frame) = self.session.audio.as_ref().and_then(|rx| rx.try_recv().ok()) {
             self.sensors = frame.sensors;
-            if !hidden {
-                if let Some(stream) = sound
-                    && !frame.audio.is_empty()
-                {
-                    limit(&mut frame.audio);
-                    preview::gain(&mut frame.audio, &mut self.gain, self.target_gain);
-                    if c.mono {
-                        mix_mono(&mut frame.audio);
-                    }
-                    let mut audio = &frame.audio[..];
-                    let queued = stream.queued_bytes()?;
-                    if queued == 0 {
-                        // The device has run dry, or has not begun. Sound
-                        // can arrive unevenly from the game,
-                        // so it is given a margin of silence to stay ahead
-                        // by, and of sound that is late only the newest.
-                        self.stats.underruns += u64::from(self.sounded);
-                        self.sounded = true;
-                        audio = &audio[audio.len().saturating_sub(LATE)..];
-                        stream.put_data(&[0; MARGIN])?
-                    }
-                    if queued < 48000 {
-                        stream.put_data(audio)?
-                    }
-                }
+            let Some(output) = sound else { continue };
+            if hidden || frame.audio.is_empty() { continue }
+            limit(&mut frame.audio);
+            preview::gain(&mut frame.audio, &mut self.gain, self.target_gain);
+            if c.mono {
+                mix_mono(&mut frame.audio);
+            }
+            if output.queue_game(&mut frame.audio)? {
+                self.stats.underruns += u64::from(self.sounded);
+                self.sounded = true;
             }
         }
         Ok(())
@@ -431,7 +412,7 @@ impl Player {
         Ok(())
     }
     /// Ask for a frame when one is due and take one when it has come; true when the game is over.
-    fn advance(&mut self, ui: &mut Ui, input: &mut Input, pads: &[u8], sound: Option<&AudioStreamOwner>, c: Console) -> Result<bool> {
+    fn advance(&mut self, ui: &mut Ui, input: &mut Input, pads: &[u8], sound: Option<&Sound>, c: Console) -> Result<bool> {
         let fps = c.fps;
         let wait = if self.preview { Duration::ZERO } else { Duration::from_millis(2) };
         if self.stats.startup.is_none() {
@@ -654,11 +635,12 @@ fn mix_mono(audio: &mut [u8]) {
     }
 }
 
-fn audio(sdl: &sdl3::Sdl) -> Result<AudioStreamOwner> {
-    let spec = sdl3::audio::AudioSpec { freq: Some(48000), channels: Some(2), format: Some(sdl3::audio::AudioFormat::F32LE) };
-    let stream = sdl.audio()?.open_playback_device(&spec)?.open_device_stream(Some(&spec))?;
-    stream.resume()?;
-    Ok(stream)
+fn present(ui: &mut Ui, sound: Option<&mut Sound>) -> Result<()> {
+    ensure!(ui.canvas.present(), "presenting the display: {}", sdl3::get_error());
+    if let Some(output) = sound {
+        output.presented(ui);
+    }
+    Ok(())
 }
 
 /// A cartridge being read and checked, on a thread of its own: the
@@ -1012,7 +994,7 @@ pub fn run(cart: Option<PathBuf>, mut roots: Vec<PathBuf>, script: Option<String
     let mut captures = Captures::new(vulkan)?;
     let mut input = Input::new(&sdl)?;
     let mut pump = sdl.event_pump()?;
-    let sound = audio(&sdl).ok();
+    let mut sound = Sound::open(&sdl, settings.console).ok();
     let strings: Strings = serde_json::from_str(include_str!("../assets/locales.json"))?;
     ensure!(strings.contains_key(&settings.locale), "unsupported language");
     if settings.fresh {
@@ -1186,8 +1168,9 @@ pub fn run(cart: Option<PathBuf>, mut roots: Vec<PathBuf>, script: Option<String
             if !c.vibration && applied.is_none_or(|old| old.vibration) {
                 input.stop_vibration();
             }
-            if let Some(stream) = &sound {
-                stream.set_gain(if c.mute { 0. } else { f32::from(c.volume) / 100. })?;
+            if let Some(output) = &sound && let Err(e) = output.set_volume(c) {
+                eprintln!("zeus2: sound unavailable: {e}");
+                sound = None;
             }
             applied = Some(c)
         }
@@ -1488,7 +1471,7 @@ pub fn run(cart: Option<PathBuf>, mut roots: Vec<PathBuf>, script: Option<String
             if stop {
                 // Submit the final picture before releasing its shared image.
                 let tick = Instant::now();
-                ensure!(ui.canvas.present(), "presenting the display: {}", sdl3::get_error());
+                present(&mut ui, sound.as_mut())?;
                 p.stats.presented(tick, p.elapsed());
                 let finished = player.take().unwrap();
                 ui.forget();
@@ -1506,8 +1489,8 @@ pub fn run(cart: Option<PathBuf>, mut roots: Vec<PathBuf>, script: Option<String
                     stopped = Some(Stopped::new(&root, message, &path, Some(&hash), &title, driver.as_deref(), true))
                 }
                 input.silence();
-                if let Some(stream) = &sound {
-                    let _ = stream.clear();
+                if let Some(output) = &sound {
+                    output.clear_game();
                 }
                 if reason == "time_limit" && !failed {
                     // Why the game closed, for whoever was playing it.
@@ -1753,7 +1736,7 @@ pub fn run(cart: Option<PathBuf>, mut roots: Vec<PathBuf>, script: Option<String
             captures.request(&ui, path, None)?
         }
         let tick = Instant::now();
-        ensure!(ui.canvas.present(), "presenting the display: {}", sdl3::get_error());
+        present(&mut ui, sound.as_mut())?;
         preview.release(&mut ui);
         if let Some(p) = &mut player {
             p.stats.presented(tick, p.elapsed())

@@ -2784,6 +2784,7 @@ dependencies = [
  "tempfile",
  "time",
  "windows-sys",
+ "zeus-audio",
  "zeus-cart",
  "zeus-gpu",
  "zeus-runtime",

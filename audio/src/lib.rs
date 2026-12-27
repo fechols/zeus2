@@ -70,6 +70,18 @@ pub trait Memory {
     fn write(&self, addr: u64, bytes: &[u8]) -> bool;
 }
 
+/// Decode a built-in stereo sound without starting a cartridge or a Web Audio
+/// context. The result has the same interleaved 48 kHz format as [`Engine::take_audio`].
+pub fn decode_stereo(data: &'static [u8], frames: u32) -> Result<Vec<u8>, String> {
+    let bytes = u64::from(frames) * 2 * size_of::<f32>() as u64;
+    let channels = decode::decode(data, SAMPLE_RATE, bytes)?;
+    let [left, right] = channels.as_slice() else { return Err("expected stereo sound".into()) };
+    if left.len() != frames as usize || right.len() != left.len() {
+        return Err("unexpected sound length".into());
+    }
+    Ok(left.iter().zip(right).flat_map(|(l, r)| [l, r]).flat_map(|f| f.to_le_bytes()).collect())
+}
+
 const SAMPLE_RATE: f32 = 48000.0;
 /// The most bytes one read of a cartridge's memory may ask for.
 const READ_LIMIT: usize = 1 << 28;

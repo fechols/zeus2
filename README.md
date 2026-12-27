@@ -108,6 +108,8 @@ zeus2 game.zcart
 | Close Zeus 2 | Back on the first shelf tab, then confirm |
 | On-screen keyboard | The left face button erases and Start accepts |
 
+**Startup sound.** The first time the Z appears after you open Zeus 2, “Player Two” plays once. You can start playing immediately. The sound follows the console’s volume, mute and mono settings.
+
 **Live previews.** Choosing a cartridge starts its sandbox immediately. The game takes its usual time to boot. Opening the library, rescanning it or connecting a drive alone never starts a game. The shelf shows artwork until the first picture arrives. The game runs with neutral controls and 35% of the usual audio level while you browse. Spectate hides the interface and cursor and brings the sound back to the selected volume. Mute still applies. Use **Reduce motion** in Settings for instant transitions.
 
 Press Play to take over the running game, even during startup. Moving to another cartridge discards the preview. Age and time limits apply, and only Play records history, counts playing time or lets a cartridge publish saves. Updated cartridges preview with an empty save set until you decide whether to start fresh or share saves. Sharing restarts the game so it can load the earlier saves.

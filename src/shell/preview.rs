@@ -72,12 +72,12 @@ impl Preview {
         self.watch.hidden
     }
 
-    fn retire(&mut self, sound: Option<&AudioStreamOwner>) {
+    fn retire(&mut self, sound: Option<&Sound>) {
         self.watch = Spectate::default();
         self.opening = None;
         if let Some(p) = self.running.take() {
             if let Some(s) = sound {
-                let _ = s.clear();
+                s.clear_game();
             }
             // SDL can still have this picture queued for presentation.
             self.retired = Some(p.session);
@@ -89,11 +89,11 @@ impl Preview {
             session.discard();
         }
     }
-    pub fn clear(&mut self, sound: Option<&AudioStreamOwner>) {
+    pub fn clear(&mut self, sound: Option<&Sound>) {
         self.key = None;
         self.retire(sound);
     }
-    pub fn select(&mut self, item: Option<&Item>, settings: &Settings, sound: Option<&AudioStreamOwner>, watch: bool) {
+    pub fn select(&mut self, item: Option<&Item>, settings: &Settings, sound: Option<&Sound>, watch: bool) {
         let Some(item) = item.filter(|g| settings.player().can_play(&g.meta)) else {
             self.clear(sound);
             return;
@@ -118,7 +118,7 @@ impl Preview {
         &mut self,
         ui: &mut Ui,
         input: &mut Input,
-        sound: Option<&AudioStreamOwner>,
+        sound: Option<&Sound>,
         settings: &mut Settings,
         root: &Path,
         bench: &Bench,
@@ -199,7 +199,7 @@ impl Preview {
         root: &Path,
         bench: &Bench,
         input: &mut Input,
-        sound: Option<&AudioStreamOwner>,
+        sound: Option<&Sound>,
     ) -> Result<(Option<Player>, Option<Opening>)> {
         if !share && self.matches(settings.player().slot, item) {
             if let Some(p) = self.running.as_mut() {

@@ -10,7 +10,7 @@ use sdl3::{
     pixels::PixelFormat,
     rect::Rect,
     render::{BlendMode, Canvas, FRect, Texture, TextureCreator},
-    video::{Window, WindowContext},
+    video::{Window, WindowContext, WindowFlags},
 };
 use std::{
     collections::HashMap,
@@ -80,6 +80,7 @@ pub struct Ui<'a> {
     japanese: bool,
     glyphs: HashMap<(char, u16, bool), (Option<Texture<'a>>, Metrics)>,
     images: HashMap<String, Texture<'a>>,
+    mark_drawn: bool,
     /// The game's last picture.
     pub picture: Option<(Texture<'a>, u32, u32)>,
     /// The console's own GPU, where SDL draws with it, and the game's
@@ -141,6 +142,7 @@ impl<'a> Ui<'a> {
             japanese,
             glyphs,
             images,
+            mark_drawn: false,
             picture,
             u: 0.,
             w: 0.,
@@ -167,6 +169,7 @@ impl<'a> Ui<'a> {
         (self.u, self.w, self.h, self.contrast, self.japanese) = (u, w as f32 / u, h as f32 / u, c.contrast, japanese);
         (self.click, self.wheel.2) = (None, 0.);
         self.reduced = c.reduce_motion;
+        self.mark_drawn = false;
         self.live = false;
         self.can_watch = true;
         self.opacity = 1.;
@@ -303,18 +306,25 @@ impl<'a> Ui<'a> {
         self.mark((self.w - size) / 2., y, size, alpha)
     }
     pub fn mark(&mut self, x: f32, y: f32, size: f32, alpha: u8) {
+        let alpha = (self.opacity * f32::from(alpha)) as u8;
+        if alpha == 0 { return }
         if !self.images.contains_key("logo") {
             let creator: &'a TextureCreator<WindowContext> = self.creator;
             let Some((width, height, rgba)) = crate::read_png(std::io::Cursor::new(LOGO)) else { return };
             let Ok(mut t) = creator.create_texture_static(PixelFormat::RGBA32, width, height) else { return };
-            let _ = t.update(None, &rgba, width as usize * 4);
+            if t.update(None, &rgba, width as usize * 4).is_err() { return }
             t.set_blend_mode(BlendMode::Blend);
             self.images.insert("logo".into(), t);
         }
         let to = self.fit_box((1, 1), x, y, size, size).0;
         let t = self.images.get_mut("logo").unwrap();
-        t.set_alpha_mod((self.opacity * f32::from(alpha)) as u8);
-        let _ = self.canvas.copy(t, None, to);
+        t.set_alpha_mod(alpha);
+        self.mark_drawn |= self.canvas.copy(t, None, to).is_ok();
+    }
+    /// Only meaningful after this frame has been presented successfully.
+    pub fn mark_visible(&self) -> bool {
+        self.mark_drawn && !WindowFlags::from(self.canvas.window().window_flags())
+            .intersects(WindowFlags::HIDDEN | WindowFlags::MINIMIZED | WindowFlags::OCCLUDED)
     }
     /// Open the pictures the game shares, in place of any before.
     pub fn open(&mut self, pictures: &[zeus_runtime::ipc::Picture], adopt: impl Fn(u64) -> std::io::Result<u64>) -> anyhow::Result<()> {
