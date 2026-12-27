@@ -1,8 +1,38 @@
 # Zeus 2 release review
 
+## Async SDK readiness
+
+December 26, 2026. Internal builds from `f0af48f`, following the SDK checkpoint at `dd6ae31`. No version change, tag or public distribution. Each platform qualifies independently. The [measurements](MEASUREMENTS.md#async-sdk-readiness) include the tested hardware and run lengths.
+
+| Target | Evidence from this review | Remaining hands-on checks |
+| --- | --- | --- |
+| Windows x64 | 180 tests passed, three ignored. Packed player, process isolation, all three packaged SDKs, hot reload, examples, audio, video, usability and windowed presentation passed on an RTX 5080. | Physical controls, touch, listening and removable media |
+| Linux x64 | 180 tests passed, three ignored. Ubuntu 22.04 under WSL with software Vulkan passed the packaged SDK, process isolation, examples, audio, video and scripted usability checks. | Native Linux GPU and desktop, display changes and physical devices |
+| Raspberry Pi 5 | 179 compiled tests and the isolation harness passed on the 2 GB board. The packed player ran the example suite and all three Windows-built game starters. C++ and Rust first and last frame hashes matched. The connected pad was recognized and its rumble request completed. | Verify the vibration and buttons by hand, listen for audio issues, check touch and removable media. Investigate missed input ticks under load. |
+
+The Pi test count excludes desktop documentation tests. The three ignored desktop tests are a timing probe and two documentation examples. The CI workflow builds and packs each starter on both desktop hosts. Linux also runs the game SDK tests and verifies the Rust bindings. These steps were exercised locally. The hosted workflow still needs its first run.
+
+### Evidence for the reliability fixes
+
+- A Rust task waiting on device loss no longer consumes the shutdown window. Both checkpoint examples reopened the previous save, chained writes completed and a rejected final write failed the session. A separate interruption test reopened the previous catalog and removed an unpublished blob.
+- Real ARM64 hardware passed scalar, SIMD and lane-store boundary tests before and after growing Wasm memory. A trapping store left all 16 bytes at the end of memory unchanged.
+- The Vulkan renderer selects FIFO on initial creation and every resize. The display test checks consecutive picture numbers, both transports, pause, resizing, PNG integrity and final headless readback. The dummy SDL driver remains available for automated UI tests.
+- A five-minute simulated audio clock injected a stall every second. Old worklet output was discarded and each later quantum kept its deadline. The second 60-second Pi Stress run reported zero audio underruns. This counter cannot establish audible quality.
+- The unit and scripted checks covered locale keys, accessibility settings, keyboard dismissal, exit confirmation, save corruption, undo and simulated missing or changed backup media. For manual checks use expendable data. Remove the test drive during both backup and restore, restart, and verify the previous healthy data or its undo. Check Japanese and Chinese composition with native input methods and have native speakers review the new display warning.
+
+### Build checks
+
+The player import, font, dependency, decoder, UPX round-trip and licence checks ran on all three targets. The notices list 220, 209 and 208 player packages on Windows, Linux and Pi respectively, and 32 packer packages on each. The local `cargo deny --locked check` passed. `cargo audit` reported one maintenance warning for `ttf-parser 0.25.1`, still brought in by the font renderer. Continue tracking [RUSTSEC-2026-0192](https://rustsec.org/advisories/RUSTSEC-2026-0192.html).
+
+Run the [build and test commands](README.md#building) on each desktop. For a Pi cross-build, run the ARM64 test executables on the board. Supply the matching source and set `CARGO_MANIFEST_DIR` to the corresponding audio or gpu-abi crate for the generated-file tests. Set `CARGO_BIN_EXE_zeus2` to the ARM64 player for the library-lock test. Run `python3 tools/check-player.py path/to/zeus2 path/to/games` and `python3 tools/check-display.py path/to/zeus2 path/to/games/spin.zcart` on the board.
+
+---
+
+## Earlier review at 56ada05
+
 December 26, 2026 · 0.1.0 · `codex/release-review` integrated with `master` at `56ada05`
 
-**All three targets passed the automated release checks.** Keep final sign-off pending the separate ARM64 store and audio worklet checks below. The packed Pi 5 release ran on 2 GB hardware with V3D acceleration. The [build sizes and Stress measurements](MEASUREMENTS.md#release-review-december-26-2026) include the hardware results.
+All three targets passed that round of automated checks. The ARM64 store and audio worklet follow-ups are covered in the current review above. The packed Pi 5 release ran on 2 GB hardware with V3D acceleration. The [build sizes and Stress measurements](MEASUREMENTS.md#release-review-december-26-2026) include the hardware results.
 
 ## What changed
 
@@ -39,7 +69,7 @@ The [Pi measurements](MEASUREMENTS.md#pi-5-windowed-playback) explain a Mesa err
 
 The dependency audit found zero vulnerability matches among 255 locked packages against 1,691 RustSec advisories at `bc59f0e1` on December 24. It reported one maintenance warning for `ttf-parser 0.25.1` through `fontdue`. [RustSec lists no patched version](https://rustsec.org/advisories/RUSTSEC-2026-0192.html). Track the font renderer's upgrade path. Local `cargo deny --locked check` passed. Clippy reported warnings including large variants, argument counts and fixed-size chunks. The review checks specific protections and does not certify the sandbox.
 
-## Remaining release checks
+## Follow-up items recorded at 56ada05
 
 1. **Before ARM64 sign-off**, verify the separately tracked AArch64 multi-byte store fix and its specific regression on the hardware. The existing workspace tests passed on the Pi, including the bounds tests. This branch does not include the separate fix.
 2. **Before audio sign-off**, check the separately tracked worklet stall and drift changes. Windowed Stress reported zero audio underruns on the Pi, including a 60-second run. The underrun counter cannot establish long-term synchronization or audible quality.

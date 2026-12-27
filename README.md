@@ -65,13 +65,13 @@ Zeus 2 is a **retro game console for Windows, Linux and Raspberry Pi 5**. Each g
 
 | Platform | CPU target | Packed player |
 | --- | --- | ---: |
-| Windows | x86-64-v3 | **6.28 MB** |
-| Linux | x86-64-v3 | **5.93 MB** |
-| Raspberry Pi 5 | Cortex-A76, 64-bit Linux | **5.36 MB** |
+| Windows | x86-64-v3 | **6.36 MB** |
+| Linux | x86-64-v3 | **6.00 MB** |
+| Raspberry Pi 5 | Cortex-A76, 64-bit Linux | **5.42 MB** |
 
-All three builds require a **Vulkan 1.3 driver** and include SDL3. The Windows and Linux players need a processor with AVX2, FMA and BMI2 (x86-64-v3: Intel Haswell or AMD Excavator and later); on an older one Zeus 2 says so and exits. The standalone Windows executable also includes the C runtime. Linux and Pi 5 use the system C and C++ runtimes (`libstdc++.so.6`).
+All three builds require a **Vulkan 1.3 driver** for games and include SDL3. Windowed games require synchronized Vulkan presentation (FIFO), including with `--copy`. A software renderer can still show the library and settings. The Windows and Linux players need a processor with AVX2, FMA and BMI2 (x86-64-v3: Intel Haswell or AMD Excavator and later); on an older one Zeus 2 says so and exits. The standalone Windows executable also includes the C runtime. Linux and Pi 5 use the system C and C++ runtimes (`libstdc++.so.6`).
 
-Sizes are in decimal MB for the [measured AV1 builds](MEASUREMENTS.md). The player unpacks itself in memory at launch. On the earlier Pi 5 build at `3e635b0`, this added about **59 ms per process**, once for the console and again for each game worker.
+Sizes are in decimal MB for the [internal async SDK builds](MEASUREMENTS.md#async-sdk-readiness). The player unpacks itself in memory at launch. On the earlier Pi 5 build at `3e635b0`, this added about **59 ms per process**, once for the console and again for each game worker.
 
 <p align="center">
   <strong>No cloud. No subscriptions. No networking. Just games.</strong><br>
@@ -175,7 +175,7 @@ python tools/build.py --out target/release
 python tools/build.py --cart --out target/release
 ```
 
-If an incremental build cannot link `Zeus_SDLCapture` or `Zeus_SDLCollect`, rebuild the cached SDL library. For example, on Windows run `cargo clean -p sdl3-sys --target-dir target/dist-s --target x86_64-pc-windows-msvc --release` for the default release build or `cargo clean -p sdl3-sys --profile checks` for the tests, then repeat the build.
+If an incremental build cannot link `Zeus_SDLCapture`, `Zeus_SDLCollect` or `Zeus_SDLFinishCaptures`, rebuild the cached SDL library. For example, on Windows run `cargo clean -p sdl3-sys --target-dir target/dist-s --target x86_64-pc-windows-msvc --release` for the default release build or `cargo clean -p sdl3-sys --profile checks` for the tests, then repeat the build.
 
 The first build produces the `zeus2` player. The second produces `zeus-cart`, the separate developer tool for packing and validating games. Both use **`-Os`** by default.
 
@@ -205,7 +205,9 @@ python tools/check-languages.py
 
 The video check requires FFmpeg. It remuxes the bundled example into IVF and ordinary and fragmented MP4, runs ordinary and Turbo cartridges, checks seeking and single-tile rejection and compares texture readback with CPU copies. Add `--threads 1 4 --tiles 2x2` to measure decoding with libaom test clips. Run again with `--tiles 2x1` for comparison.
 
-[CI](.github/workflows/ci.yml) runs the workspace tests on Windows and Linux for every push. It also packs the checks-profile player and isolation test, checks the player version, runs the sandboxed worker and checks the player and packer notices for missing licence texts.
+To test physical presentation, run `python tools/check-display.py target/release/zeus2 target/games/spin.zcart` after the example check. Append `.exe` to the player name on Windows. This opens two windows in succession and verifies ordered submissions, pause, resizing and PNG captures. Run `python tools/check-languages.py --packaged` to check the SDK beside the tools. Set `ZEUS_BIN` for a different installation.
+
+[CI](.github/workflows/ci.yml) runs workspace tests and builds and packs all three game starters on Windows and Linux for every push. Linux additionally checks the generated Rust bindings, runs all three SDKs on software Vulkan and exercises audio decoding. It also packs the checks-profile player and isolation test, checks the player version, runs the sandboxed worker and checks the player and packer notices for missing licence texts.
 
 The example checks exercise the actual worker, verify graphics and audio output, and use temporary profiles. The usability checks include updating a game, saving during shutdown and reopening the on-screen keyboard. The Python checks use system libzstd as an independent reader and writer. They use `libzstd.so.1` on Linux or Git for Windows' `mingw64/bin/libzstd.dll`. Set `ZEUS_LIBZSTD` to override the library path. For cross-builds, copy the generated cartridges and both `tools/check-player.py` and `tools/checked_zstd.py` to the target and run `python3 tools/check-player.py ./zeus2 path/to/carts`.
 

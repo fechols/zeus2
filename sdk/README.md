@@ -135,7 +135,13 @@ Windowed modes present pictures in order at the display refresh rate or a lower 
 
 The C library is wasi-libc: `malloc`, `printf`, `pthread` and the rest are there. A game has no files but its own (through `fetchArrayBuffer`) and its saves, no network, and no clock but `performanceNow` and the C library's.
 
+### AudioWorklet timing
+
+Zeus processes 128 audio frames per quantum at 48 kHz. Each AudioWorklet node has two quanta (about 5.33 ms) to return its output. A missed deadline produces silence for that quantum. The renderer discards late output so a stall cannot permanently shift later audio. Keep file I/O, allocation and long-running operations out of the processor callback.
+
 ### Lifecycle and saves
+
+During play, a Rust task parked on `device.lost().await` can remain registered for the lifetime of the game. On close, only tasks that can run and active operations keep the shutdown loop running. Submit final work from `EVENT_PAGEHIDE` and await the save directly. A task waiting for an unrelated future event may never wake up.
 
 Replace the starter source with [checkpoint.cpp](examples/checkpoint.cpp) or [checkpoint.rs](examples/checkpoint.rs). Run the same cartridge twice to see the count advance. Both examples keep the listener alive through shutdown and report whether the save was committed.
 

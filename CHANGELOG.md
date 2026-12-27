@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- Rust listeners waiting for GPU device loss no longer delay shutdown. Final saves still run through the shared event loop.
+- Windowed gameplay requires a Vulkan FIFO swapchain. The menu remains available when the renderer falls back to software.
+- AudioWorklet output stays on the audio timeline after a processor stall. The Pi has an extra 8 ms of playback reserve.
+- On ARM64, Zeus checks multi-byte stores before writing across the end of Wasm memory.
 - Rust joins C and C++ as a game language. The packaged SDK includes Cargo bindings, project creation and hot reload.
 - Rebuild games against the new async ABI. C uses `WebPromise`, C++23 adds owning handles and coroutine futures, and Rust uses `Future` and `Arc`. WebGPU keeps `WGPUFuture` and requires async pipeline creation.
 - Asset, storage, compression, audio and video work can overlap gameplay. Checkpoints commit in order and the console drains final saves during shutdown.

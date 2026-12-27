@@ -1,5 +1,32 @@
 # Zeus 2 release measurements
 
+## Async SDK readiness
+
+Internal builds on December 26, 2026 from `f0af48f`. All three use `-Os`, the pinned nightly and the normal UPX settings. The Linux and Pi builds used the Ubuntu 22.04 cross-build host. Performance results for the Pi were measured on the physical board.
+
+| Player | Linked bytes | Packed bytes | Packer bytes |
+| --- | ---: | ---: | ---: |
+| Windows x64 | 17,068,544 | 6,364,160 | 3,347,456 |
+| Linux x64 | 14,980,520 | 6,004,904 | 2,257,176 |
+| Raspberry Pi 5 | 13,105,168 | 5,423,172 | 2,192,856 |
+
+### Picture order and audio
+
+`tools/check-display.py` runs Spin headlessly for 120 pictures, then in two five-second windows using default and forced-copy transport. Both machines drained all headless pictures in order and saved two 1280 by 720 screenshots followed by a 960 by 540 screenshot. Windows submitted 286 pictures in each window. The Pi submitted 305 and 304. Each count matched the final sequence number. These measure submissions to the presentation API.
+
+The following windowed Stress runs used the same cartridge. FPS and frame interval omit the two-second warmup. Total pictures include it. The two counters in the measured interval use the same warmup cutoff.
+
+| Hardware | Duration | Total pictures | FPS | 95th percentile interval | Missed input ticks | Audio underruns |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Windows, RTX 5080 | 15 s | 901 | 60.01 | 18.58 ms | 0 | 0 |
+| Pi 5, 2 GB, V3D, Wayland | 60 s | 2,926 | 48.73 | 31.25 ms | 95 | 0 |
+
+On the Pi the first run recorded one underrun and 62 missed input ticks. After servicing completed audio during display waits and raising the Pi playback reserve from 24 to 32 ms, the repeat showed zero underruns and 95 missed input ticks out of 7,208 scheduled. Neither run showed throttling. More runs are needed to characterize input variability. The previously documented Mesa probe message still appeared before successful V3D rendering.
+
+### Rust shutdown
+
+The original Windows test took about 1,750 ms to exit with a passive GPU loss listener. The new test compares the median of three exits for each version of the checkpoint example, subtracting startup and play time. With the packaged SDK, Windows measured 55 ms without the listener and 62 ms with it. Linux under WSL measured 12 and 18 ms. Both differences are within the 250 ms allowance.
+
 ## 8-bit AV1 playback, December 26, 2026
 
 Release builds on top of `b8b19a5`, Rust and native code at `-Os`, packed with the usual UPX settings. All three release audits reported only `bitdepth_8` for `rav1d-safe` 0.8.1. The same-machine Windows baseline was 14,161,408 bytes linked and 5,383,168 packed. Video added 899,584 packed bytes (878.5 KiB).
