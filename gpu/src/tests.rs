@@ -941,6 +941,7 @@ fn preparing_a_surface_preserves_the_active_generation_until_commit() {
     let (tx, rx) = std::sync::mpsc::channel();
     e.set_vram_budget(held);
     assert_eq!(e.begin_resize(&ram, surface, config(16), &tx), Err(1));
+    assert!(!e.out_of_memory);
     assert_eq!(e.surface.texture.as_ref().unwrap().width(), 8);
     e.set_vram_budget(u64::MAX);
     let id = e.begin_resize(&ram, surface, config(16), &tx).unwrap();
@@ -964,6 +965,37 @@ fn preparing_a_surface_preserves_the_active_generation_until_commit() {
     e.reap_cancelled();
     assert_eq!(e.surface.texture.as_ref().unwrap().width(), 16);
     assert_eq!(e.vram_held(), e.surface_held);
+}
+
+#[test]
+fn a_synchronous_configure_waits_for_a_superseded_resize() {
+    let ram = Ram::new();
+    let Some((mut e, instance, device)) = engine(&ram) else {
+        return;
+    };
+    let surface = e.call(&ram, call::INSTANCE_CREATE_SURFACE, &[instance, 0]);
+    let config = |width| {
+        ram.put(abi::SurfaceConfiguration {
+            device: device as u32,
+            format: abi::enums::texture_format::RGBA8_UNORM,
+            width,
+            height: 4,
+            ..Default::default()
+        })
+    };
+    e.call(&ram, call::SURFACE_CONFIGURE, &[surface, config(8)]);
+    let (tx, rx) = std::sync::mpsc::channel::<Box<dyn FnOnce() + Send>>();
+    let id = e.begin_resize(&ram, surface, config(16), &tx).unwrap();
+    let worker = std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        rx.recv().unwrap()()
+    });
+    e.call(&ram, call::SURFACE_CONFIGURE, &[surface, config(12)]);
+    assert!(e.resize.is_none());
+    assert_eq!(e.surface.texture.as_ref().unwrap().width(), 12);
+    assert_eq!(e.vram_held(), e.surface_held);
+    assert_eq!(e.poll_resize(0, id, false), Some(5));
+    worker.join().unwrap();
 }
 
 #[test]

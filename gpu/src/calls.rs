@@ -171,7 +171,7 @@ impl Calls for Engine {
                     0 => wgpu::TextureUsages::RENDER_ATTACHMENT,
                     usage => conv::texture_usage(usage)?,
                 };
-                self.cancel_resize();
+                self.cancel_resize_and_wait();
                 // The surface's memory is the cartridge's too; what it had
                 // is given back first.
                 let old = std::mem::take(&mut self.surface_held);

@@ -173,7 +173,12 @@ impl Engine {
         let id = self.resize_id.checked_add(1).ok_or(QUOTA)?;
         // Copy mode includes pitch padding. Reserve enough for fallback too.
         let reserved = screen::Surface::bytes(c.width, c.height, false);
-        self.hold(reserved).map_err(|_| QUOTA)?;
+        if self.hold(reserved).is_err() {
+            // The refusal is reported through the promise, not as the next
+            // refused call's error type.
+            self.out_of_memory = false;
+            return Err(QUOTA);
+        }
         self.resize_id = id;
         let (tx, result) = mpsc::channel();
         let gpu = self.device.clone();
@@ -235,6 +240,16 @@ impl Engine {
             p.cancelled = true;
         }
         self.reap_cancelled();
+    }
+    // A synchronous configure needs the allocator back before it chooses
+    // between shared and copied pictures. The job never takes the engine.
+    pub(super) fn cancel_resize_and_wait(&mut self) {
+        self.acquired = None;
+        let Some(p) = self.resize.take() else { return };
+        if let Ok((allocate, _)) = p.result.recv() {
+            self.surface.allocate = allocate;
+        }
+        self.give(p.reserved);
     }
     pub(super) fn reap_cancelled(&mut self) {
         let Some(p) = &self.resize else { return };
