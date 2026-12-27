@@ -417,33 +417,39 @@ fn asset(s: &Shared, url: &str, op: u32, offset: u64, room: u64) -> Result<Value
         start..start + (size - start).min(room as usize)
     };
     if let Some(tex) = s.game.manifest.textures.get(name).filter(|_| !query.is_empty()) {
-        let data = s.game.file(name)?;
-        let result = if query == "info" {
-            let i = tex.info(&data, s.compression)?;
-            [
-                super::web::format(&i.format),
-                i.width,
-                i.height,
-                i.levels,
-                i.layers,
-                i.faces,
-            ]
-            .into_iter()
-            .flat_map(u32::to_le_bytes)
-            .collect()
-        } else {
-            let number = |key| {
-                query
-                    .split('&')
-                    .find_map(|p| p.strip_prefix(key)?.parse().ok())
-                    .unwrap_or(0)
+        let mut last = s.fetched.lock().unwrap();
+        if last.0 != url {
+            let data = s.game.file(name)?;
+            let result = if query == "info" {
+                let i = tex.info(&data, s.compression)?;
+                [
+                    super::web::format(&i.format),
+                    i.width,
+                    i.height,
+                    i.levels,
+                    i.layers,
+                    i.faces,
+                ]
+                .into_iter()
+                .flat_map(u32::to_le_bytes)
+                .collect()
+            } else {
+                let number = |key| {
+                    query
+                        .split('&')
+                        .find_map(|p| p.strip_prefix(key)?.parse().ok())
+                        .unwrap_or(0)
+                };
+                tex.image(&data, s.compression, number("level="), number("layer="))?
             };
-            tex.image(&data, s.compression, number("level="), number("layer="))?
-        };
+            *last = (url.to_string(), Arc::new(result));
+        }
+        let result = last.1.clone();
+        drop(last);
         return Ok(match op {
             11 => Value::Number(result.len() as u64),
             12 => Value::Data(result[range(result.len())].to_vec()),
-            _ => Value::Data(result),
+            _ => Value::Data(result.to_vec()),
         });
     }
     if op == 11 {

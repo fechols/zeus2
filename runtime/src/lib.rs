@@ -53,6 +53,9 @@ pub(crate) struct Shared {
     /// The ranks whose startup is over: every thread of one may then ask
     /// for rumble or the pointer.
     running: Vec<AtomicBool>,
+    /// The texture last made ready for this console's GPU, by its URL: a
+    /// fetch asks for its size and then its bytes, often in parts.
+    fetched: Mutex<(String, Arc<Vec<u8>>)>,
     jobs: jobs::Jobs,
     stream_id: std::sync::atomic::AtomicU32,
     compression: u32,
@@ -414,6 +417,7 @@ pub fn play(
         keyboard: Default::default(),
         sensors: (0..pins.len().max(1)).map(|_| Default::default()).collect(),
         running: (0..pins.len().max(1)).map(|_| Default::default()).collect(),
+        fetched: Default::default(),
         jobs: jobs::Jobs::new(budget)?,
         stream_id: std::sync::atomic::AtomicU32::new(1),
         compression: gpu.compression(),
