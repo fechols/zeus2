@@ -130,6 +130,14 @@ static void corrupt(WebPromise p, void *user) {
     webPromiseRelease(streamWrite(decompressionStream(fmt), bytes));
     webBufferRelease(bytes);
 }
+/* More operations in one turn than one rank once had room for. */
+enum { BURST = 300 };
+static unsigned burst;
+static void counted(WebPromise p, void *user) {
+    if (webPromiseGetState(p) != WEB_FULFILLED) exit(9);
+    webBufferRelease(webPromiseTakeBuffer(p));
+    if (++burst == BURST) then(getFile("count"), resume);
+}
 static void start(WebPromise p, void *user) {
     WebBuffer bytes = webPromiseTakeBuffer(p);
     webBufferRead(bytes, 0, &mode, 1);
@@ -140,7 +148,7 @@ static void start(WebPromise p, void *user) {
         bytes = webBufferCopy("data", 4);
         then(compressArrayBuffer(fmt, bytes), corrupt);
         webBufferRelease(bytes);
-    } else then(getFile("count"), resume);
+    } else for (int i = 0; i < BURST; i++) then(fetchRange("answer.spv", 0, 1), counted);
 }
 void webStartup(void) { then(fetchRange("mode", 0, 1), start); }
 int main(void) { return 0; }

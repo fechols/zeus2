@@ -4,18 +4,23 @@ use super::*;
 use crate::compression::Stream;
 use std::{
     collections::HashMap,
-    sync::mpsc::{SyncSender, sync_channel},
+    sync::mpsc::{Sender, channel},
 };
 
-const LIMIT: usize = 256;
+/// The operations one rank may have unfinished at a time. A finished one
+/// waits for its rank to collect it and takes no other's place.
+const PENDING: usize = 1024;
+/// Results in all, collected or not.
+const RESULTS: usize = 1 << 16;
 const QUOTA: u64 = 1;
 const MISSING: u64 = 2;
 const INVALID: u64 = 3;
 const REFUSED: u64 = 4;
 const ABORTED: u64 = 5;
 type Job = Box<dyn FnOnce() + Send>;
-fn worker(name: &str) -> Result<SyncSender<Job>> {
-    let (send, recv) = sync_channel::<Job>(LIMIT);
+// What is queued for a worker is bounded by what its ranks may have unfinished.
+fn worker(name: &str) -> Result<Sender<Job>> {
+    let (send, recv) = channel::<Job>();
     std::thread::Builder::new().name(name.into()).spawn(move || {
         while let Ok(run) = recv.recv() {
             run()
@@ -58,6 +63,11 @@ struct Table {
     devices: std::collections::HashSet<u32>,
 }
 impl Table {
+    /// Whether `owner` may begin another operation, leaving `spare` of its own free.
+    fn room(&self, owner: usize, spare: usize) -> bool {
+        self.results.len() < RESULTS
+            && self.results.values().filter(|r| r.0 == owner && r.1.is_none()).count() < PENDING - spare
+    }
     fn id(&mut self) -> Option<u32> {
         self.next = self.next.checked_add(1)?;
         Some(self.next)
@@ -97,11 +107,11 @@ pub(super) enum Worker {
 pub(super) struct Jobs {
     table: Mutex<Table>,
     budget: Arc<zap::Budget>,
-    storage: SyncSender<Job>,
-    assets: SyncSender<Job>,
-    streams: SyncSender<Job>,
-    media: SyncSender<Job>,
-    controls: SyncSender<Job>,
+    storage: Sender<Job>,
+    assets: Sender<Job>,
+    streams: Sender<Job>,
+    media: Sender<Job>,
+    controls: Sender<Job>,
     writes: AtomicUsize,
     pub closing: AtomicBool,
     pub save_failed: AtomicBool,
@@ -135,7 +145,7 @@ impl Jobs {
     }
     pub fn release_context(&self, shared: Arc<Shared>, handle: u32) -> Result<()> {
         self.controls
-            .try_send(Box::new(move || {
+            .send(Box::new(move || {
                 shared.audio.control(handle, 3);
             }))
             .map_err(|_| anyhow::anyhow!("audio control queue full"))
@@ -145,7 +155,7 @@ impl Jobs {
     }
     pub fn device(&self, owner: usize, active: bool) -> u32 {
         let mut t = self.table.lock().unwrap();
-        if t.results.len() >= LIMIT - 16 {
+        if !t.room(owner, 16) {
             return 0;
         }
         let Some(id) = t.id() else { return 0 };
@@ -201,7 +211,7 @@ impl Jobs {
         let mut t = self.table.lock().unwrap();
         // Keep slots for storage even when a decoder has saturated the queue.
         let save = worker == Worker::Storage;
-        if t.results.len() >= LIMIT - if save { 0 } else { 16 } {
+        if !t.room(owner, if save { 0 } else { 16 }) {
             return 0;
         }
         let Some(id) = t.id() else { return 0 };
@@ -218,7 +228,7 @@ impl Jobs {
         }
         let shared = sh.clone();
         if tx
-            .try_send(Box::new(move || {
+            .send(Box::new(move || {
                 let job = &shared.jobs;
                 let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(&shared, id)));
                 let value = match res {
@@ -595,13 +605,21 @@ mod tests {
         let pending = jobs.device(1, true);
         jobs.acknowledge(completed, ipc::DeviceResult::Complete);
         jobs.acknowledge(completed, ipc::DeviceResult::Refused);
-        for _ in 0..LIMIT {
+        for _ in 0..PENDING {
             jobs.device(1, true);
         }
         assert_eq!(jobs.device(1, true), 0);
+        // One rank's unfinished work takes no room from another, and what
+        // has finished and waits to be collected takes none at all.
+        assert_ne!(jobs.device(0, true), 0);
+        for _ in 0..PENDING {
+            let id = jobs.device(2, true);
+            assert_ne!(id, 0);
+            jobs.acknowledge(id, ipc::DeviceResult::Complete);
+        }
         jobs.close();
         let t = jobs.table.lock().unwrap();
-        assert_eq!(t.results.len(), LIMIT - 16);
+        assert_eq!(t.results.len(), 2 * PENDING - 16 + 2);
         assert_eq!(t.results[&completed], (0, Some([0, 1, 0])));
         assert_eq!(t.results[&pending], (1, Some([ABORTED, 0, 0])));
         assert!(t.devices.is_empty());
