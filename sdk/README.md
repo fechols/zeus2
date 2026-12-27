@@ -434,7 +434,7 @@ The startup section reports the actual rank count in `ranks` and the combined me
 | `log` | The last 2,048 characters the game logged, including the reason for a trap |
 | `log_cut` | True if the game logged more than 1 MiB. Standard error stops repeating the log there and `log` still holds its end |
 
-`--input 60:a,90:,120:right+a` plays a controller: A is held from frame 60, nothing from frame 90, right and A from frame 120. The buttons are `a b x y lb rb select start guide ls rs up down left right`.
+`--input 60:a,90:,120:right+a` plays a controller: A is held from frame 60, nothing from frame 90, right and A from frame 120. A `--seconds` run turns frames as fast as it can, so there the plan follows the clock at 60 frames a second: A is held from one second in. The buttons are `a b x y lb rb select start guide ls rs up down left right`.
 
 ## While you work
 

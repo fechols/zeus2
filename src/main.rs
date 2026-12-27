@@ -296,6 +296,9 @@ fn headless(opts: Options, root: PathBuf, mut settings: library::Settings, repor
         None if opts.test_input => Some(input::Script::new()?),
         None => None,
     };
+    if let Some(script) = &mut devices {
+        script.timed = opts.seconds.is_some() && opts.fixed_step.is_none();
+    }
     let mut player = sandbox::Session::open(&path)?;
     let digest = player.digest.clone();
     let title = player.manifest.title.clone();

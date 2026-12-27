@@ -508,6 +508,11 @@ const NAMES: [(&str, Button); 15] = [
 pub struct Script {
     /// `--input`: from each frame on, the buttons held.
     plan: Option<Vec<(u32, Vec<Button>)>>,
+    /// A wall-clock run turns as many frames as it can, so its plan
+    /// follows elapsed time instead, at 60 frames a second.
+    pub timed: bool,
+    /// The last frame of the plan that was applied.
+    reached: Option<u32>,
     input: Input,
     pump: sdl3::EventPump,
     pad: sdl3::joystick::Joystick,
@@ -558,7 +563,7 @@ impl Script {
         input.pads = [Some(Pad { id: pad.id(), device }), None, None, None];
         input.events.clear();
         input.push(GAMEPADCONNECTED, |_| {});
-        Ok(Self { plan: None, input, pump, pad, motion, _sdl: sdl })
+        Ok(Self { plan: None, timed: false, reached: None, input, pump, pad, motion, _sdl: sdl })
     }
     /// What frame `n` sends: gamepads, events, and readings of the sensors
     /// in `wanted`.
@@ -575,7 +580,10 @@ impl Script {
             }
         };
         if let Some(plan) = &self.plan {
-            for (_, held) in plan.iter().filter(|step| step.0 == n) {
+            // A slow turn can pass several steps. Apply each once, in order.
+            let n = if self.timed { (elapsed_ms * 0.06) as u32 } else { n };
+            let reached = self.reached.replace(n);
+            for (_, held) in plan.iter().filter(|step| step.0 <= n && reached.is_none_or(|r| step.0 > r)) {
                 for (_, button) in NAMES {
                     let _ = self.pad.set_virtual_button(button as u32, held.contains(&button));
                 }
