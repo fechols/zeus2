@@ -129,10 +129,57 @@ timeout 12 "$bin/zeus2" "$cart" --data "$out/data" --copy --dev-saves \
 expect 'saved on pagehide'
 echo "Quitting a game asleep in its frame passed"
 
+# Each data directory starts with a single, unplayed cartridge. A scan,
+# including a refresh, must never start it. One input wakes the hidden UI.
+mkdir -p "$out/shelf"
+browse() {
+    "$bin/zeus2" --copy --games "$out/shelf" --data "$out/$1" --shell-script "wait:1000 $2" \
+        >"$report" 2>"$log" || fail "$2"
+}
+check_slot() {
+    "$bin/zeus2" "$cart" --headless --data "$out/$1" --frames 2 >"$report" 2>"$log" || fail "reading slot"
+    expect "build 5, previous $2"
+    if grep -q 'attract active' "$log"; then fail "headless attract"; fi
+}
+build tools/usability.c -DBUILD=5 -DTEST_SHELF -DTEST_ATTRACT
+cp "$cart" "$out/shelf/test.zcart"
+browse demo "rescan wait:600"
+if grep -q 'Preview requested' "$log"; then fail "automatic launch on scan"; fi
+browse demo "hover:640,540 wait:1800 spectate wait:550 ok wait:600"
+expect "Preview ready"
+expect 'attract active'
+if grep -Eq 'control transferred|Preview takeover' "$log"; then fail "wake also played"; fi
+test ! -e "$out/demo/saves" || fail "preview touched real saves"
+if [ -f "$bin/zeus2.exe" ]; then python_cmd=python; else python_cmd=python3; fi
+"${PYTHON:-$python_cmd}" tools/checked_zstd.py "$out/demo/library.json.zst" > "$out/demo.json"
+expect '"recent": \[\]' "$out/demo.json"
+expect '"seconds": 0' "$out/demo.json"
+expect '"approved": {}' "$out/demo.json"
+browse demo "right wait:1800 up wait:600 ok wait:550 ok wait:1200"
+expect 'Preview takeover'
+expect 'control transferred'
+[ "$(grep -c 'build 5, previous' "$log")" = 1 ] || fail "game restarted on takeover"
+check_slot demo 0
+build tools/usability.c -DBUILD=5 -DTEST_SHELF
+cp "$cart" "$out/shelf/test.zcart"
+browse ordinary "hover:640,540 wait:1800 ok wait:1200"
+expect 'Preview takeover'
+check_slot ordinary 5
+
+# An update sees a blank set until sharing is explicitly authorized.
+build tools/usability.c -DBUILD=6 -DTEST_SHELF -DTEST_ATTRACT
+cp "$cart" "$out/shelf/test.zcart"
+browse ordinary "right wait:1600 ok wait:350 back"
+expect 'build 6, previous 0'
+if grep -Eq 'Preview takeover|previous 5' "$log"; then fail "preview bypassed trust prompt"; fi
+browse ordinary "right wait:1600 ok wait:350 down ok wait:1800"
+expect 'build 6, previous 0'
+expect 'build 6, previous 5'
+echo "Explicit hover, Spectate, wake, takeover and isolated demo saves passed"
+
 # Use a separate library with no games and operate Settings from the shelf.
 "$bin/zeus2" --copy --games "$out/empty" --data "$out/settings" \
     --shell-script "wait:400 lb down down down ok down ok back" >"$report" 2>"$log" || fail "settings"
-if [ -f "$bin/zeus2.exe" ]; then python_cmd=python; else python_cmd=python3; fi
 "${PYTHON:-$python_cmd}" tools/checked_zstd.py "$out/settings/library.json.zst" > "$out/settings.json"
 expect '"mono": true' "$out/settings.json"
 expect '"vibration": false' "$out/settings.json"

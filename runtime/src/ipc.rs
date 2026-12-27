@@ -7,6 +7,7 @@ pub struct Launch {
     pub locale: String,
     /// Live audio travels independently of frame output.
     pub live: bool,
+    pub preview: bool,
     /// Optional developer cap. Physical placement still determines the maximum.
     pub ranks: u8,
     pub width: u32,
@@ -59,6 +60,7 @@ pub struct InputTick {
     pub sequence: u64,
     pub timestamp: f64,
     pub hidden: bool,
+    pub preview: bool,
     /// Four `Gamepad` records, as `web.h` lays them out.
     #[serde(with = "serde_bytes")]
     pub gamepads: Vec<u8>,

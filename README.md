@@ -25,6 +25,7 @@ Zeus 2 is a **retro game console for Windows, Linux and Raspberry Pi 5**. Each g
 - **120 Hz input.** Games can read each controller, motion, keyboard, mouse, touch and pen sample between pictures. A game drawing at 30 FPS can take four control steps per picture.
 - **Motion controls and rumble.** Games can use gyroscopes, accelerometers and trigger vibration on compatible hardware.
 - **More ways to play.** Keyboard, mouse, touch and pen input are built in.
+- **Watch the arcade come to life.** Hover over a cartridge to start it behind the shelf. Choose Spectate to watch its title screen or demo fill the display.
 - **Stay in the game.** Open the console menu to pause, restart, take a screenshot or adjust sound and display settings.
 
 ## 🖥️ Modern graphics
@@ -47,7 +48,7 @@ Zeus 2 is a **retro game console for Windows, Linux and Raspberry Pi 5**. Each g
 - **64 MiB of save space per game, per profile**, with backup, restore and individual file recovery on removable drives
 - PIN-protected family controls with age restrictions and daily limits that count active play
 - Console-wide mono sound and a vibration switch for every game
-- Adjustable menu size, high contrast and controller stick deadzones
+- Adjustable menu size, high contrast, reduced motion and controller stick deadzones
 - Nine interface languages, with Japanese and Simplified Chinese available when suitable fonts are installed
 
 ## ⚙️ Under the hood
@@ -94,14 +95,22 @@ zeus2 game.zcart
 | --- | --- |
 | Open the in-game menu | Touch the screen with three fingers, press Guide or Esc, press Start + Select on the same controller, or hold Start for one second |
 | Return to the game from its menu | Start, Esc or Guide |
+| Preview a cartridge | Hover or tap it, move left or right with the arrow keys or controller, scroll or swipe |
+| Spectate | Space, Up or the Spectate button. The shelf also fades after 8 seconds of inactivity with a live picture |
+| Return from Spectate | Move the pointer, tap or press a button or key. This first input only wakes the shelf |
+| Play | Enter, the primary controller button, Play or a second tap on the selected cartridge |
 | Switch shelf tabs | Page Up / Page Down or LB / RB |
-| Game details and saves | F2 or Y |
+| Game details and saves | Down, F2 or Y |
 | Search | F3 or X |
 | Retry a library scan | F5 or select the retry button |
 | Toggle fullscreen | F11 or Alt+Enter |
 | Save a screenshot | F12 on the shelf or in a game |
 | Close Zeus 2 | Back on the first shelf tab, then confirm |
 | On-screen keyboard | The left face button erases and Start accepts |
+
+**Live previews.** Choosing a cartridge starts its sandbox immediately. The game takes its usual time to boot. Opening the library, rescanning it or connecting a drive alone never starts a game. The shelf shows artwork until the first picture arrives. The game runs with neutral controls and 35% of the usual audio level while you browse. Spectate hides the interface and cursor and brings the sound back to the selected volume. Mute still applies. Use **Reduce motion** in Settings for instant transitions.
+
+Press Play to take over the running game, even during startup. Moving to another cartridge discards the preview. Age and time limits apply, and only Play records history, counts playing time or lets a cartridge publish saves. Updated cartridges preview with an empty save set until you decide whether to start fresh or share saves. Sharing restarts the game so it can load the earlier saves.
 
 The hints at the bottom of the shelf name the buttons of the controller last used (Xbox, PlayStation or Nintendo), or the keys. A game without cover art gets a pixel-art cartridge based on its ID. It keeps the same design across updates and language changes.
 

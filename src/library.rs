@@ -149,6 +149,7 @@ pub struct Console {
     pub deadzone: u8,
     pub scale: u16,
     pub contrast: bool,
+    pub reduce_motion: bool,
 }
 impl Default for Console {
     fn default() -> Self {
@@ -164,6 +165,7 @@ impl Default for Console {
             deadzone: 10,
             scale: 100,
             contrast: false,
+            reduce_motion: false,
         }
     }
 }
@@ -190,6 +192,7 @@ impl Settings {
         system.refresh_memory();
         zeus_runtime::ipc::Launch {
             live: false,
+            preview: false,
             ranks: 64,
             available_bytes: system.available_memory(),
             locale: self.locale.clone(),

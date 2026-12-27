@@ -26,6 +26,10 @@ uint32_t requestAnimationFrame(FrameRequestCallback callback);
 void cancelAnimationFrame(uint32_t id);
 double performanceNow(void);                     /* performance.now() */
 void windowClose(void);                          /* window.close() */
+/* Zeus extension. True during a shelf demo (including Spectate), false
+ * from the first playable tick. Importing this call opts into discarding
+ * provisional demo writes on takeover. */
+bool zeusIsAttractMode(void);
 bool documentHidden(void);                       /* document.hidden */
 /* window.innerWidth and innerHeight: the size of picture the player has
  * chosen in the console's settings, which is the one to configure a

@@ -40,6 +40,7 @@ pub(crate) struct Shared {
     restore_affinity: Box<dyn Fn() + Send + Sync>,
     game: Game,
     launch: Launch,
+    preview: AtomicBool,
     start: Instant,
     broker: Mutex<(Box<dyn Write + Send>, Box<dyn Read + Send>)>,
     input: input::Feed,
@@ -405,6 +406,7 @@ pub fn play(
     }
     let shared = Arc::new(Shared {
         game,
+        preview: AtomicBool::new(launch.preview),
         launch,
         start: Instant::now(),
         broker: Mutex::new((Box::new(tx), Box::new(rx))),

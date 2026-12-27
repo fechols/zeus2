@@ -32,6 +32,7 @@ pub(crate) fn import(ns: &str, name: &str) -> Option<Host> {
         ("web.v2", "audio") => audio,
         ("web.v2", "codecs") => codecs,
         ("web.v2", "demux") => demux,
+        ("zeus", "attract") => |c, _| Ok(c.data.preview.load(Acquire) as u64),
         ("zeus", "rank") => |c, _| Ok(c.data.rank as u64),
         ("zeus", "ranks") => |c, _| Ok(c.data.team.as_ref().map_or(1, |t| t.bus.memories.len() as u64)),
         ("zeus", "frame_rank") => |c, a| Ok(c.data.team.as_ref().filter(|_| !c.data.helper)
@@ -160,6 +161,9 @@ fn event(c: &mut Call<'_>, a: &[u64]) -> Result<u64> {
 /// `GamepadHapticActuator.playEffect`: (pad, milliseconds, then four doubles).
 fn effect(c: &mut Call<'_>, a: &[u64]) -> Result<u64> {
     let f = |i: usize| f64::from_bits(a[i]).clamp(0., 1.) as f32;
+    if c.data.preview.load(Acquire) {
+        return Ok(c.data.jobs.device(c.data.rank, false) as u64);
+    }
     let mut list = c.data.effects.lock().unwrap();
     if list.len() >= 32 {
         return Ok(0);
@@ -181,6 +185,9 @@ fn effect(c: &mut Call<'_>, a: &[u64]) -> Result<u64> {
 }
 /// `requestPointerLock` and `exitPointerLock`.
 fn pointer_lock(c: &mut Call<'_>, a: &[u64]) -> Result<u64> {
+    if c.data.preview.load(Acquire) {
+        return Ok(c.data.jobs.device(c.data.rank, false) as u64);
+    }
     let mut lock = c.data.pointer_lock.lock().unwrap();
     c.data.jobs.acknowledge(lock.1, ipc::DeviceResult::Refused);
     let request = a[0] != 0;
@@ -214,6 +221,9 @@ fn sensor_read(c: &mut Call<'_>, a: &[u64]) -> Result<u64> {
 /// `navigator.virtualKeyboard.show()` and `hide()`. Each `show` has a
 /// number of its own, so one after the player put the keyboard away is new.
 fn keyboard(c: &mut Call<'_>, a: &[u64]) -> Result<u64> {
+    if c.data.preview.load(Acquire) {
+        return Ok(0);
+    }
     let shows = &c.data.keyboard;
     shows.update(Relaxed, Relaxed, |old| keyboard_request(old, a[0] != 0));
     Ok(0)

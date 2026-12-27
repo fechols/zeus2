@@ -32,6 +32,8 @@ use capture::Captures;
 mod draw;
 mod gestures;
 mod menu;
+mod preview;
+use preview::Preview;
 use draw::{AMBER, CYAN, INK, Keys, Nav, Ui, WHITE};
 use menu::{Action, Menu};
 
@@ -234,6 +236,11 @@ struct Player {
     sensors: u8,
     gestures: gestures::Gestures,
     accounted: u64,
+    preview: bool,
+    /// Keep the game's clock continuous across takeover, bill only active play.
+    preview_time: Duration,
+    gain: f32,
+    target_gain: f32,
     next: Instant,
     fps: f32,
     last: Option<Instant>,
@@ -248,7 +255,7 @@ struct Player {
 }
 impl Player {
     fn finish(mut self, settings: &mut Settings, root: &Path, ui: &Ui, bench: &Bench, report: &mut serde_json::Value, reason: &str) -> Result<()> {
-        let elapsed = self.elapsed();
+        let elapsed = self.elapsed().saturating_sub(self.preview_time);
         if bench.collect {
             *report = self.stats.report(elapsed, ui, self.size, bench.fullscreen);
             report["last_picture_sequence"] = self.last_picture.into();
@@ -325,6 +332,7 @@ impl Player {
                     && !frame.audio.is_empty()
                 {
                     limit(&mut frame.audio);
+                    preview::gain(&mut frame.audio, &mut self.gain, self.target_gain);
                     if c.mono {
                         mix_mono(&mut frame.audio);
                     }
@@ -352,6 +360,23 @@ impl Player {
         let hidden = self.paused.is_some();
         let elapsed = self.elapsed();
         let tick = (elapsed.as_nanos() * INPUT_HZ as u128 / 1_000_000_000) as u64;
+        if self.preview {
+            // A 60 Hz shelf can owe two 120 Hz samples. The worker's
+            // independent simulation and audio keep running at their own rate.
+            self.next_tick = self.next_tick.max(tick.saturating_sub(12));
+            while self.next_tick <= tick {
+                self.sequence += 1;
+                self.session.sample(InputTick {
+                    sequence: self.sequence,
+                    preview: true,
+                    timestamp: self.next_tick as f64 * 1000. / INPUT_HZ as f64,
+                    gamepads: vec![0; 4 * input::GAMEPAD_BYTES],
+                    ..Default::default()
+                })?;
+                self.next_tick += 1;
+            }
+            return Ok(());
+        }
         let visibility = hidden != self.input_hidden;
         if !visibility && (hidden || tick < self.next_tick) { return Ok(()) }
         self.input_hidden = hidden;
@@ -368,7 +393,10 @@ impl Player {
         self.sequence += 1;
         let timestamp = elapsed.as_secs_f64() * 1000.;
         self.session.sample(InputTick {
-            sequence: self.sequence, timestamp, hidden,
+            sequence: self.sequence,
+            timestamp,
+            hidden,
+            preview: false,
             gamepads: if hidden || self.typing() { vec![0; pads.len()] } else { self.gestures.frame(pads) },
             events: self.pressed.deliver(if hidden { vec![] } else { input.events() }),
             sensors: input.sensors(if hidden { 0 } else { self.sensors }, timestamp),
@@ -405,8 +433,9 @@ impl Player {
     /// Ask for a frame when one is due and take one when it has come; true when the game is over.
     fn advance(&mut self, ui: &mut Ui, input: &mut Input, pads: &[u8], sound: Option<&AudioStreamOwner>, c: Console) -> Result<bool> {
         let fps = c.fps;
+        let wait = if self.preview { Duration::ZERO } else { Duration::from_millis(2) };
         if self.stats.startup.is_none() {
-            let Some(startup) = self.session.ready(Duration::from_millis(2))? else {
+            let Some(startup) = self.session.ready(wait)? else {
                 ensure!(self.start.elapsed() < Duration::from_secs(90), "startup timed out");
                 return Ok(false);
             };
@@ -421,12 +450,16 @@ impl Player {
         self.sample(input, pads)?;
         self.ask(fps)?;
         if self.pending.is_some()
-            && let Some(frame) = self.session.receive(self.input_delay().min(Duration::from_millis(2)))?
+            && let Some(frame) = self.session.receive(self.input_delay().min(wait))?
         {
             self.pending = None;
             self.lock_id = frame.lock_id;
             for e in &frame.effects {
-                self.commands.rumble(e, !hidden && c.vibration && input.effect(e), self.elapsed().as_secs_f64() * 1000.);
+                self.commands.rumble(
+                    e,
+                    !self.preview && !hidden && c.vibration && input.effect(e),
+                    self.elapsed().as_secs_f64() * 1000.,
+                );
             }
             self.blocked = frame.blocked;
             self.draining |= frame.done;
@@ -459,7 +492,10 @@ impl Player {
                 self.stats.received(self.elapsed(), [frame.render_us, frame.readback_us, now.elapsed().as_micros() as u64]);
                 self.pixels = (frame.width, frame.height, frame.rgba);
             }
-            if !hidden {
+            if self.preview && frame.lock_id != 0 {
+                self.commands.lock(frame.lock_id, false);
+            }
+            if !hidden && !self.preview {
                 self.pointer_lock = frame.pointer_lock;
                 let typing = self.typing();
                 self.keyboard.0 = frame.keyboard;
@@ -478,6 +514,7 @@ impl Player {
         Ok(false)
     }
     /// The game's picture, and over it the pause menu, the loading screen or the frame rate.
+    #[allow(clippy::too_many_arguments)]
     fn draw(
         &mut self,
         ui: &mut Ui,
@@ -489,6 +526,7 @@ impl Player {
         c: &mut Console,
         root: &Path,
         back: &str,
+        locale: &str,
     ) -> (Option<Control>, View) {
         let mut action = None;
         let view = ui.game();
@@ -504,7 +542,11 @@ impl Player {
             if self.stats.startup.is_some() {
                 ui.centered(&t["running"], 0., ui.h * 0.35, ui.w, 20., CYAN);
             } else {
-                splash(ui, &self.session.manifest.title, self.session.progress.load(std::sync::atomic::Ordering::Relaxed));
+                splash(
+                    ui,
+                    self.session.manifest.localized(locale).0,
+                    self.session.progress.load(std::sync::atomic::Ordering::Relaxed),
+                );
             }
         }
         if self.typing() {
@@ -532,11 +574,14 @@ impl Player {
             input.geometry(covered)
         }
         if let Some((_, nav, message)) = &mut self.paused {
-            ui.shade(0., 0., ui.w, ui.h, if c.contrast { (0, 0, 0) } else { INK }, 225);
+            ui.shade(0., 0., ui.w, ui.h, if c.contrast { (0, 0, 0) } else { INK }, 174);
             // The way back to the game, as the controller in hand names it.
             ui.text(&format!("{back}  {}", t["resume"]), 28., ui.h - 32., 14., ui.dim());
-            nav.begin(ui, k, (ui.w - 540.) / 2., 56., 540., ui.h - 44.);
-            nav.label(ui, &self.session.manifest.title, 28., CYAN);
+            let h = (ui.h - 72.).min(608.);
+            let (x, y) = ((ui.w - 540.) / 2., (ui.h - h) / 2. - 6.);
+            ui.panel_box(x - 24., y, 588., h);
+            nav.begin(ui, k, x, y + 19., 540., y + h - 16.);
+            nav.label(ui, self.session.manifest.localized(locale).0, 28., CYAN);
             if !message.is_empty() {
                 nav.label(ui, message, 14., AMBER)
             }
@@ -564,18 +609,17 @@ impl Player {
         } else if view.is_some() {
             // It gives way to the game's first picture.
             let left = 1. - self.shown.get_or_insert_with(Instant::now).elapsed().as_secs_f32() / FADE;
-            if left > 0. {
+            if left > 0. && self.preview_time.is_zero() && !c.reduce_motion {
                 let alpha = (left * 255.) as u8;
                 ui.shade(0., 0., ui.w, ui.h, if c.contrast { (0, 0, 0) } else { INK }, alpha);
-                ui.logo(ui.h * 0.14, ui.h * 0.5, alpha);
+                emblem(ui, alpha);
             }
             if c.stats && self.fps > 0. {
-                ui.shade(10., 10., 196., 32., INK, 225);
+                ui.round(10., 10., 196., 32., 9., INK, 225);
                 ui.text(&format!("{:.1} FPS    {:.1} ms", self.fps, 1000. / self.fps), 20., 15., 15., CYAN);
             }
             if let Some((_, message)) = self.note.as_ref().filter(|n| n.0.elapsed() < NOTE) {
-                ui.shade(0., ui.h - 42., ui.w, 32., INK, 225);
-                ui.centered(message, 0., ui.h - 36., ui.w, 14., WHITE);
+                ui.toast(message);
             }
         }
         (action, view.unwrap_or_default())
@@ -621,6 +665,7 @@ fn audio(sdl: &sdl3::Sdl) -> Result<AudioStreamOwner> {
 /// console's mark is on the screen meanwhile.
 struct Opening {
     session: crossbeam_channel::Receiver<Result<Session>>,
+    wanted: std::sync::Arc<std::sync::atomic::AtomicBool>,
     approval: Option<Session>,
     nav: Nav,
     path: PathBuf,
@@ -628,24 +673,45 @@ struct Opening {
     share: bool,
     title: String,
 }
+impl Drop for Opening {
+    fn drop(&mut self) {
+        self.wanted.store(false, std::sync::atomic::Ordering::Release);
+        if let Ok(Ok(session)) = self.session.try_recv() {
+            session.discard();
+        }
+    }
+}
 impl Opening {
     fn new(path: &Path, expected: Option<&str>, share: bool, title: &str) -> Self {
         // One thread opens every game, and lasts as long as the console:
         // on Linux a game's process is ended when the thread that started
         // it ends (PR_SET_PDEATHSIG), so it is not a thread for each.
-        type Job = (PathBuf, crossbeam_channel::Sender<Result<Session>>);
+        type Job = (PathBuf, std::sync::Arc<std::sync::atomic::AtomicBool>, crossbeam_channel::Sender<Result<Session>>);
         static OPENER: std::sync::LazyLock<crossbeam_channel::Sender<Job>> = std::sync::LazyLock::new(|| {
             let (jobs, rx) = crossbeam_channel::unbounded::<Job>();
             std::thread::spawn(move || {
-                for (file, tx) in rx {
-                    let _ = tx.send(Session::open(&file));
+                for (file, wanted, tx) in rx {
+                    let current = || wanted.load(std::sync::atomic::Ordering::Acquire);
+                    if current() {
+                        let _ = tx.send(Session::open_while(&file, current));
+                    }
                 }
             });
             jobs
         });
         let (tx, session) = crossbeam_channel::bounded(1);
-        let _ = OPENER.send((path.to_owned(), tx));
-        Self { session, approval: None, nav: Nav::default(), path: path.into(), expected: expected.map(Into::into), share, title: title.into() }
+        let wanted = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let _ = OPENER.send((path.to_owned(), wanted.clone(), tx));
+        Self {
+            wanted,
+            session,
+            approval: None,
+            nav: Nav::default(),
+            path: path.into(),
+            expected: expected.map(Into::into),
+            share,
+            title: title.into(),
+        }
     }
 }
 /// A line of the console's in the system's language: for what is said
@@ -719,19 +785,33 @@ fn save_report(dir: &Path, text: &str) -> std::io::Result<()> {
 /// The console's mark and the game's name, while the game is made ready:
 /// how far along it is once its process has said, of 100.
 fn splash(ui: &mut Ui, title: &str, progress: u8) {
-    ui.logo(ui.h * 0.14, ui.h * 0.5, 255);
-    ui.centered(title, 0., ui.h * 0.72, ui.w, 30., WHITE);
+    emblem(ui, 255);
+    let title = ui.fit(title, 30., ui.w - 80.);
+    ui.centered(&title, 0., ui.h * 0.61, ui.w, 30., WHITE);
     if progress == 0 {
-        return ui.busy(ui.w / 2. - 32., ui.h * 0.72 + 64., 14.);
+        return ui.busy(ui.w / 2. - 32., ui.h * 0.61 + 64., 14.);
     }
-    let (w, x, y) = (280., ui.w / 2. - 140., ui.h * 0.72 + 68.);
+    let (w, x, y) = (280., ui.w / 2. - 140., ui.h * 0.61 + 68.);
     // The whole of the way is seen with high contrast too, where a panel is black.
     let track = if ui.contrast { ui.dim() } else { ui.panel() };
-    ui.fill(x, y, w, 6., track);
-    ui.fill(x, y, w * f32::from(progress) / 100., 6., CYAN);
+    ui.round(x, y, w, 6., 3., track, 255);
+    ui.round(x, y, w * f32::from(progress) / 100., 6., 3., CYAN, 255);
 }
 
-fn start(mut session: Session, path: &Path, expected: Option<&str>, share: bool, settings: &mut Settings, root: &Path, ui: &mut Ui, bench: &Bench) -> Result<Player> {
+fn emblem(ui: &mut Ui, alpha: u8) {
+    let side = ui.h * 0.29;
+    ui.glow(ui.w / 2., ui.h * 0.4, side * 3.4, side * 2.8, CYAN, alpha / 3);
+    ui.logo(ui.h * 0.4 - side / 2., side, alpha);
+}
+
+fn authorize(
+    session: &Session,
+    expected: Option<&str>,
+    share: bool,
+    settings: &mut Settings,
+    root: &Path,
+    bench: &Bench,
+) -> Result<()> {
     ensure!(expected.is_none_or(|hash| hash == session.digest), "cartridge changed, rescan the library");
     let p = settings.active();
     p.reset_day();
@@ -745,13 +825,40 @@ fn start(mut session: Session, path: &Path, expected: Option<&str>, share: bool,
             settings.save(root)?;
         }
     }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn start(
+    mut session: Session,
+    path: &Path,
+    expected: Option<&str>,
+    share: bool,
+    settings: &mut Settings,
+    root: &Path,
+    ui: &mut Ui,
+    bench: &Bench,
+    preview: bool,
+) -> Result<Player> {
+    if preview {
+        ensure!(
+            expected == Some(&session.digest) && settings.player().can_play(&session.manifest),
+            "preview no longer available"
+        );
+    } else {
+        authorize(&session, expected, share, settings, root, bench)?;
+    }
     let mut launch = settings.launch_options();
     launch.live = true;
     launch.software_gpu = bench.software_gpu;
     launch.share = ui.gpu.map(|g| g.uuid);
     launch.layout = crate::input::layout();
     let store = settings.play_store(root, &session.digest, &session.manifest.id, bench.dev_saves);
-    session.start(store, launch)?;
+    if preview {
+        session.preview(store, settings.player().changed(&session.manifest.id, &session.digest), launch)?;
+    } else {
+        session.start(store, launch)?;
+    }
     ui.forget();
     let (start, path, pixels) = (Instant::now(), path.into(), (0, 0, vec![]));
     Ok(Player {
@@ -781,6 +888,10 @@ fn start(mut session: Session, path: &Path, expected: Option<&str>, share: bool,
         sensors: 0,
         gestures: Default::default(),
         accounted: 0,
+        preview,
+        preview_time: Duration::ZERO,
+        gain: if preview { 0. } else { 1. },
+        target_gain: if preview { preview::QUIET } else { 1. },
         next: start,
         fps: 0.,
         last: None,
@@ -844,7 +955,7 @@ fn until_closed(mut frame: impl FnMut() -> Result<bool>) -> Result<()> {
 /// The launcher, or with `cart` just that cartridge. `script` is a test
 /// aid: words played as if a player pressed them, a moment apart —
 /// `up down left right ok back more search lb rb pause f11`, `type:TEXT`,
-/// `click:X,Y` (layout units), `wait:MS`, and `shot:NAME`, which writes the
+/// `hover:X,Y`, `spectate`, `click:X,Y` (layout units), `wait:MS`, and `shot:NAME`, which writes the
 /// window to `shots/NAME.png` in the data folder. `resize:WIDTHxHEIGHT` changes the
 /// window size. The launcher closes at the end.
 pub fn run(cart: Option<PathBuf>, mut roots: Vec<PathBuf>, script: Option<String>, root: PathBuf, mut settings: Settings, bench: Bench, report: &mut serde_json::Value) -> Result<()> {
@@ -921,6 +1032,12 @@ pub fn run(cart: Option<PathBuf>, mut roots: Vec<PathBuf>, script: Option<String
     let mut gamepad_hints = input.has_gamepad();
     let mut prompts = input.prompts(None).unwrap_or(input::labels(sdl3::gamepad::GamepadType::Unknown));
     let mut menu = Menu::default();
+    let mut preview = Preview::default();
+    let mut departing: Option<Instant> = None;
+    let mut notice = None;
+    let mut swallow = false;
+    let mut focused = true;
+    let mut mouse = None::<(f32, f32)>;
     let mut player = None::<Player>;
     let mut stopped = None::<Stopped>;
     let mut opening = cart.as_ref().map(|path| Opening::new(path, None, false, ""));
@@ -1011,10 +1128,11 @@ pub fn run(cart: Option<PathBuf>, mut roots: Vec<PathBuf>, script: Option<String
         captures.collect(&ui)?;
         while let Some(result) = captures.poll() {
             let message = match result {
+                Ok(path) if script.is_some() && path.parent() == Some(root.join("shots").as_path()) => continue,
                 Ok(path) => format!("{} \u{2014} {}", strings[&settings.locale]["shotSaved"], path.display()),
                 Err(e) => format!("{} ({e:#})", strings[&settings.locale]["shotFailed"]),
             };
-            if let Some(p) = &mut player { p.notify(message) } else { menu.message = message }
+            if let Some(p) = &mut player { p.notify(message) } else { notice = Some((Instant::now(), message)) }
         }
         if applied != Some(c) {
             let window = ui.canvas.window_mut();
@@ -1083,10 +1201,24 @@ pub fn run(cart: Option<PathBuf>, mut roots: Vec<PathBuf>, script: Option<String
         let (mut quit, mut shot, mut toggled, mut snap, mut away) = (false, false, gesture, None, false);
         // SDL has the pointer in window points.
         let points = ui.canvas.window().pixel_density() / ui.u;
+        let mut activity = false;
         let delivered = deferred.len();
         for (i, e) in deferred.into_iter().chain(pump.poll_iter()).enumerate() {
-            if i >= delivered { input.event(&e, view) }
-            if matches!(e, Event::KeyDown { .. } | Event::MouseButtonDown { .. } | Event::FingerDown { .. } | Event::PenDown { .. }) {
+            if i >= delivered {
+                input.event(&e, view)
+            }
+            activity |= matches!(
+                e,
+                Event::KeyDown { .. }
+                    | Event::MouseButtonDown { .. }
+                    | Event::FingerDown { .. }
+                    | Event::PenDown { .. }
+                    | Event::MouseWheel { .. }
+            );
+            if matches!(
+                e,
+                Event::KeyDown { .. } | Event::MouseButtonDown { .. } | Event::FingerDown { .. } | Event::PenDown { .. }
+            ) {
                 gamepad_hints = false;
             }
             if matches!(e, Event::MouseMotion { .. } | Event::MouseButtonDown { .. } | Event::MouseWheel { .. }) {
@@ -1100,6 +1232,13 @@ pub fn run(cart: Option<PathBuf>, mut roots: Vec<PathBuf>, script: Option<String
                 Event::KeyDown { keycode: Some(Keycode::Escape), repeat: false, .. } if player.is_some() => toggled = true,
                 Event::KeyDown { keycode: Some(k), repeat, .. } => keys.key(k, repeat),
                 Event::TextInput { text, .. } => ui.typed += &text,
+                Event::MouseMotion { x, y, xrel, yrel, .. } if xrel != 0. || yrel != 0. => {
+                    if mouse.is_none_or(|(a, b)| (x - a).hypot(y - b) >= 3.) {
+                        mouse = Some((x, y));
+                        ui.hover = Some((x * points, y * points));
+                        activity = true;
+                    }
+                }
                 Event::MouseButtonDown { mouse_btn: MouseButton::Left, x, y, .. } => ui.click = Some((x * points, y * points)),
                 // A finger that moves scrolls what is under it, as the wheel
                 // does; one that is lifted where it was put down is the press.
@@ -1117,8 +1256,11 @@ pub fn run(cart: Option<PathBuf>, mut roots: Vec<PathBuf>, script: Option<String
                     if let Some(f) = fingers.iter_mut().find(|f| f.0 == finger_id) {
                         let (px, py) = (x * ui.w, y * ui.h);
                         if !f.3 && (px - f.1).hypot(py - f.2) > 14. {
-                            (f.1, f.2, f.3) = (px, py, true);
-                        } else if f.3 && !many {
+                            f.3 = true;
+                        }
+                        if f.3 && !many {
+                            activity = true;
+                            ui.swipe += px - f.1;
                             ui.wheel = (px, py, ui.wheel.2 + (py - f.2) / 54.);
                             (f.1, f.2) = (px, py);
                         }
@@ -1135,9 +1277,16 @@ pub fn run(cart: Option<PathBuf>, mut roots: Vec<PathBuf>, script: Option<String
                 }
                 // A pen is no mouse to SDL here (`input::hints`): its touch is the press.
                 Event::PenDown { x, y, .. } => ui.click = Some((x * points, y * points)),
-                Event::MouseWheel { y, mouse_x, mouse_y, .. } => ui.wheel = (mouse_x * points, mouse_y * points, y),
+                Event::MouseWheel { x, y, mouse_x, mouse_y, .. } => {
+                    let delta = if menu.browsing() && x.abs() > y.abs() { -x } else { y };
+                    ui.wheel = (mouse_x * points, mouse_y * points, ui.wheel.2 + delta);
+                }
                 // (A Wayland compositor may say so of a window it has not shown yet.)
-                Event::Window { win_event: WindowEvent::Minimized | WindowEvent::FocusLost, .. } => away = true,
+                Event::Window { win_event: WindowEvent::Minimized | WindowEvent::FocusLost, .. } => {
+                    away = true;
+                    focused = false;
+                }
+                Event::Window { win_event: WindowEvent::FocusGained, .. } => focused = true,
                 _ => {}
             }
         }
@@ -1196,6 +1345,12 @@ pub fn run(cart: Option<PathBuf>, mut roots: Vec<PathBuf>, script: Option<String
                     ui.canvas.window_mut().set_size(w.parse()?, h.parse()?)?;
                 }
                 ("shot", name) => snap = Some(root.join("shots").join(format!("{name}.png"))),
+                ("spectate", _) => keys.0 |= draw::WATCH,
+                ("rescan", _) => keys.0 |= draw::REFRESH,
+                ("hover", at) => {
+                    let (x, y) = at.split_once(',').context("hover:X,Y")?;
+                    ui.hover = Some((x.parse()?, y.parse()?));
+                }
                 ("click", at) => {
                     let (x, y) = at.split_once(',').context("click:X,Y")?;
                     ui.click = Some((x.parse()?, y.parse()?))
@@ -1252,7 +1407,36 @@ pub fn run(cart: Option<PathBuf>, mut roots: Vec<PathBuf>, script: Option<String
                 &mut settings.console,
                 &root,
                 if gamepad_hints { prompts[4] } else { "Esc" },
+                &settings.locale,
             );
+            // Control transfers immediately. The last view of the shelf
+            // fades independently, without intercepting any game input.
+            if let Some(at) = departing {
+                let left = 1. - at.elapsed().as_secs_f32() / 0.18;
+                if left > 0. && p.paused.is_none() && !p.typing() {
+                    ui.opacity = left * left;
+                    ui.live = true;
+                    ui.click = None;
+                    ui.hover = None;
+                    ui.wheel.2 = 0.;
+                    ui.swipe = 0.;
+                    let shelf = menu::Library {
+                        root: &root,
+                        drives: &drives,
+                        items: &library,
+                        pads: &pads,
+                        scanning: false,
+                        roots: &roots,
+                        problems: &problems,
+                        gamepad_hints,
+                        prompts,
+                    };
+                    menu.draw(&mut ui, &mut settings, &strings, shelf, Keys::default());
+                    ui.opacity = 1.;
+                } else {
+                    departing = None;
+                }
+            }
             // The last five minutes of a day's play are counted down in the corner.
             let today = settings.player();
             let left = (u64::from(today.minutes) * 60).saturating_sub(today.seconds);
@@ -1270,7 +1454,7 @@ pub fn run(cart: Option<PathBuf>, mut roots: Vec<PathBuf>, script: Option<String
             if control == Some(Control::Resume) {
                 p.resume(&mut input);
             }
-            let elapsed = p.elapsed();
+            let elapsed = p.elapsed().saturating_sub(p.preview_time);
             // (The time is counted in any case; only its being kept can fail.)
             if let Err(e) = settings.account(&root, elapsed.as_secs(), &mut p.accounted, false) {
                 eprintln!("zeus2: the time played is not kept: {e:#}");
@@ -1340,6 +1524,7 @@ pub fn run(cart: Option<PathBuf>, mut roots: Vec<PathBuf>, script: Option<String
                 } else if cart.is_some() && stopped.is_none() {
                     return Ok(false);
                 }
+                departing = None;
                 refresh = Instant::now();
                 return Ok(true);
             }
@@ -1361,7 +1546,9 @@ pub fn run(cart: Option<PathBuf>, mut roots: Vec<PathBuf>, script: Option<String
             if let Some(s) = &o.approval && ready.is_none() {
                 let t = &strings[&settings.locale];
                 let (x, bottom) = ((ui.w - 640.) / 2., ui.h - 24.);
-                o.nav.begin(&mut ui, keys, x, 54., 640., bottom);
+                ui.backdrop(true);
+                ui.panel_box(x - 20., 24., 680., bottom - 24.);
+                o.nav.begin(&mut ui, keys, x, 44., 640., bottom - 18.);
                 o.nav.label(&mut ui, s.manifest.localized(&settings.locale).0, 26., CYAN);
                 o.nav.label(&mut ui, &t["saveTrust"], 17., AMBER);
                 let fresh = o.nav.press(&mut ui, &t["fresh"]);
@@ -1379,8 +1566,13 @@ pub fn run(cart: Option<PathBuf>, mut roots: Vec<PathBuf>, script: Option<String
             if let Some(session) = ready {
                 let o = opening.take().unwrap();
                 input.enter_game();
-                match session.and_then(|s| start(s, &o.path, o.expected.as_deref(), o.share, &mut settings, &root, &mut ui, &bench)) {
-                    Ok(mut p) => { p.stats.collect = bench.collect; player = Some(p); }
+                match session
+                    .and_then(|s| start(s, &o.path, o.expected.as_deref(), o.share, &mut settings, &root, &mut ui, &bench, false))
+                {
+                    Ok(mut p) => {
+                        p.stats.collect = bench.collect;
+                        player = Some(p);
+                    }
                     Err(e) if cart.is_none() || watch.is_some() || !measured => {
                         let message = format!("{e:#}");
                         *report = serde_json::json!({"end_reason":"failure", "error":message});
@@ -1392,7 +1584,9 @@ pub fn run(cart: Option<PathBuf>, mut roots: Vec<PathBuf>, script: Option<String
         } else if let Some(s) = &mut stopped {
             // Why the game stopped, and a way to try it again.
             let (t, x, bottom) = (&strings[&settings.locale], (ui.w - 640.) / 2., ui.h - 24.);
-            s.nav.begin(&mut ui, keys, x, 90., 640., bottom);
+            ui.backdrop(true);
+            ui.panel_box(x - 20., 24., 680., bottom - 24.);
+            s.nav.begin(&mut ui, keys, x, 44., 640., bottom - 18.);
             s.nav.label(&mut ui, &s.title, 28., CYAN);
             s.nav.label(&mut ui, &t[if s.started { "stopped" } else { "launchError" }], 18., WHITE);
             let again = s.nav.press(&mut ui, &t["restart"]);
@@ -1414,7 +1608,8 @@ pub fn run(cart: Option<PathBuf>, mut roots: Vec<PathBuf>, script: Option<String
                 scanning = None;
                 let items = scan.items;
                 problems = scan.problems;
-                if d != drives || library.iter().map(|g| &g.digest).ne(items.iter().map(|g| &g.digest)) {
+                if d != drives || library.iter().map(|g| (&g.path, &g.digest)).ne(items.iter().map(|g| (&g.path, &g.digest))) {
+                    preview.clear(sound.as_ref());
                     menu.settle()
                 }
                 (drives, library) = (d, items);
@@ -1435,11 +1630,52 @@ pub fn run(cart: Option<PathBuf>, mut roots: Vec<PathBuf>, script: Option<String
                 });
             }
             input.events();
+            let available = (synced || test_display) && (focused || script.is_some());
+            if !available {
+                menu.disarm();
+                preview.clear(sound.as_ref());
+            }
+            activity |= fresh != 0 || keys.0 != 0 || ui.click.is_some() || ui.hover.is_some() || !ui.typed.is_empty();
+            let wake = preview.draw(
+                &mut ui,
+                &mut input,
+                sound.as_ref(),
+                &mut settings,
+                &root,
+                &bench,
+                menu.browsing(),
+                activity && !swallow,
+            );
+            let held = || {
+                bits != 0
+                    || !fingers.is_empty()
+                    || pump.keyboard_state().pressed_scancodes().next().is_some()
+                    || pump.mouse_state().left()
+            };
+            if wake || swallow {
+                shot = false;
+                settings.console.mode = c.mode;
+                // Consume the entire gesture, including the eventual finger-up.
+                swallow = held();
+                keys = Keys::default();
+                ui.click = None;
+                ui.hover = None;
+                ui.wheel.2 = 0.;
+                ui.swipe = 0.;
+                ui.typed.clear();
+                pointed = None;
+            }
+            ui.can_watch = available && preview.available();
             let shelf = menu::Library {
                 root: &root, drives: &drives, items: &library, pads: &pads, scanning: scanning.is_some(),
                 roots: &roots, problems: &problems, gamepad_hints, prompts,
             };
-            match menu.draw(&mut ui, &mut settings, &strings, shelf, keys) {
+            let action = if ui.opacity > 0. { menu.draw(&mut ui, &mut settings, &strings, shelf, keys) } else { None };
+            if available && !matches!(action, Some(Action::Launch(..))) {
+                let item = menu.preview().and_then(|i| library.get(i));
+                preview.select(item, &settings, sound.as_ref(), matches!(action, Some(Action::Watch)));
+            }
+            match action {
                 Some(Action::Exit) => return Ok(false),
                 Some(Action::Rescan) => {
                     library::retry();
@@ -1447,9 +1683,21 @@ pub fn run(cart: Option<PathBuf>, mut roots: Vec<PathBuf>, script: Option<String
                 }
                 Some(Action::Launch(i, share)) => {
                     let item = library.get(i).context("missing game")?;
+                    let fade = ui.live && menu.browsing() && !c.reduce_motion;
                     menu.reset();
-                    opening = Some(Opening::new(&item.path, Some(&item.digest), share, &item.meta.title))
+                    match preview.play(item, share, &mut settings, &root, &bench, &mut input, sound.as_ref()) {
+                        Ok(pair) => {
+                            (player, opening) = pair;
+                            departing = (fade && player.is_some()).then(Instant::now);
+                        }
+                        Err(e) => {
+                            preview.clear(sound.as_ref());
+                            menu.message = format!("{} ({e:#})", strings[&settings.locale]["launchError"]);
+                        }
+                    }
                 }
+                // A held Up repeats. Its release is part of entering Spectate.
+                Some(Action::Watch) => swallow = held(),
                 None => {}
             }
         }
@@ -1470,7 +1718,7 @@ pub fn run(cart: Option<PathBuf>, mut roots: Vec<PathBuf>, script: Option<String
         // The pointer is the game's only while the game has the screen.
         // (And the console's own only while a mouse is being used.)
         let used = pointed.is_some_and(|at| at.elapsed() < Duration::from_secs(4));
-        sdl.mouse().show_cursor(used && !player.as_ref().is_some_and(|p| p.paused.is_none()));
+        sdl.mouse().show_cursor(used && !preview.hidden() && !player.as_ref().is_some_and(|p| p.paused.is_none()));
         let lock = player.as_ref().is_some_and(|p| p.pointer_lock && p.paused.is_none());
         if lock != locked {
             sdl.mouse().set_relative_mouse_mode(ui.canvas.window(), lock);
@@ -1480,6 +1728,12 @@ pub fn run(cart: Option<PathBuf>, mut roots: Vec<PathBuf>, script: Option<String
             && p.lock_id != 0
         {
             p.commands.lock(std::mem::take(&mut p.lock_id), locked && lock);
+        }
+        if player.is_none()
+            && !preview.hidden()
+            && let Some((_, text)) = notice.as_ref().filter(|(at, _)| at.elapsed() < NOTE)
+        {
+            ui.toast(text);
         }
         // With no game on, F12 saves the console's own screen.
         if shot && player.is_none() {
@@ -1500,6 +1754,7 @@ pub fn run(cart: Option<PathBuf>, mut roots: Vec<PathBuf>, script: Option<String
         }
         let tick = Instant::now();
         ensure!(ui.canvas.present(), "presenting the display: {}", sdl3::get_error());
+        preview.release(&mut ui);
         if let Some(p) = &mut player {
             p.stats.presented(tick, p.elapsed())
         }
@@ -1509,6 +1764,8 @@ pub fn run(cart: Option<PathBuf>, mut roots: Vec<PathBuf>, script: Option<String
         Ok(true)
     });
     // A closed window and a failing display both give the game a final turn.
+    preview.clear(sound.as_ref());
+    preview.release(&mut ui);
     let finish = player.take().map(|p| p.finish(&mut settings, &root, &ui, &bench, report, "quit"));
     input.silence();
     drop(desktop);

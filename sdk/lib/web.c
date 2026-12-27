@@ -10,6 +10,8 @@ WEB(now) double web_now(void);
 WEB(log) void web_log(const char *text, size_t length);
 WEB(close) _Noreturn void web_close(void);
 WEB(hidden) int web_hidden(void);
+__attribute__((import_module("zeus"), import_name("attract"))) int zeus_attract(void);
+bool zeusIsAttractMode(void) { return zeus_attract(); }
 WEB(inner) int web_inner(int height);
 WEB(language) size_t web_language(char *to, size_t room);
 #define WEB2(name) __attribute__((import_module("web.v2"), import_name(#name)))

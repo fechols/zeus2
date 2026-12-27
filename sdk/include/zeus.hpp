@@ -17,6 +17,7 @@
 #include <vector>
 
 namespace zeus {
+inline bool is_attract_mode() { return zeusIsAttractMode(); }
 template <class T> using Result = std::expected<T, WebError>;
 template <class H, auto Release> class Handle {
     H value{};

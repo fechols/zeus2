@@ -1,4 +1,5 @@
 //! The shelf of cartridges, the settings, and a keyboard for a controller.
+mod shelf;
 use super::{draw::*, *};
 use crate::library::{Item, RESOLUTIONS};
 
@@ -73,7 +74,7 @@ impl Osk {
         let w = Self::COLS as f32 * (kw + gap) - gap;
         let h = keys.len().div_ceil(Self::COLS) as f32 * (kh + gap) - gap;
         let place = ((ui.w - w) / 2. - 16., ui.h - h - 32., w + 32., h + 32.);
-        ui.shade(place.0, place.1, place.2, place.3, INK, 225);
+        ui.round(place.0, place.1, place.2, place.3, 21., INK, 244);
         let chosen = grid(ui, k, &mut self.index, &keys, Self::COLS, place.1 + 16., size);
         // The left face button erases, as it does on a console.
         let typed = match chosen.map(|i| keys[i].as_str()) {
@@ -165,9 +166,9 @@ impl Keyboard {
         }
         let y = (ui.h - 320.).clamp(116., 178.);
         let field = (ui.w - 520.) / 2.;
-        ui.text(&self.title, field, y - 112., 26., WHITE);
-        ui.plate(field, y - 66., 520., 52., false);
-        ui.frame(field, y - 66., 520., 52., 2., CYAN);
+        ui.heading(&self.title, field, y - 112., 520., 26., WHITE);
+        ui.round(field - 2., y - 68., 524., 56., 13., CYAN, 255);
+        ui.round(field, y - 66., 520., 52., 11., INK, 255);
         let shown = if pin { "•".repeat(self.text.len()) } else { self.text.clone() };
         let mut visible = shown.as_str();
         while ui.width(visible, 22.) > 484. {
@@ -195,6 +196,10 @@ pub struct Menu {
     tab: usize,
     index: usize,
     scroll: f32,
+    engaged: bool,
+    target: Option<usize>,
+    shift: f32,
+    last_move: Option<Instant>,
     query: String,
     unlocked: bool,
     approval: bool,
@@ -215,6 +220,7 @@ pub enum Action {
     /// Which, and whether it shares the saves of the version before it.
     Launch(usize, bool),
     Rescan,
+    Watch,
     Exit,
 }
 pub struct Library<'a> {
@@ -241,22 +247,42 @@ impl Menu {
     pub fn reset(&mut self) {
         *self = Self { tab: self.tab, index: self.index, scroll: self.scroll, query: std::mem::take(&mut self.query), drive: self.drive, work: self.work.take(), ..Default::default() }
     }
-    /// The shelf has changed under the menu: what was open on it is put
-    /// away, but not text being typed, a question being asked or the
-    /// settings, none of which is about a game on it.
     /// A field of the console's is being typed into.
     pub fn typing(&self) -> bool {
         self.keyboard.is_some()
     }
+    pub fn browsing(&self) -> bool {
+        self.tab != 3 && !self.details && self.keyboard.is_none() && self.ask.is_none() && self.work.is_none()
+    }
+    pub fn preview(&self) -> Option<usize> {
+        self.target.filter(|_| self.engaged && self.keyboard.is_none() && self.ask.is_none() && self.work.is_none())
+    }
+    pub fn disarm(&mut self) {
+        self.engaged = false;
+        self.target = None;
+    }
+    /// The shelf has changed under the menu: what was open on it is put
+    /// away, but not text being typed, a question being asked or the
+    /// settings, none of which is about a game on it.
     pub fn settle(&mut self) {
+        self.disarm();
         if self.keyboard.is_none() && self.ask.is_none() && self.tab != 3 {
             self.reset()
         }
     }
+    fn close_details(&mut self) {
+        let engaged = self.engaged;
+        let target = self.target;
+        self.reset();
+        self.engaged = engaged;
+        self.target = target;
+    }
     fn edit(&mut self, field: Edit, title: &str, text: String) {
+        self.disarm();
         self.keyboard = Some(Keyboard { field, title: title.into(), text, index: 0 });
     }
     fn ask(&mut self, what: Pending, title: String, action: &str) {
+        self.disarm();
         self.ask = Some(Ask { what, title, action: action.into(), nav: Nav::default() });
     }
     /// The seconds a PIN must be waited for, as the message above the shelf.
@@ -273,11 +299,12 @@ impl Menu {
         let c = &mut s.console;
         self.nav.av(ui, t, c);
         self.nav.choice(ui, &t["resolution"], &RESOLUTIONS.map(|(w, h)| format!("{w} × {h}")), &mut c.resolution);
+        self.nav.section(ui, &t["accessSection"]);
         c.scale = self.nav.number(ui, &t["uiScale"], c.scale.into(), 175, 25).max(75) as u16;
         self.nav.toggle(ui, &t["contrast"], &mut c.contrast);
+        self.nav.toggle(ui, &t["motion"], &mut c.reduce_motion);
         c.deadzone = self.nav.number(ui, &t["deadzone"], c.deadzone.into(), 50, 1) as u8;
-        self.nav.y += 10.;
-        self.nav.label(ui, &t["family"], 22., WHITE);
+        self.nav.section(ui, &t["family"]);
         if s.locked() && !self.unlocked {
             // Who is playing can be said without the PIN, by anyone the
             // change gives no more than they had: no older games and no
@@ -331,25 +358,47 @@ impl Menu {
             self.ask(Pending::RemovePlayer(p.slot), p.name.clone(), &t["removePlayer"]);
         }
     }
-    // What the controllers say, beside the settings.
+    // Live axes and the seventeen standard gamepad buttons.
     fn controllers(&mut self, ui: &mut Ui, t: &T, pads: &[u8], x: f32, mut y: f32) -> f32 {
-        ui.text(&t["controllers"], x, y, 22., WHITE);
-        let w = ui.w - 28. - x;
+        let w = ui.w - 36. - x;
+        ui.heading(&t["controllers"], x, y, w, 22., WHITE);
+        y += 46.;
         let mut none = true;
-        for r in pads.chunks_exact(crate::input::GAMEPAD_BYTES).filter(|r| r[68] != 0) {
+        for r in pads.as_chunks::<{ crate::input::GAMEPAD_BYTES }>().0.iter().filter(|r| r[68] != 0) {
+            if y + 108. > ui.h - 48. && x > 700. {
+                break;
+            }
             none = false;
+            ui.round(x, y, w, 108., 16., ui.panel(), 235);
             let name = String::from_utf8_lossy(&r[..64]);
-            y = ui.wrap(name.trim_end_matches('\0'), x, y + 40., w, 16., WHITE);
-            let axes: String = (0..4).map(|n| format!("{:+.2}   ", f64::from_le_bytes(r[80 + n * 8..88 + n * 8].try_into().unwrap()))).collect();
-            let held: String = (0..17).filter(|b| r[112 + b * 16 + 1] != 0).map(|b| format!("{b}  ")).collect();
-            ui.text(&axes, x, y, 15., ui.dim());
-            ui.text(&held, x, y + 22., 15., CYAN);
-            y += 14.
+            ui.heading(name.trim_end_matches('\0'), x + 15., y + 8., w - 30., 15., WHITE);
+            for axis in 0..2 {
+                let center = x + 43. + axis as f32 * 63.;
+                let value = |i: usize| f64::from_le_bytes(r[80 + 8 * i..88 + 8 * i].try_into().unwrap()) as f32;
+                ui.round(center - 26., y + 41., 52., 52., 26., ui.dim(), 255);
+                ui.round(center - 24., y + 43., 48., 48., 24., INK, 255);
+                ui.round(center - 7. + value(axis * 2) * 17., y + 60. + value(axis * 2 + 1) * 17., 14., 14., 7., CYAN, 255);
+            }
+            let d = ((w - 165.) / 9.).min(31.);
+            for i in 0..17 {
+                let lit = r[112 + i * 16 + 1] != 0;
+                let (u, v) = (x + 150. + (i % 9) as f32 * d, y + 36. + (i / 9) as f32 * 31.);
+                ui.round(u, v, d - 2., 25., 7., if lit { CYAN } else { INK }, 255);
+                ui.centered(&i.to_string(), u, v + 4., d - 2., 12., if lit { INK } else { ui.dim() });
+            }
+            y += 121.;
         }
         if none {
-            ui.text("—", x, y + 40., 16., ui.dim());
+            ui.round(x, y, w, 122., 16., ui.panel(), 214);
+            for i in 0..4 {
+                let u = x + 17. + i as f32 * 48.;
+                ui.round(u, y + 16., 39., 39., 19., INK, 255);
+                ui.centered(&(i + 1).to_string(), u, y + 24., 39., 16., ui.dim());
+            }
+            ui.wrap(&t["connect"], x + 18., y + 70., w - 36., 15., ui.dim());
+            y += 142.;
         }
-        y + 70.
+        y
     }
     fn saves(&mut self, ui: &mut Ui, t: &T, s: &Settings, lib: &Library<'_>, digest: &str, title: &str) {
         let local = s.store(lib.root, digest);
@@ -406,6 +455,7 @@ impl Menu {
 
     pub fn draw(&mut self, ui: &mut Ui, s: &mut Settings, strings: &Strings, lib: Library<'_>, mut k: Keys) -> Option<Action> {
         let t = &strings[&s.locale];
+        ui.backdrop(!self.browsing());
         let mut action = None;
         // While saves are copied nothing else is asked of the console.
         if let Some(work) = self.work.take_if(|w| w.is_finished()) {
@@ -485,7 +535,10 @@ impl Menu {
         }
         if let Some(ask) = &mut self.ask {
             let (x, w) = ((ui.w - 560f32.min(ui.w - 56.)) / 2., 560f32.min(ui.w - 56.));
-            ask.nav.begin(ui, k, x, (ui.h * 0.28).max(40.), w, ui.h - 24.);
+            let top = (ui.h * 0.38 - 80.).max(50.);
+            let height = (205. + 32. * ask.title.lines().count() as f32).min(ui.h - top - 18.);
+            ui.panel_box(x - 24., top - 28., w + 48., height);
+            ask.nav.begin(ui, k, x, top, w, top + height - 53.);
             for (i, line) in ask.title.lines().enumerate() {
                 ask.nav.label(ui, line, if i == 0 { 26. } else { 17. }, if i == 0 { CYAN } else { ui.dim() });
             }
@@ -541,7 +594,7 @@ impl Menu {
         let mut tab = self.tab;
         if k.on(BACK) {
             if self.details || self.approval {
-                self.reset();
+                self.close_details();
                 return None;
             }
             if self.tab != 3 && !self.query.is_empty() {
@@ -564,9 +617,9 @@ impl Menu {
             k = Keys::default()
         }
         // The top line: the tabs, who is playing, and the way out.
-        let brand = 28. + ui.text("ZEUS 2", 28., 16., 30., CYAN) + 30.;
-        let close_width = ui.width(&t["close"], 16.) + 28.;
-        let close = ui.w - 28. - close_width;
+        ui.mark(34., 17., 40., 255);
+        let brand = 116. + ui.heading("ZEUS 2", 86., 18., 148., 25., WHITE);
+        let close = ui.w - 82.;
         let labels = TABS.iter().map(|key| ui.width(&t[*key], 18.)).sum();
         let (mut x, dy, size) = tab_layout(ui.w, brand, close, labels);
         for (i, key) in TABS.iter().enumerate() {
@@ -574,24 +627,28 @@ impl Menu {
             if ui.hit(x - 12., 12. + dy, w + 24., 50.) {
                 tab = i
             }
-            ui.text(&t[*key], x, 26. + dy, size, if i == tab { CYAN } else { WHITE });
+            ui.text(&t[*key], x, 24. + dy, size, if i == tab { WHITE } else { ui.dim() });
             if i == tab {
-                ui.fill(x, 56. + dy, w, 3., CYAN)
+                ui.glow(x + w * 0.5, 53. + dy, w * 1.7, 32., CYAN, 80);
+                ui.round(x, 54. + dy, w, 3., 1.5, CYAN, 255);
             }
             x += w + 28.;
         }
-        let w = close_width;
-        ui.plate(close, 20., w, 36., false);
-        ui.text(&t["close"], close + 14., 27., 16., WHITE);
-        if ui.hit(close, 20., w, 36.) {
+        ui.round(close, 15., 44., 44., 22., ui.panel(), 245);
+        ui.icon(Icon::Power, close + 11., 26., 22., WHITE);
+        if ui.hit(close - 3., 12., 50., 50.) {
             self.ask(Pending::Exit, "Zeus 2".into(), &t["close"]);
             return None;
         }
-        let w = ui.width(&s.player().name, 16.);
-        if close - 16. - w > (if dy > 0. { brand } else { x }) {
-            ui.text(&s.player().name, close - 16. - w, 27., 16., ui.dim());
+        let room = close - if dy > 0. { brand } else { x };
+        if room > 74. {
+            let name = ui.fit(&s.player().name, 16., room - 64.);
+            let w = ui.width(&name, 16.);
+            ui.round(close - 61. - w, 21., 32., 32., 16., (39, 64, 88), 255);
+            ui.icon(Icon::User, close - 54. - w, 28., 18., CYAN);
+            ui.text(&name, close - 20. - w, 26., 16., WHITE);
         }
-        ui.fill(28., 68. + dy, ui.w - 56., 1., ui.panel());
+        ui.shade(34., 72. + dy, ui.w - 68., 1., ui.dim(), 49);
         if tab != self.tab {
             self.tab = tab;
             self.index = 0;
@@ -600,23 +657,28 @@ impl Menu {
         }
         let mut top = 76. + dy;
         if !self.message.is_empty() {
-            top = ui.wrap(&self.message, 28., top, ui.w - 56., 15., AMBER) + 4.;
+            let toast = ui.fit(&self.message, 15., ui.w - 94.);
+            ui.round(34., top + 3., ui.w - 68., 32., 9., INK, 233);
+            ui.text(&toast, 46., top + 8., 15., AMBER);
+            top += 38.;
         }
         if tab == 3 {
             // The controller test goes beside the rows, or under them in a narrow window.
-            let wide = ui.w >= 1000.;
+            let wide = ui.w >= 1080. && ui.h >= 654.;
             if wide {
-                self.controllers(ui, t, lib.pads, 720., top + 6.);
+                self.controllers(ui, t, lib.pads, 720., top + 14.);
             }
             // What the buttons do here, as on the shelf.
             let [tabs, .., back] = if lib.gamepad_hints { lib.prompts } else { ["PgUp/PgDn", "F2", "F3", "Enter", "Esc"] };
-            let hint = format!("{tabs}  {}    ·    {back}  {}", t["tabs"], t["allGames"]);
-            let size = 14f32.min(14. * (ui.w - 110.) / ui.width(&hint, 14.));
-            ui.text(&hint, 28., ui.h - 32., size, ui.dim());
-            self.nav.begin(ui, k, 28., top + 6., 660f32.min(ui.w - 64.), ui.h - 44.);
+            if shelf::hints(ui, &[(tabs, &t["tabs"]), (back, &t["allGames"])]).is_some() {
+                self.tab = 0;
+                self.reset();
+                return None;
+            }
+            self.nav.begin(ui, k, 36., top + 13., if wide { 650. } else { ui.w - 80. }, ui.h - 52.);
             self.settings(ui, s, t);
             if !wide {
-                self.nav.y = self.controllers(ui, t, lib.pads, 28., self.nav.y + 10.);
+                self.nav.y = self.controllers(ui, t, lib.pads, 36., self.nav.y + 14.);
             }
             self.nav.y += 10.;
             if self.nav.press(ui, &t["close"]) {
@@ -675,85 +737,70 @@ impl Menu {
             list.sort_by_key(|(_, g)| p.recent.iter().position(|id| id == &g.meta.id))
         }
         self.index = self.index.min(list.len().saturating_sub(1));
-        if k.on(MORE) && !list.is_empty() {
-            let go = !self.details;
-            self.reset();
-            self.details = go;
-            k = Keys::default();
-        }
-        let back_label = if self.details { "back" } else if !query.is_empty() { "clear" } else if tab == 0 { "close" } else { "allGames" };
-        let mut hints = vec![(tabs, "tabs"), (find, "search")];
+        let back_label = if self.details {
+            "back"
+        } else if !query.is_empty() {
+            "clear"
+        } else if tab == 0 {
+            "close"
+        } else {
+            "allGames"
+        };
+        let mut hints = vec![(tabs, t["tabs"].as_str()), (find, t["search"].as_str())];
         if !list.is_empty() {
-            hints.push((opts, "options"));
-            if !self.details && p.can_play(&list[self.index].1.meta) {
-                hints.push((play, "play"));
-            }
+            hints.push((opts, &t["options"]));
         }
-        hints.push((back, back_label));
-        let hint = hints.iter().map(|(key, label)| format!("{key}  {}", t[*label])).collect::<Vec<_>>().join("    ·    ");
-        let hint_size = 14f32.min(14. * (ui.w - 110.) / ui.width(&hint, 14.));
-        ui.text(&hint, 28., ui.h - 32., hint_size, ui.dim());
-        // The shelf: a grid of covers, and beside it the chosen one.
-        let (gx, gy, gw, gap) = (28., top + 52., (ui.w * 0.6 - 28.).floor(), 14.);
-        let cols = ((gw / 240.) as usize).max(2);
-        let tw = (gw - gap * (cols - 1) as f32) / cols as f32;
-        let (th, pitch, view) = (tw * 9. / 16., tw * 9. / 16. + 30. + gap, ui.h - 44. - gy);
-        if !self.details && (k.dx() != 0 || k.dy() != 0) && !list.is_empty() {
-            let (n, to) = (list.len(), self.index as i32 + k.dy() * cols as i32);
-            self.index = if k.dx() != 0 {
-                cycle(self.index, k.dx(), n)
-            } else if to < 0 || to as usize >= n && self.index / cols == (n - 1) / cols {
-                self.index
-            } else {
-                (to as usize).min(n - 1)
-            };
-            let y = (self.index / cols) as f32 * pitch;
-            self.scroll = self.scroll.max(y + pitch - view).min(y);
-        }
-        if ui.wheel.0 < gx + gw {
-            self.scroll -= ui.wheel.2 * 60.
-        }
-        self.scroll = self.scroll.min(list.len().div_ceil(cols) as f32 * pitch - view).max(0.);
-        ui.plate(gx, top + 6., gw, 34., false);
-        let (label, ink) = if self.query.is_empty() { (&t["search"], ui.dim()) } else { (&self.query, WHITE) };
-        let label = ui.fit(label, 16., gw - 24.);
-        ui.text(&label, gx + 12., top + 12., 16., ink);
-        if ui.hit(gx, top + 6., gw, 34.) {
-            self.edit(Edit::Query, &t["search"], self.query.clone());
-            return None;
-        }
-        let mut tapped = false;
-        ui.clip(Some((gx - 4., gy - 4., gw + 8., view + 4.)));
-        for (i, (_, g)) in list.iter().enumerate() {
-            let (x, y) = (gx + (i % cols) as f32 * (tw + gap), gy + (i / cols) as f32 * pitch - self.scroll);
-            if y + pitch < gy || y > gy + view {
-                continue;
-            }
-            let title = g.meta.localized(&s.locale).0;
-            ui.plate(x, y, tw, th, false);
-            match &g.cover {
-                Some(cover) if g.meta.age <= p.age => ui.image(&g.digest, cover, x, y, tw, th),
-                _ => ui.cartridge(&g.meta.id, x, y, tw, th),
-            }
-            if p.favorites.contains(&g.meta.id) {
-                ui.fill(x + tw - 24., y + 10., 14., 14., CYAN)
-            }
-            if i == self.index {
-                ui.frame(x - 4., y - 4., tw + 8., th + 8., 3., if self.details { ui.dim() } else { CYAN })
-            }
-            let name = ui.fit(title, 15., tw);
-            ui.text(&name, x, y + th + 7., 15., if i == self.index { WHITE } else { ui.dim() });
-            if ui.hit(x, y, tw, pitch - gap) {
-                // A second tap on the chosen cover plays it.
-                tapped = i == self.index && !self.details;
-                if !tapped {
-                    self.index = i;
+        hints.push((back, &t[back_label]));
+        if let Some(i) = shelf::hints(ui, &hints) {
+            if i == 0 {
+                self.tab = cycle(tab, 1, TABS.len());
+                self.index = 0;
+                self.scroll = 0.;
+                self.reset();
+                return None;
+            } else if i == 1 {
+                self.edit(Edit::Query, &t["search"], self.query.clone());
+                return None;
+            } else if i == hints.len() - 1 {
+                if self.details {
+                    self.close_details();
+                } else if !query.is_empty() {
+                    self.query.clear();
+                    self.index = 0;
+                    self.reset();
+                } else if tab == 0 {
+                    self.ask(Pending::Exit, "Zeus 2".into(), &t["close"]);
+                } else {
+                    self.tab = 0;
+                    self.index = 0;
                     self.reset();
                 }
+                return None;
+            } else if i == 2 {
+                k.0 |= MORE;
             }
         }
-        ui.clip(None);
+        if k.on(MORE) && !list.is_empty() {
+            self.details = !self.details;
+            self.nav = Nav::default();
+            self.approval = false;
+            k = Keys::default();
+        }
+        let (gx, gy, gw) = (36., top + 32., (ui.w * 0.52 - 36.).floor());
+        if !self.query.is_empty() {
+            let q = ui.fit(&self.query, 16., ui.w * 0.32);
+            let w = ui.width(&q, 16.) + 57.;
+            ui.round(ui.w - 36. - w, top, w, 32., 16., ui.panel(), 255);
+            ui.icon(Icon::Search, ui.w - 24. - w, top + 7., 18., CYAN);
+            ui.text(&q, ui.w - w, top + 5., 16., WHITE);
+            if ui.hit(ui.w - 36. - w, top, w, 32.) {
+                self.edit(Edit::Query, &t["search"], self.query.clone());
+                return None;
+            }
+        }
+        let tapped = !self.details && !list.is_empty() && self.rail(ui, s, &list, k, top);
         let Some(&(idx, g)) = list.get(self.index) else {
+            self.disarm();
             let (status, button) = if !self.query.is_empty() {
                 ("noMatches", "clear")
             } else if tab == 1 {
@@ -799,31 +846,48 @@ impl Menu {
             }
             return action;
         };
+        self.target = Some(idx);
         let can = p.can_play(&g.meta);
+        if !self.details {
+            let watch = if lib.gamepad_hints { "↑" } else { &t["spaceKey"] };
+            k.0 |= self.feature(ui, s, t, &list, top, [play, watch]).0;
+            if (k.on(WATCH) || k.dy() < 0) && can && ui.can_watch {
+                self.engaged = true;
+                return Some(Action::Watch);
+            }
+            if k.dy() > 0 {
+                self.details = true;
+                self.nav = Nav::default();
+                return None;
+            }
+        }
         if !self.details && (k.on(ACCEPT) || tapped) && can {
             if p.changed(&g.meta.id, &g.digest) {
                 self.approval = true;
                 self.details = true;
                 self.nav = Nav::default();
-                k = Keys::default();
+                // A click on a cartridge must never also answer the trust prompt.
+                return None;
             } else {
                 action = Some(Action::Launch(idx, false))
             }
         }
-        let px = gx + gw + 26.;
-        let pw = ui.w - 28. - px;
-        self.nav.begin(ui, if self.details { k } else { Keys::default() }, px, top + 6., pw, ui.h - 44.);
+        if !self.details {
+            return action;
+        }
+        let pw = 610f32.min(ui.w - 88.);
+        let px = ui.w - 56. - pw;
+        if px > 300. {
+            let w = (px - 114.).min((ui.h - top - 128.) * 1.42).min(390.);
+            shelf::tile(ui, g, p, ((px - w) * 0.5, (ui.h - w / 1.42) * 0.5, w, w / 1.42), true);
+        }
+        ui.panel_box(px - 20., top + 8., pw + 40., ui.h - top - 68.);
+        self.nav.begin(ui, k, px, top + 22., pw, ui.h - 74.);
         let mut star = None;
         // A block, so the column is closed whichever way it ends.
         'info: {
-            if let Some(cover) = &g.cover
-                && g.meta.age <= p.age
-            {
-                ui.image(&g.digest, cover, px, self.nav.y, pw, 180.);
-                self.nav.y += 190.;
-            }
             let (title, desc) = g.meta.localized(&s.locale);
-            self.nav.label(ui, title, 27., WHITE);
+            self.nav.label(ui, title, 30., WHITE);
             self.nav.label(ui, &format!("{}+    {}", g.meta.age, g.meta.content.join("  ")), 15., CYAN);
             if !desc.is_empty() {
                 self.nav.label(ui, desc, 16., ui.dim());
@@ -916,8 +980,8 @@ mod tests {
                         face.metrics(c, (size * u).round()).advance_width / u
                     }).sum::<f32>();
                     let labels = |size| TABS.iter().map(|k| width(&t[*k], size)).sum::<f32>();
-                    let brand = 58. + width("ZEUS 2", 30.);
-                    let close = w - 56. - width(&t["close"], 16.);
+                    let brand = 116. + width("ZEUS 2", 27.);
+                    let close = w - 82.;
                     let (x, dy, size) = tab_layout(w, brand, close, labels(18.));
                     let right = x + labels(size) + 3. * 28. + 12.;
                     assert!(brand < close && right <= if dy == 0. { close } else { w }, "{locale} {scale}%");

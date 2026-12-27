@@ -108,6 +108,7 @@ pub(super) struct Jobs {
     table: Mutex<Table>,
     budget: Arc<zap::Budget>,
     storage: Sender<Job>,
+    handoff: Mutex<()>,
     assets: Sender<Job>,
     streams: Sender<Job>,
     media: Sender<Job>,
@@ -122,6 +123,7 @@ impl Jobs {
             budget,
             table: Mutex::default(),
             storage: worker("storage")?,
+            handoff: Mutex::new(()),
             assets: worker("assets")?,
             streams: worker("streams")?,
             media: worker("media-copy")?,
@@ -150,6 +152,24 @@ impl Jobs {
             close()
         }
     }
+    /// Fence asynchronously submitted OPFS operations before exposing the
+    /// first playable tick, including on carts with multiple input ranks.
+    pub fn choose(&self, shared: &Arc<Shared>) -> Result<()> {
+        let _gate = self.handoff.lock().unwrap();
+        let (tx, rx) = channel();
+        let sh = shared.clone();
+        self.storage
+            .send(Box::new(move || {
+                let demo = sh.program.get().unwrap().0.imports().any(|(ns, name, _)| (ns, name) == ("zeus", "attract"));
+                let op = if demo { "discard_demo" } else { "choose" };
+                let _ = tx.send(store(&sh, op, String::new(), &[]));
+            }))
+            .map_err(|_| anyhow::anyhow!("storage stopped"))?;
+        ensure!(matches!(rx.recv()??, Value::Number(1)), "cannot activate saves");
+        shared.preview.store(false, Release);
+        Ok(())
+    }
+
     pub fn writing(&self) -> bool {
         self.writes.load(Acquire) != 0
     }
@@ -357,6 +377,7 @@ pub(super) fn operation(c: &mut Call<'_>, a: &[u64]) -> Result<u64> {
         40..=42 => Worker::Controls,
         _ => Worker::Assets,
     };
+    let _gate = (lane == Worker::Storage && sh.launch.preview).then(|| jobs.handoff.lock().unwrap());
     let ticket = jobs.submit(sh, owner, lane, move |s, id| {
         let data = input.as_ref().map(|b| b.data.as_slice());
         let v = match op {

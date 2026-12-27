@@ -85,6 +85,14 @@ zeus2 hello.zcart
 
 Try `spin` (a triangle), `texture`, [video](examples/video) (AV1 playback), `input`, `save` (progress kept between runs), `tone` (sound), `orbit` (3D sound, for headphones), `compress`, `stress` (shadows and a pipeline list) and [Flight](examples/flight) (120 Hz controls and a Turbo renderer) in `sdk/examples`.
 
+## Shelf previews and Spectate
+
+A cartridge can boot in its usual title screen with no changes. The console starts the real sandbox on selection. It sends neutral input, withholds sensors, rumble, pointer lock and the on-screen keyboard, and keeps the game clock running. Spectate changes the mix and removes the console overlay. The simulation continues in both views.
+
+For a custom demo, call `zeusIsAttractMode()` in C or `zeus::is_attract_mode()` in C++ and Rust. This optional `zeus.attract` import is true during shelf previews and Spectate. It is false for direct launches and headless runs. Check it in the frame or input loop. On Play it becomes false in the same instance, so you can release the autopilot, reset a demo score or open your menu without another boot. [Flight](examples/flight/main.c) uses this to bank the plane until the pilot takes over. Cartridges using the import require a player that supports it.
+
+Preview writes and deletions go to a temporary save set subject to the usual quota. The preview can read the current profile’s saves for that build. An unapproved update starts with an empty set. Leaving discards changes without a final `pagehide`. On Play, ordinary cartridges publish their changes together. Cartridges importing the attract signal discard demo changes before live input begins. Keep any demo-only state separate in memory too. If a player chooses to share an earlier build’s saves, Zeus starts a new instance with those saves.
+
 ## The interfaces
 
 The three languages share an event loop and Wasm imports. Rebuild games for `web.v2`, including games using the old audio promise type.

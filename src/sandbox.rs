@@ -16,7 +16,10 @@ use std::{
     fs::File,
     io::{self, PipeWriter, Read, Write},
     path::{Path, PathBuf},
-    sync::{Arc, LazyLock, Mutex, OnceLock, atomic::{AtomicU8, Ordering}},
+    sync::{
+        Arc, LazyLock, Mutex, OnceLock,
+        atomic::{AtomicBool, AtomicU8, Ordering},
+    },
     thread,
     time::{Duration, Instant},
 };
@@ -130,6 +133,8 @@ pub fn worker() -> Result<()> {
 pub struct Session {
     guest_exit: Arc<OnceLock<u32>>,
     save_thread: Option<thread::JoinHandle<()>>,
+    /// Only the shell can authorize publishing the preview overlay.
+    chosen: Arc<AtomicBool>,
     /// The end of what the game logged, and whether the console stopped repeating it.
     pub log:Log,
     process: Process,
@@ -207,6 +212,10 @@ fn relay(mut log:impl Read, mut out:impl Write, mut budget:usize, last:&Log) {
 }
 impl Session {
     pub fn open(path: &Path) -> Result<Self> {
+        Self::open_while(path, || true)
+    }
+    pub fn open_while(path: &Path, wanted: impl Fn() -> bool) -> Result<Self> {
+        ensure!(wanted(), "opening cancelled");
         ensure!(path.is_file(), "expected a cartridge file");
         let mut src = File::open(path)?;
         let len = path.metadata()?.len();
@@ -222,6 +231,7 @@ impl Session {
         let mut buf = vec![0; 1 << 20];
         let mut copied = 0;
         loop {
+            ensure!(wanted(), "opening cancelled");
             let n = src.read(&mut buf)?;
             if n == 0 {
                 break;
@@ -296,10 +306,17 @@ impl Session {
                 }
             }
         });
-        let info = b
-            .recv_timeout(Duration::from_secs(60))
-            .context("timed out opening cart")
-            .and_then(|m| m);
+        let deadline = Instant::now() + Duration::from_secs(60);
+        let info = loop {
+            if !wanted() {
+                break Err(anyhow::anyhow!("opening cancelled"));
+            }
+            match b.recv_timeout(Duration::from_millis(8)) {
+                Ok(result) => break result,
+                Err(crossbeam_channel::RecvTimeoutError::Timeout) if Instant::now() < deadline => {}
+                Err(e) => break Err(anyhow::anyhow!(e).context("opening cartridge")),
+            }
+        };
         let (manifest, cover) = match info {
             Ok(m) => m,
             Err(e) => {
@@ -311,6 +328,7 @@ impl Session {
         Ok(Self {
             guest_exit: Default::default(),
             save_thread:None,
+            chosen: Default::default(),
             log:messages,
             process,
             manifest,
@@ -337,8 +355,32 @@ impl Session {
         ))
     }
     pub fn start(&mut self, root: PathBuf, opts: ipc::Launch) -> Result<()> {
+        self.start_with(crate::saves::Store::open(root)?, opts)
+    }
+    pub fn preview(&mut self, root: PathBuf, fresh: bool, mut opts: ipc::Launch) -> Result<()> {
+        opts.preview = true;
+        self.start_with(crate::saves::Store::preview(root, fresh)?, opts)
+    }
+    /// Cancel the process immediately. Reap it and drain any IPC off SDL.
+    pub fn discard(mut self) {
+        let _ = self.process.kill();
+        static REAP: std::sync::LazyLock<crossbeam_channel::Sender<Session>> = std::sync::LazyLock::new(|| {
+            let (tx, rx) = crossbeam_channel::unbounded();
+            thread::spawn(move || {
+                for session in rx {
+                    drop(session)
+                }
+            });
+            tx
+        });
+        let _ = REAP.send(self);
+    }
+    pub fn choose(&self) {
+        self.chosen.store(true, Ordering::Release);
+    }
+    fn start_with(&mut self, mut store: crate::saves::Store, opts: ipc::Launch) -> Result<()> {
         let (mut req, mut reply) = self.saves.take().context("already playing")?;
-        let mut store = crate::saves::Store::open(root)?;
+        let chosen = self.chosen.clone();
         let progress = self.progress.clone();
         let guest_exit = self.guest_exit.clone();
         self.save_thread=Some(thread::spawn(move || {
@@ -354,7 +396,13 @@ impl Session {
                     progress.store(request.bytes.first().map_or(0, |p| *p.min(&100)), Ordering::Relaxed);
                     continue;
                 }
-                let result = match store.handle(request) {
+                let result = match request.op.as_str() {
+                    "choose" | "discard_demo" if chosen.swap(false, Ordering::AcqRel) => {
+                        store.choose(request.op == "discard_demo").map(|()| vec![])
+                    }
+                    _ => store.handle(request),
+                };
+                let result = match result {
                     Ok(data) => Reply::Data(data.into()),
                     Err(e) if e.is::<crate::saves::Damaged>() => Reply::Damaged(format!("{e:#}")),
                     Err(_) => Reply::Refused,

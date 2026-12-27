@@ -39,6 +39,7 @@ imports!(p;
     ("web.v2", "audio") => [I32,p,I32], [I64];
     ("web.v2", "codecs") => [I32,p,I32], [I64];
     ("web.v2", "demux") => [p,p,I64,p,p], [I64];
+    ("zeus", "attract") => [], [I32];
     ("zeus", "rank") => [], [I32];
     ("zeus", "ranks") => [], [I32];
     ("zeus", "frame_rank") => [I32], [I32];

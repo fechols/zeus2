@@ -146,6 +146,9 @@ impl Feed {
                         shared.finish();
                         return Ok(());
                     }
+                    if !sample.preview && shared.preview.load(Acquire) {
+                        shared.jobs.choose(&shared)?;
+                    }
                     {
                         let mut state = shared.input.state.lock().unwrap();
                         if !state.closed {

@@ -1,5 +1,7 @@
 //! All the launcher draws with: rectangles, pictures and text on SDL's
 //! renderer, and the rows a controller steps through.
+mod art;
+pub use art::Icon;
 use super::T;
 use crate::{input::View, library::Console};
 use fontdue::{Font, FontSettings, Metrics};
@@ -10,11 +12,14 @@ use sdl3::{
     render::{BlendMode, Canvas, FRect, Texture, TextureCreator},
     video::{Window, WindowContext},
 };
-use std::collections::HashMap;
+use std::{
+    collections::HashMap,
+    time::{Duration, Instant},
+};
 
 pub type Rgb = (u8, u8, u8);
-pub const CYAN: Rgb = (100, 223, 214);
-pub const INK: Rgb = (12, 19, 32);
+pub const CYAN: Rgb = (81, 237, 255);
+pub const INK: Rgb = (7, 11, 26);
 pub const WHITE: Rgb = (255, 255, 255);
 pub const AMBER: Rgb = (255, 196, 123);
 /// `zeus-logo.svg` at 512 pixels.
@@ -64,13 +69,16 @@ pub struct Ui<'a> {
     pub canvas: Canvas<Window>,
     creator: &'a TextureCreator<WindowContext>,
     latin: Option<Font>,
+    bold: Option<Font>,
+    strong: bool,
+    art: HashMap<&'static str, Texture<'a>>,
     pub locales: Vec<(&'static str, &'static str)>,
     // The CJK faces are large: one is loaded, on another thread, only when a
     // character first needs it.
     cjk: Option<Font>,
     loading: Option<crossbeam_channel::Receiver<Option<Font>>>,
     japanese: bool,
-    glyphs: HashMap<(char, u16), (Option<Texture<'a>>, Metrics)>,
+    glyphs: HashMap<(char, u16, bool), (Option<Texture<'a>>, Metrics)>,
     images: HashMap<String, Texture<'a>>,
     /// The game's last picture.
     pub picture: Option<(Texture<'a>, u32, u32)>,
@@ -83,6 +91,12 @@ pub struct Ui<'a> {
     pub w: f32,
     pub h: f32,
     pub contrast: bool,
+    pub reduced: bool,
+    pub live: bool,
+    pub can_watch: bool,
+    pub opacity: f32,
+    pub hover: Option<(f32, f32)>,
+    pub swipe: f32,
     pub click: Option<(f32, f32)>,
     /// Where the wheel turned, and how far.
     pub wheel: (f32, f32, f32),
@@ -97,7 +111,47 @@ impl<'a> Ui<'a> {
         let locales = super::LOCALES.into_iter().filter(|(id, _)| !matches!(*id, "ja" | "zh-Hans") || installed(id).is_some()).collect();
         let (glyphs, images, typed) = Default::default();
         let (cjk, loading, picture, click, clip, japanese, contrast) = Default::default();
-        Self { gpu, pictures: vec![], shown: None, canvas, creator, latin, locales, cjk, loading, japanese, glyphs, images, picture, u: 0., w: 0., h: 0., contrast, click, wheel: (0., 0., 0.), typed, clip, start }
+        let bold = installed("en").and_then(|(path, index)| {
+            let name = match path.file_name()?.to_str()? {
+                "segoeui.ttf" => "segoeuib.ttf",
+                "DejaVuSans.ttf" => "DejaVuSans-Bold.ttf",
+                _ => "NotoSans-Bold.ttf",
+            };
+            font(&std::fs::read(path.with_file_name(name)).ok()?, index)
+        });
+        Self {
+            art: HashMap::new(),
+            strong: false,
+            bold,
+            live: false,
+            can_watch: true,
+            reduced: false,
+            opacity: 1.,
+            hover: None,
+            swipe: 0.,
+            gpu,
+            pictures: vec![],
+            shown: None,
+            canvas,
+            creator,
+            latin,
+            locales,
+            cjk,
+            loading,
+            japanese,
+            glyphs,
+            images,
+            picture,
+            u: 0.,
+            w: 0.,
+            h: 0.,
+            contrast,
+            click,
+            wheel: (0., 0., 0.),
+            typed,
+            clip,
+            start,
+        }
     }
     /// Start a frame: measure the window and clear it.
     pub fn begin(&mut self, c: &Console, japanese: bool) {
@@ -112,6 +166,12 @@ impl<'a> Ui<'a> {
         }
         (self.u, self.w, self.h, self.contrast, self.japanese) = (u, w as f32 / u, h as f32 / u, c.contrast, japanese);
         (self.click, self.wheel.2) = (None, 0.);
+        self.reduced = c.reduce_motion;
+        self.live = false;
+        self.can_watch = true;
+        self.opacity = 1.;
+        self.hover = None;
+        self.swipe = 0.;
         self.typed.clear();
         // Beside a game's picture the window is black, as a display's own bars are.
         let game = self.shown.is_some() || self.picture.is_some();
@@ -119,22 +179,22 @@ impl<'a> Ui<'a> {
         self.canvas.clear();
     }
     pub fn panel(&self) -> Rgb {
-        if self.contrast { (0, 0, 0) } else { (35, 49, 70) }
+        if self.contrast { (0, 0, 0) } else { (27, 37, 62) }
     }
     pub fn dim(&self) -> Rgb {
-        if self.contrast { WHITE } else { (150, 165, 185) }
+        if self.contrast { WHITE } else { (178, 193, 219) }
     }
     pub fn fill(&mut self, x: f32, y: f32, w: f32, h: f32, c: Rgb) {
         self.shade(x, y, w, h, c, 255)
     }
     pub fn shade(&mut self, x: f32, y: f32, w: f32, h: f32, c: Rgb, alpha: u8) {
         let u = self.u;
-        self.canvas.set_draw_color((c.0, c.1, c.2, alpha));
+        self.canvas.set_draw_color((c.0, c.1, c.2, (f32::from(alpha) * self.opacity).round() as u8));
         let _ = self.canvas.fill_rect(FRect::new((x * u).round(), (y * u).round(), (w * u).round(), (h * u).round()));
     }
     /// The ground of a row, a key or a cover: outlined where contrast is wanted.
     pub fn plate(&mut self, x: f32, y: f32, w: f32, h: f32, lit: bool) {
-        self.fill(x, y, w, h, if lit { CYAN } else { self.panel() });
+        self.round(x, y, w, h, 9., if lit { CYAN } else { self.panel() }, 255);
         if self.contrast && !lit {
             self.frame(x, y, w, h, 2., WHITE)
         }
@@ -144,11 +204,19 @@ impl<'a> Ui<'a> {
             self.fill(x, y, w, h, c)
         }
     }
-    /// Three squares taking turns: something is being waited for.
+    /// Three dots indicate work in progress.
     pub fn busy(&mut self, x: f32, y: f32, size: f32) {
         let lit = self.start.elapsed().as_millis() / 220 % 3;
         for i in 0..3 {
-            self.plate(x + i as f32 * size * 1.8, y, size, size, i == lit)
+            self.round(
+                x + i as f32 * size * 1.8,
+                y,
+                size,
+                size,
+                size / 2.,
+                if self.reduced || i == lit { CYAN } else { self.dim() },
+                255,
+            )
         }
     }
     pub fn clip(&mut self, area: Option<(f32, f32, f32, f32)>) {
@@ -181,7 +249,10 @@ impl<'a> Ui<'a> {
             self.images.insert(key.into(), t);
         }
         let to = self.fit_box((image.0, image.1), x, y, w, h).0;
-        let _ = self.canvas.copy(&self.images[key], None, to);
+        let texture = self.images.get_mut(key).unwrap();
+        texture.set_blend_mode(BlendMode::Blend);
+        texture.set_alpha_mod((self.opacity * 255.) as u8);
+        let _ = self.canvas.copy(texture, None, to);
     }
     /// A cartridge with a small mirrored sprite on its label. The ID stays
     /// the same across updates and changes of language. Never use game art
@@ -229,6 +300,9 @@ impl<'a> Ui<'a> {
     }
     /// The console's mark, `size` high with its top at `y`, in the middle.
     pub fn logo(&mut self, y: f32, size: f32, alpha: u8) {
+        self.mark((self.w - size) / 2., y, size, alpha)
+    }
+    pub fn mark(&mut self, x: f32, y: f32, size: f32, alpha: u8) {
         if !self.images.contains_key("logo") {
             let creator: &'a TextureCreator<WindowContext> = self.creator;
             let Some((width, height, rgba)) = crate::read_png(std::io::Cursor::new(LOGO)) else { return };
@@ -237,9 +311,9 @@ impl<'a> Ui<'a> {
             t.set_blend_mode(BlendMode::Blend);
             self.images.insert("logo".into(), t);
         }
-        let to = self.fit_box((1, 1), (self.w - size) / 2., y, size, size).0;
+        let to = self.fit_box((1, 1), x, y, size, size).0;
         let t = self.images.get_mut("logo").unwrap();
-        t.set_alpha_mod(alpha);
+        t.set_alpha_mod((self.opacity * f32::from(alpha)) as u8);
         let _ = self.canvas.copy(t, None, to);
     }
     /// Open the pictures the game shares, in place of any before.
@@ -291,7 +365,7 @@ impl<'a> Ui<'a> {
     }
     // Have `c` at `px` ready to draw; false while its font is still loading.
     fn ready(&mut self, c: char, px: u16) -> bool {
-        if self.glyphs.contains_key(&(c, px)) {
+        if self.glyphs.contains_key(&(c, px, self.strong)) {
             return true;
         }
         let locale = if self.japanese { "ja" } else { "zh-Hans" };
@@ -301,7 +375,8 @@ impl<'a> Ui<'a> {
             }
             (self.cjk, self.loading) = (f, None);
         }
-        let font = if let Some(f) = self.latin.as_ref().filter(|f| f.has_glyph(c)) {
+        let face = if self.strong { self.bold.as_ref().or(self.latin.as_ref()) } else { self.latin.as_ref() };
+        let font = if let Some(f) = face.filter(|f| f.has_glyph(c)) {
             f
         } else if fallback().has_glyph(c) || c.is_whitespace() {
             fallback()
@@ -325,7 +400,7 @@ impl<'a> Ui<'a> {
             t.set_blend_mode(BlendMode::Blend);
             t
         });
-        self.glyphs.insert((c, px), (texture, m));
+        self.glyphs.insert((c, px, self.strong), (texture, m));
         true
     }
     // Measure a line, and draw it if told where.
@@ -336,9 +411,10 @@ impl<'a> Ui<'a> {
             if !self.ready(c, px) {
                 continue;
             }
-            let (texture, m) = self.glyphs.get_mut(&(c, px)).unwrap();
+            let (texture, m) = self.glyphs.get_mut(&(c, px, self.strong)).unwrap();
             if let (Some(t), Some((x, y, color))) = (texture, at) {
                 t.set_color_mod(color.0, color.1, color.2);
+                t.set_alpha_mod((self.opacity * 255.) as u8);
                 let left = (x * self.u + pen).round() + m.xmin as f32;
                 let top = (y * self.u).round() + f32::from(px) - (m.ymin + m.height as i32) as f32;
                 let _ = self.canvas.copy(t, None, FRect::new(left, top, m.width as f32, m.height as f32));
@@ -346,6 +422,13 @@ impl<'a> Ui<'a> {
             pen += m.advance_width;
         }
         pen / self.u
+    }
+    pub fn heading(&mut self, s: &str, x: f32, y: f32, w: f32, size: f32, color: Rgb) -> f32 {
+        self.strong = true;
+        let title = self.fit(s, size, w);
+        let width = self.text(&title, x, y, size, color);
+        self.strong = false;
+        width
     }
     pub fn width(&mut self, s: &str, size: f32) -> f32 {
         self.run(s, size, None)
@@ -422,6 +505,7 @@ pub const MORE: u32 = 8;
 pub const START: u32 = 1 << 9;
 pub const ENTER: u32 = 1 << 17;
 pub const ERASE: u32 = 1 << 18;
+pub const WATCH: u32 = 1 << 20;
 pub const REFRESH: u32 = 1 << 19;
 impl Keys {
     pub fn key(&mut self, k: Keycode, repeat: bool) {
@@ -436,6 +520,7 @@ impl Keys {
             Keycode::Escape => BACK,
             Keycode::PageUp => 1 << 4,
             Keycode::PageDown => 1 << 5,
+            Keycode::Space => WATCH,
             Keycode::F2 => MORE,
             Keycode::F3 => SEARCH,
             Keycode::F5 => REFRESH,
@@ -476,6 +561,8 @@ pub struct Nav {
     top: f32,
     bottom: f32,
     reveal: bool,
+    switches: HashMap<usize, (bool, Instant)>,
+    focus: Option<(usize, Instant)>,
 }
 impl Nav {
     pub fn begin(&mut self, ui: &mut Ui, keys: Keys, x: f32, y: f32, w: f32, bottom: f32) {
@@ -501,6 +588,15 @@ impl Nav {
     pub fn label(&mut self, ui: &mut Ui, text: &str, size: f32, color: Rgb) {
         self.y = ui.wrap(text, self.x, self.y, self.w, size, color) + 7.
     }
+    pub fn section(&mut self, ui: &mut Ui, label: &str) {
+        self.y += 9.;
+        let w = ui.heading(label, self.x + 4., self.y, self.w - 8., 16., CYAN);
+        let room = self.w - w - 26.;
+        if room > 0. {
+            ui.shade(self.x + w + 18., self.y + 13., room, 1., ui.dim(), 63);
+        }
+        self.y += 32.;
+    }
     // A row, with a value to step through if it has one: -1, 0 or 1.
     fn row(&mut self, ui: &mut Ui, label: &str, value: Option<&str>) -> i32 {
         let (i, x, y, w, h) = (self.count, self.x, self.y, self.w, 40.);
@@ -511,15 +607,31 @@ impl Nav {
             self.scroll += (y + h - self.bottom).max(0.) - (self.top - y).max(0.)
         }
         let ink = if active { INK } else { WHITE };
+        let t = if active {
+            if self.focus.is_none_or(|(n, _)| i != n) {
+                self.focus = Some((i, Instant::now()));
+            }
+            if ui.reduced { 1. } else { (self.focus.unwrap().1.elapsed().as_secs_f32() / 0.15).min(1.) }
+        } else {
+            0.
+        };
         ui.plate(x, y, w, h, active);
-        let value = value.map(|v| format!("‹   {}   ›", ui.fit(v, 17., w * 0.55))).unwrap_or_default();
-        let room = ui.width(&value, 17.);
-        let label = ui.fit(label, 17., w - 40. - room);
-        ui.text(&label, x + 14., y + 8.5, 17., ink);
-        ui.text(&value, x + w - 14. - room, y + 8.5, 17., ink);
+        let inset = 16. + 5. * t * (2. - t);
+        let room = if let Some(v) = value {
+            let text = ui.fit(v, 17., w * 0.49);
+            let width = ui.width(&text, 17.);
+            ui.icon(Icon::Back, x + w - width - 65., y + 12., 16., ink);
+            ui.text(&text, x + w - width - 41., y + 8.5, 17., ink);
+            ui.icon(Icon::Right, x + w - 31., y + 12., 16., ink);
+            width + 84.
+        } else {
+            74.
+        };
+        let label = ui.fit(label, 17., w - inset - room);
+        ui.text(&label, x + inset, y + 8.5, 17., ink);
         if ui.hit(x, y, w, h) {
             self.index = i;
-            return if !value.is_empty() && ui.click.unwrap().0 < x + w - 14. - room / 2. { -1 } else { 1 };
+            return if value.is_some() && ui.click.unwrap().0 < x + w - room / 2. { -1 } else { 1 };
         }
         if !active {
             0
@@ -545,28 +657,32 @@ impl Nav {
         if self.row(ui, label, None) != 0 {
             *on = !*on
         }
-        let x = self.x + self.w - 58.;
-        ui.fill(
-            x,
-            y + 11.,
-            44.,
-            18.,
-            if !*on {
-                (110, 120, 135)
-            } else if active {
-                INK
-            } else {
-                CYAN
-            },
-        );
-        ui.fill(x + if *on { 28. } else { 2. }, y + 13., 14., 14., WHITE);
+        let x = self.x + self.w - 62.;
+        let now = Instant::now();
+        let state = self.switches.entry(self.count - 1).or_insert((*on, now - Duration::from_secs(1)));
+        if state.0 != *on {
+            *state = (*on, now);
+        }
+        let f = if ui.reduced { 1. } else { (now.duration_since(state.1).as_secs_f32() / 0.15).min(1.) };
+        let slide = if *on { f } else { 1. - f };
+        let color = if active {
+            INK
+        } else if *on {
+            CYAN
+        } else {
+            (91, 108, 137)
+        };
+        ui.round(x, y + 8., 46., 24., 12., color, 255);
+        ui.round(x + 3. + 22. * slide, y + 11., 18., 18., 9., if !active && *on { INK } else { WHITE }, 255);
     }
     /// Sound and picture: in the settings and in a paused game.
     pub fn av(&mut self, ui: &mut Ui, t: &T, c: &mut Console) {
+        self.section(ui, &t["audioSection"]);
         c.volume = self.number(ui, &t["volume"], c.volume.into(), 100, 5) as u8;
         self.toggle(ui, &t["mute"], &mut c.mute);
         self.toggle(ui, &t["mono"], &mut c.mono);
         self.toggle(ui, &t["vibration"], &mut c.vibration);
+        self.section(ui, &t["displaySection"]);
         self.choice(ui, &t["window"], &[&t["windowed"], &t["borderless"], &t["fullscreen"], &t["fullscreenWindowed"]], &mut c.mode);
         let rates = [0, 30, 60, 120];
         let mut rate = rates.iter().position(|n| *n == c.fps).unwrap_or(2);

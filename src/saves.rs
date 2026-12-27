@@ -108,7 +108,15 @@ fn read_blob(path: &Path, blob: Blob) -> Result<Vec<u8>> {
 pub struct Store {
     path: PathBuf,
     entries: Catalog,
-    _lock: File,
+    _lock: Option<File>,
+    held: Option<Held>,
+}
+
+/// Browsing must not create, prune or lock a real save set. Unchanged
+/// blobs stay on disk. Only newly written data consumes extra memory.
+struct Held {
+    base: Catalog,
+    writes: BTreeMap<String, Vec<u8>>,
 }
 
 impl Store {
@@ -126,11 +134,7 @@ impl Store {
             .write(true)
             .open(lock)?;
         lock.try_lock().context("save set already in use")?;
-        Ok(Self {
-            path,
-            entries: Catalog::new(),
-            _lock: lock,
-        })
+        Ok(Self { path, entries: Catalog::new(), _lock: Some(lock), held: None })
     }
     pub fn open(path: PathBuf) -> Result<Self> {
         let mut store = Self::acquire(path)?;
@@ -141,6 +145,31 @@ impl Store {
             store.commit(Catalog::new())?;
         }
         Ok(store)
+    }
+
+    pub fn preview(path: PathBuf, fresh: bool) -> Result<Self> {
+        let base = if !fresh && path.try_exists()? { catalog(&path)? } else { Catalog::new() };
+        Ok(Self { path, entries: base.clone(), _lock: None, held: Some(Held { base, writes: BTreeMap::new() }) })
+    }
+
+    /// One catalog rename publishes the entire provisional session. A cart
+    /// with its own demo keeps its progress separate, including deletions.
+    pub fn choose(&mut self, demo: bool) -> Result<()> {
+        let held = self.held.as_ref().context("already chosen")?;
+        let mut real = Self::open(self.path.clone())?;
+        if !demo {
+            ensure!(held.base == real.entries, "saves changed during preview");
+            let mut next = self.entries.clone();
+            for (name, bytes) in &held.writes {
+                let blob = real.stage(bytes.len(), |out, _| Ok(zstd::write(out, bytes)?))?;
+                next.insert(name.clone(), Some(blob));
+            }
+            if next != real.entries {
+                real.commit(next)?;
+            }
+        }
+        *self = real;
+        Ok(())
     }
 
     // Only collect our own blob filenames. Other files and links are never followed.
@@ -181,6 +210,11 @@ impl Store {
     }
 
     fn commit(&mut self, next: Catalog) -> Result<()> {
+        if let Some(held) = self.held.as_mut() {
+            held.writes.retain(|name, _| next.contains_key(name));
+            self.entries = next;
+            return Ok(());
+        }
         self.commit_with_undo(next, false)
     }
 
@@ -226,6 +260,9 @@ impl Store {
                     .copied()
                     .flatten()
                     .context("NotFoundError")?;
+                if let Some(bytes) = self.held.as_ref().and_then(|h| h.writes.get(name)) {
+                    return Ok(bytes.clone());
+                }
                 return read_blob(&blob_path(&self.path, blob.id), blob)
                     .with_context(|| Damaged(name.to_owned()));
             }
@@ -263,7 +300,14 @@ impl Store {
                         usage(files) - old + req.bytes.len() <= QUOTA,
                         "QuotaExceededError"
                     );
-                    Some(self.stage(req.bytes.len(), |out, _| Ok(zstd::write(out, &req.bytes)?))?)
+                    if let Some(held) = &mut self.held {
+                        // Provisional IDs never reach disk or identify a read.
+                        let len = req.bytes.len();
+                        held.writes.insert(name.to_owned(), req.bytes);
+                        Some(Blob { id: 0, len })
+                    } else {
+                        Some(self.stage(req.bytes.len(), |out, _| Ok(zstd::write(out, &req.bytes)?))?)
+                    }
                 };
                 next.insert(key.to_owned(), blob);
                 self.commit(next)?;
@@ -503,6 +547,55 @@ mod tests {
             bytes,
         }
     }
+    #[test]
+    fn previews_have_private_saves_until_chosen() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("slot.zst");
+        let mut s = Store::preview(path.clone(), false)?;
+        s.handle(request("write", "slot", vec![1]))?;
+        assert_eq!(fs::read_dir(dir.path())?.count(), 0);
+        s.choose(false)?;
+        drop(s);
+        let original = fs::read(&path)?;
+        for mode in [None, Some(true), Some(false)] {
+            let mut s = Store::preview(path.clone(), false)?;
+            assert_eq!(s.handle(request("read", "slot", vec![]))?, [1]);
+            s.handle(request("remove", "slot", vec![]))?;
+            s.handle(request("mkdir", "levels", vec![]))?;
+            s.handle(request("write", "levels/a", vec![2]))?;
+            s.handle(request("recursive", "levels", vec![]))?;
+            s.handle(request("write", "new", vec![3]))?;
+            assert_eq!(s.handle(request("read", "new", vec![]))?, [3]);
+            assert_eq!(s.handle(request("estimate", "", vec![]))?, 1u64.to_le_bytes());
+            assert_eq!(fs::read(&path)?, original);
+            if let Some(demo) = mode {
+                s.choose(demo)?;
+                assert!(s.choose(false).is_err());
+            }
+            drop(s);
+            if mode != Some(false) {
+                assert_eq!(fs::read(&path)?, original);
+            }
+        }
+        let mut s = Store::open(path.clone())?;
+        assert_eq!(s.handle(request("read", "new", vec![]))?, [3]);
+        assert_eq!(s.entries.len(), 1);
+        assert!(Store::preview(path, true)?.entries.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn promotion_will_not_overwrite_a_changed_save_set() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("slot.zst");
+        let mut browsing = Store::preview(path.clone(), false)?;
+        browsing.handle(request("write", "slot", vec![1]))?;
+        Store::open(path.clone())?.handle(request("write", "slot", vec![2]))?;
+        assert!(browsing.choose(false).is_err());
+        assert_eq!(Store::open(path)?.handle(request("read", "slot", vec![]))?, [2]);
+        Ok(())
+    }
+
     #[test]
     fn interruption_before_catalog_publish_keeps_the_last_checkpoint() -> Result<()> {
         use std::io::Write;

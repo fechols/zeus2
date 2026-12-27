@@ -1,5 +1,12 @@
 {
   "en": {
+    "spaceKey": "Space",
+    "spectate": "Spectate",
+    "motion": "Reduce motion",
+    "audioSection": "Sound & vibration",
+    "displaySection": "Display",
+    "accessSection": "Accessibility",
+    "connect": "Connect a controller to test it here.",
     "settings": "Settings",
     "language": "Language",
     "name": "Your name",
@@ -91,6 +98,13 @@
     "consoleError": "Zeus 2 ran into a problem"
   },
   "zh-Hans": {
+    "spaceKey": "空格",
+    "spectate": "观看",
+    "motion": "减弱动态效果",
+    "audioSection": "声音与振动",
+    "displaySection": "显示",
+    "accessSection": "辅助功能",
+    "connect": "连接控制器以在此测试。",
     "settings": "设置",
     "language": "语言",
     "name": "你的名字",
@@ -182,6 +196,13 @@
     "consoleError": "Zeus 2 遇到了问题"
   },
   "ru": {
+    "spaceKey": "Пробел",
+    "spectate": "Наблюдать",
+    "motion": "Уменьшить движение",
+    "audioSection": "Звук и вибрация",
+    "displaySection": "Экран",
+    "accessSection": "Специальные возможности",
+    "connect": "Подключите контроллер для проверки.",
     "settings": "Настройки",
     "language": "Язык",
     "name": "Ваше имя",
@@ -273,6 +294,13 @@
     "consoleError": "В Zeus 2 возникла проблема"
   },
   "es-ES": {
+    "spaceKey": "Espacio",
+    "spectate": "Ver",
+    "motion": "Reducir movimiento",
+    "audioSection": "Sonido y vibración",
+    "displaySection": "Pantalla",
+    "accessSection": "Accesibilidad",
+    "connect": "Conecta un mando para probarlo aquí.",
     "settings": "Ajustes",
     "language": "Idioma",
     "name": "Tu nombre",
@@ -364,6 +392,13 @@
     "consoleError": "Zeus 2 ha tenido un problema"
   },
   "pt-BR": {
+    "spaceKey": "Espaço",
+    "spectate": "Assistir",
+    "motion": "Reduzir movimento",
+    "audioSection": "Som e vibração",
+    "displaySection": "Tela",
+    "accessSection": "Acessibilidade",
+    "connect": "Conecte um controle para testá-lo aqui.",
     "settings": "Configurações",
     "language": "Idioma",
     "name": "Seu nome",
@@ -455,6 +490,13 @@
     "consoleError": "O Zeus 2 encontrou um problema"
   },
   "de": {
+    "spaceKey": "Leertaste",
+    "spectate": "Zuschauen",
+    "motion": "Bewegung reduzieren",
+    "audioSection": "Ton und Vibration",
+    "displaySection": "Anzeige",
+    "accessSection": "Barrierefreiheit",
+    "connect": "Verbinde einen Controller, um ihn hier zu testen.",
     "settings": "Einstellungen",
     "language": "Sprache",
     "name": "Dein Name",
@@ -546,6 +588,13 @@
     "consoleError": "Bei Zeus 2 ist ein Problem aufgetreten"
   },
   "fr": {
+    "spaceKey": "Espace",
+    "spectate": "Regarder",
+    "motion": "Réduire les animations",
+    "audioSection": "Son et vibrations",
+    "displaySection": "Affichage",
+    "accessSection": "Accessibilité",
+    "connect": "Connectez une manette pour la tester ici.",
     "settings": "Paramètres",
     "language": "Langue",
     "name": "Votre nom",
@@ -637,6 +686,13 @@
     "consoleError": "Zeus 2 a rencontré un problème"
   },
   "ja": {
+    "spaceKey": "スペース",
+    "spectate": "観戦",
+    "motion": "視差効果を減らす",
+    "audioSection": "サウンドと振動",
+    "displaySection": "画面",
+    "accessSection": "アクセシビリティ",
+    "connect": "コントローラーを接続してテストできます。",
     "settings": "設定",
     "language": "言語",
     "name": "あなたの名前",
@@ -728,6 +784,13 @@
     "consoleError": "Zeus 2 で問題が発生しました"
   },
   "pl": {
+    "spaceKey": "Spacja",
+    "spectate": "Oglądaj",
+    "motion": "Ogranicz ruch",
+    "audioSection": "Dźwięk i wibracje",
+    "displaySection": "Ekran",
+    "accessSection": "Dostępność",
+    "connect": "Podłącz kontroler, aby go przetestować.",
     "settings": "Ustawienia",
     "language": "Język",
     "name": "Twoja nazwa",

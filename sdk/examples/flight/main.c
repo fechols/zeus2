@@ -30,6 +30,12 @@ static void integrate(void) {
     const Gamepad *pad = &tick.gamepads[0];
     double x = pad->axes[0] + right - left + pad->buttons[15].pressed - pad->buttons[14].pressed;
     double y = pad->axes[1] + down - up + pad->buttons[13].pressed - pad->buttons[12].pressed;
+    /* A banking autopilot until Play hands the very same plane to the pilot. */
+    if (zeusIsAttractMode()) {
+        double t = tick.timestamp * 0.001;
+        x = 0.84*sin(t*1.4);
+        y = 0.42*cos(t*1.1);
+    }
     /* Damped, self-levelling controls. Rates in radians per second. */
     const double dt = 1.0 / INPUT_HZ;
     state.p += (9*x - 5*state.p - 8*state.roll) * dt;

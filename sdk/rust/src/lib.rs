@@ -366,6 +366,10 @@ impl Drop for Subscription {
 pub fn close_game() {
     unsafe { sys::windowClose() }
 }
+/// True during live shelf previews and Spectate. Demo writes are provisional.
+pub fn is_attract_mode() -> bool {
+    unsafe { sys::zeusIsAttractMode() }
+}
 pub fn hidden() -> bool {
     unsafe { sys::documentHidden() }
 }

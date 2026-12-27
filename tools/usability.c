@@ -94,8 +94,32 @@ void webStartup(void) {
     webPromiseThen(p,loaded,NULL);
     webPromiseRelease(p);
 }
+#ifdef TEST_ATTRACT
+static void observe(double ms) {
+    if (zeusIsAttractMode()) {
+        requestAnimationFrame(observe);
+    } else {
+        consoleLog("control transferred");
+    }
+}
+#endif
 int main(void) {
     fprintf(stderr, "build %d, previous %d\n", BUILD, previous);
+#ifdef TEST_SHELF
+    /* The same write should survive ordinary takeover, but neither an
+       abandoned preview nor the end of a custom demo. */
+    unsigned char value = BUILD;
+    WebBuffer b = webBufferCopy(&value, 1);
+    webPromiseRelease(createWritable("slot", b));
+    webBufferRelease(b);
+#ifdef TEST_ATTRACT
+    if (zeusIsAttractMode()) {
+        consoleLog("attract active");
+        requestAnimationFrame(observe);
+    }
+#endif
+    return start_graphics();
+#else
     addEventListener(EVENT_VISIBILITYCHANGE, visibility);
     addEventListener(EVENT_PAGEHIDE, closing);
 #ifdef TEST_KEYBOARD
@@ -105,5 +129,6 @@ int main(void) {
 #else
     requestAnimationFrame(tick);
     return 0;
+#endif
 #endif
 }
