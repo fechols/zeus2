@@ -29,8 +29,12 @@ use zeus_cart::Cart;
 
 pub type Game = Arc<Cart<memmap2::Mmap>>;
 pub fn open(file: &File) -> Result<Game> {
+    open_with(file, |_, _| {})
+}
+/// `progress` hears the packed bytes verified so far and their total.
+pub fn open_with(file: &File, progress: impl FnMut(usize, usize)) -> Result<Game> {
     // SAFETY: the broker passes a read-only, unlinked snapshot and retains no writer.
-    let cart = Cart::open(unsafe { memmap2::MmapOptions::new().no_probe_handle().map(file)? })?;
+    let cart = Cart::open_with(unsafe { memmap2::MmapOptions::new().no_probe_handle().map(file)? }, progress)?;
     Ok(Arc::new(cart))
 }
 
@@ -59,6 +63,8 @@ pub(crate) struct Shared {
     /// The texture last made ready for this console's GPU, by its URL: a
     /// fetch asks for its size and then its bytes, often in parts.
     fetched: Mutex<(String, Arc<Vec<u8>>)>,
+    /// How far the game has said its own loading is, of 1000.
+    loading: std::sync::atomic::AtomicU16,
     jobs: jobs::Jobs,
     stream_id: std::sync::atomic::AtomicU32,
     compression: u32,
@@ -329,18 +335,17 @@ pub unsafe fn play(
     devices: (File, File),
     receive_handles: impl Fn(&ipc::Grant) -> std::io::Result<[zeus_gpu::share::Owned; zeus_gpu::share::SLOTS]> + Send + 'static,
 ) -> Result<()> {
-    // How far along this is, for the console's loading screen: the three
-    // things made here, each by what it is expected to take. It is told
-    // on the pipe of the save files, and is not answered.
+    // How far along each stage made here is, for the console's loading
+    // screen. The console knows how long each took before and weighs them.
+    // It is told on the pipe of the save files, and is not answered.
     let shaders = game.manifest.shaders.len() as f64;
-    let weights = [game.file_len(&game.manifest.entry).context("missing program")? as f64 / 50e3, shaders * 2., game.manifest.pipelines.as_ref().map_or(0., |name| game.file_len(name).unwrap_or(0) as f64 / 20.)];
-    let mut told = 0;
+    let mut told = [0; ipc::stage::COUNT];
     let mut progress = |stage: usize, part: f64| {
-        let done = weights[..stage].iter().sum::<f64>() + weights[stage] * part.clamp(0., 1.);
-        let percent = (100. * done / weights.iter().sum::<f64>().max(1e-9)) as u8;
-        if percent > told {
-            told = percent;
-            let _ = ipc::write(&mut tx, &ipc::Request::Progress(percent));
+        let permille = (1000. * part.clamp(0., 1.)) as u16;
+        // A hundred steps of a stage are as fine as a bar is drawn.
+        if permille == 1000 && told[stage] < 1000 || permille >= told[stage] + 10 {
+            told[stage] = permille;
+            let _ = ipc::write(&mut tx, &ipc::Request::Progress { stage: stage as u8, permille });
         }
     };
     // Everything that compiles does so here, before the first frame.
@@ -360,7 +365,7 @@ pub unsafe fn play(
     let engine = zap::Engine::for_cartridge(config)?;
     let mut fits = true;
     let compiled = engine.compile_with_progress(&program, |s| {
-        progress(0, s.functions as f64 / s.total_functions.max(1) as f64);
+        progress(ipc::stage::COMPILE, s.functions as f64 / s.total_functions.max(1) as f64);
         fits = s.code_bytes <= room;
         fits
     });
@@ -368,6 +373,7 @@ pub unsafe fn play(
     let module = compiled?;
     drop(engine);
     drop(program);
+    progress(ipc::stage::COMPILE, 1.);
     let compile_us = lap();
     let budget = zap::Budget::new(launch.memory_bytes / 65536);
     let video = zeus_video::Engine::new(Ram(budget.clone()));
@@ -385,17 +391,19 @@ pub unsafe fn play(
     if let Some(total) = gpu.vram_total() {
         gpu.set_vram_budget(total / 5 * 4);
     }
+    progress(ipc::stage::DEVICE, 1.);
     let device_us = lap();
     for (i, name) in game.manifest.shaders.iter().enumerate() {
         gpu.prepare_shader(&game.file(name)?).map_err(anyhow::Error::msg)
             .with_context(|| format!("invalid SPIR-V shader {name}"))?;
-        progress(1, (i + 1) as f64 / shaders);
+        progress(ipc::stage::SHADERS, (i + 1) as f64 / shaders);
     }
+    progress(ipc::stage::SHADERS, 1.);
     let shaders_us = lap();
     if let Some(name) = &game.manifest.pipelines {
-        gpu.prepare_pipelines(&game.file(name)?, |i, of| progress(2, i as f64 / of as f64));
+        gpu.prepare_pipelines(&game.file(name)?, |i, of| progress(ipc::stage::PIPELINES, i as f64 / of as f64));
     }
-    progress(2, 1.);
+    progress(ipc::stage::PIPELINES, 1.);
     let driver = gpu.driver();
 
     let pipelines_us = lap();
@@ -448,6 +456,7 @@ pub unsafe fn play(
         sensors: (0..pins.len().max(1)).map(|_| Default::default()).collect(),
         running: (0..pins.len().max(1)).map(|_| Default::default()).collect(),
         fetched: Default::default(),
+        loading: Default::default(),
         jobs: jobs::Jobs::new(budget)?,
         stream_id: std::sync::atomic::AtomicU32::new(1),
         compression: gpu.compression(),

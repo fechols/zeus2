@@ -37,6 +37,7 @@ pub(crate) fn import(ns: &str, name: &str) -> Option<Host> {
         ("web.v2", "codecs") => codecs,
         ("web.v2", "demux") => demux,
         ("zeus", "attract") => |c, _| Ok(c.data.preview.load(Acquire) as u64),
+        ("zeus", "loading") => loading,
         ("zeus", "rank") => |c, _| Ok(c.data.rank as u64),
         ("zeus", "ranks") => |c, _| Ok(c.data.team.as_ref().map_or(1, |t| t.bus.memories.len() as u64)),
         ("zeus", "frame_rank") => |c, a| Ok(c.data.team.as_ref().filter(|_| !c.data.helper)
@@ -118,6 +119,19 @@ fn close(c: &mut Call<'_>, _: &[u64]) -> Result<u64> {
     Err(Closed.into())
 }
 /// `document.hidden`.
+/// `zeusLoadingProgress`: how far the game's own loading is, of 1000.
+/// Any rank may say so. The pipe's lock keeps what they say in order.
+fn loading(c: &mut Call<'_>, a: &[u64]) -> Result<u64> {
+    let permille = (a[0] as i32).clamp(0, 1000) as u16;
+    let mut pipes = c.data.broker.lock().map_err(|_| anyhow!("broker disconnected"))?;
+    let told = c.data.loading.load(Relaxed);
+    // A hundredth more is as fine as a bar is drawn.
+    if permille >= told + 10 || permille == 1000 && told < 1000 {
+        c.data.loading.store(permille, Relaxed);
+        let _ = ipc::write(&mut pipes.0, &ipc::Request::Progress { stage: ipc::stage::GAME as u8, permille });
+    }
+    Ok(0)
+}
 fn hidden(c: &mut Call<'_>, _: &[u64]) -> Result<u64> {
     Ok(c.data.input.state.lock().unwrap().hidden as u64)
 }

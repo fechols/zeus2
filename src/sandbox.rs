@@ -19,7 +19,7 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         Arc, LazyLock, Mutex, OnceLock,
-        atomic::{AtomicBool, AtomicU8, Ordering},
+        atomic::{AtomicBool, AtomicU16, AtomicU32, AtomicU64, Ordering},
     },
     thread,
     time::{Duration, Instant},
@@ -95,8 +95,22 @@ pub fn worker(inspect: bool) -> Result<()> {
     #[cfg(windows)]
     let delivery_fd = None;
     platform::enter(inspect, delivery_fd)?;
-    let game = zeus_runtime::open(&file)?;
-    ipc::write(io::stdout().lock(), &serde_json::to_string(&game.manifest)?)?;
+    // The whole cartridge is verified here. Say how far that is, a
+    // hundredth at a time, to the console that is launching it.
+    let mut told = 0;
+    let game = zeus_runtime::open_with(&file, |done, total| {
+        let permille = (done as u64 * 1000 / total.max(1) as u64) as u16;
+        if !inspect && permille >= told + 10 {
+            told = permille;
+            let _ = ipc::write(io::stdout().lock(), &ipc::Opening::Verified(permille));
+        }
+    })?;
+    let size = |name: &str| game.file_len(name).unwrap_or(0) as u64;
+    ipc::write(io::stdout().lock(), &ipc::Opening::Manifest {
+        json: serde_json::to_string(&game.manifest)?,
+        program_bytes: size(&game.manifest.entry),
+        pipelines_bytes: game.manifest.pipelines.as_deref().map_or(0, size),
+    })?;
     // Decode only the chosen mip, in the restricted process. Never load guest
     // code when inspecting a library or parsing an image.
     let cover = game
@@ -285,8 +299,33 @@ pub struct Session {
     /// A reply waited for (`wait`) and not yet taken.
     early: Option<Result<Output>>,
     saves: Option<(io::PipeReader, PipeWriter)>,
-    /// How much of the game is ready to play, of 100, as its process says.
-    pub progress: Arc<AtomicU8>,
+    /// How far the launch is, as the console and the game's process say.
+    pub launching: Arc<Launching>,
+}
+/// How far a launch is, stage by stage (`ipc::stage`), with what the
+/// console needs to give each stage its share of the loading bar.
+#[derive(Default)]
+pub struct Launching {
+    stages: [AtomicU16; ipc::stage::COUNT],
+    /// Bytes of the packed cartridge, its program and its pipeline list.
+    pub cart_bytes: AtomicU64,
+    pub program_bytes: AtomicU64,
+    pub pipelines_bytes: AtomicU64,
+    pub shaders: AtomicU32,
+    /// How long the copy and the verification took, in milliseconds.
+    pub copy_ms: AtomicU32,
+    pub verify_ms: AtomicU32,
+    /// The game says how far its own loading is.
+    pub reports: AtomicBool,
+}
+impl Launching {
+    /// A stage never goes back.
+    pub fn set(&self, stage: usize, permille: u16) {
+        self.stages[stage].fetch_max(permille.min(1000), Ordering::Relaxed);
+    }
+    pub fn part(&self, stage: usize) -> f32 {
+        f32::from(self.stages[stage].load(Ordering::Relaxed)) / 1000.
+    }
 }
 impl Drop for Session {
     fn drop(&mut self) {
@@ -352,10 +391,14 @@ impl Session {
         Self::open_while(path, || true)
     }
     pub fn open_while(path: &Path, wanted: impl Fn() -> bool) -> Result<Self> {
-        Self::open_role(path, false, wanted)
+        Self::open_role(path, false, Arc::default(), wanted)
+    }
+    /// As `open_while`, saying in `launching` how far the opening is.
+    pub fn open_tracked(path: &Path, launching: Arc<Launching>, wanted: impl Fn() -> bool) -> Result<Self> {
+        Self::open_role(path, false, launching, wanted)
     }
 
-    fn open_role(path: &Path, inspect: bool, wanted: impl Fn() -> bool) -> Result<Self> {
+    fn open_role(path: &Path, inspect: bool, launching: Arc<Launching>, wanted: impl Fn() -> bool) -> Result<Self> {
         ensure!(wanted(), "opening cancelled");
         ensure!(path.is_file(), "expected a cartridge file");
         let mut src = File::open(path)?;
@@ -371,6 +414,8 @@ impl Session {
         let mut hash = Sha256::new();
         let mut buf = vec![0; 1 << 20];
         let mut copied = 0;
+        let began = Instant::now();
+        launching.cart_bytes.store(len, Ordering::Relaxed);
         loop {
             ensure!(wanted(), "opening cancelled");
             let n = src.read(&mut buf)?;
@@ -381,8 +426,12 @@ impl Session {
             ensure!(copied <= len, "cartridge changed during read");
             hash.update(&buf[..n]);
             dst.write_all(&buf[..n])?;
+            launching.set(ipc::stage::COPY, (copied * 1000 / len.max(1)) as u16);
         }
         ensure!(copied == len, "incomplete cartridge");
+        launching.set(ipc::stage::COPY, 1000);
+        launching.copy_ms.store(began.elapsed().as_millis() as u32, Ordering::Relaxed);
+        let began = Instant::now();
         let digest = hex::encode(hash.finalize());
         let temp = dst.into_temp_path();
         let file = File::open(&temp)?;
@@ -426,9 +475,23 @@ impl Session {
         thread::spawn(move || relay(log, io::stderr(), 1<<20, &last));
         let (a, b) = bounded(1);
         let (read_reply, read_requests) = bounded(1);
+        let track = launching.clone();
         thread::spawn(move || {
             let meta = (|| -> Result<_> {
-                let json = ipc::read::<String>(&mut rx, 128 << 10)?;
+                // How far the verification is, then what was verified.
+                let json = loop {
+                    match ipc::read::<ipc::Opening>(&mut rx, 128 << 10)? {
+                        ipc::Opening::Verified(permille) => {
+                            ensure!(permille <= 1000, "invalid progress");
+                            track.set(ipc::stage::VERIFY, permille)
+                        }
+                        ipc::Opening::Manifest { json, program_bytes, pipelines_bytes } => {
+                            track.program_bytes.store(program_bytes, Ordering::Relaxed);
+                            track.pipelines_bytes.store(pipelines_bytes, Ordering::Relaxed);
+                            break json;
+                        }
+                    }
+                };
                 let raw: Option<(u32, u32, serde_bytes::ByteBuf)> =
                     ipc::read(&mut rx, (4 << 20) + 32)?;
                 let cover = if let Some((w, h, data)) = raw {
@@ -445,6 +508,7 @@ impl Session {
                 let manifest = serde_json::from_str::<Manifest>(&json)?;
                 manifest.check()?;
                 ensure!(manifest.cover.is_some() == cover.is_some(), "inconsistent cover");
+                track.shaders.store(manifest.shaders.len() as u32, Ordering::Relaxed);
                 Ok((manifest, cover))
             })();
             if a.send(meta).is_err() || inspect {
@@ -477,6 +541,8 @@ impl Session {
                 return Err(e.context(format!("cartridge rejected: {}",messages.lock().unwrap().0.trim())));
             }
         };
+        launching.set(ipc::stage::VERIFY, 1000);
+        launching.verify_ms.store(began.elapsed().as_millis() as u32, Ordering::Relaxed);
         Ok(Self {
             guest_exit: Default::default(),
             save_thread:None,
@@ -499,11 +565,11 @@ impl Session {
             devices: (!inspect).then_some((ticks, sound)),
             ticks: None,
             audio: None,
-            progress: Default::default(),
+            launching,
         })
     }
     pub fn inspect(path: &Path) -> Result<Metadata> {
-        let mut session = Self::open_role(path, true, || true)?;
+        let mut session = Self::open_role(path, true, Arc::default(), || true)?;
         session.wait_for_exit()?;
         Ok((
             session.manifest.clone(),
@@ -538,7 +604,7 @@ impl Session {
     fn start_with(&mut self, mut store: crate::saves::Store, opts: ipc::Launch) -> Result<()> {
         let (mut req, mut reply) = self.saves.take().context("already playing")?;
         let chosen = self.chosen.clone();
-        let progress = self.progress.clone();
+        let launching = self.launching.clone();
         let guest_exit = self.guest_exit.clone();
         let allow_share = opts.live && opts.share.is_some();
         self.protocol = Protocol {
@@ -558,9 +624,13 @@ impl Session {
                             let _ = guest_exit.set(status);
                             continue;
                         }
-                        Request::Progress(p) => {
-                            ensure!(p <= 100 && p >= progress.load(Ordering::Relaxed), "invalid progress");
-                            progress.store(p, Ordering::Relaxed);
+                        Request::Progress { stage, permille } => {
+                            let stage = stage as usize;
+                            ensure!((ipc::stage::COMPILE..ipc::stage::COUNT).contains(&stage) && permille <= 1000, "invalid progress");
+                            if stage == ipc::stage::GAME {
+                                launching.reports.store(true, Ordering::Relaxed);
+                            }
+                            launching.set(stage, permille);
                             continue;
                         }
                         Request::Surface(desc) => {

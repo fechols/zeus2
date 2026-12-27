@@ -12,6 +12,11 @@ WEB(close) _Noreturn void web_close(void);
 WEB(hidden) int web_hidden(void);
 __attribute__((import_module("zeus"), import_name("attract"))) int zeus_attract(void);
 bool zeusIsAttractMode(void) { return zeus_attract(); }
+__attribute__((import_module("zeus"), import_name("loading"))) void zeus_loading(int permille);
+void zeusLoadingProgress(float fraction) {
+    /* What is no fraction (negative, not a number) is none. */
+    zeus_loading(fraction >= 1 ? 1000 : fraction > 0 ? (int)(fraction * 1000) : 0);
+}
 WEB(inner) int web_inner(int height);
 WEB(language) size_t web_language(char *to, size_t room);
 #define WEB2(name) __attribute__((import_module("web.v2"), import_name(#name)))

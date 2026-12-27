@@ -32,6 +32,11 @@ void windowClose(void);                          /* window.close() */
  * from the first playable tick. Importing this call opts into discarding
  * provisional demo writes on takeover. */
 bool zeusIsAttractMode(void);
+/* Zeus extension. How far the game's own loading is, from 0 to 1, for the
+ * bar under the console's mark until the first picture. It only goes
+ * forward. Any rank may call it, as often as it likes. A game that never
+ * calls it gets a bar that follows the time its loading took before. */
+void zeusLoadingProgress(float fraction);
 bool documentHidden(void);                       /* document.hidden */
 /* window.innerWidth and innerHeight: the size of picture the player has
  * chosen in the console's settings, which is the one to configure a

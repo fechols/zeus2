@@ -82,7 +82,12 @@ fn directory(input: &mut &[u8], d: &mut zstd::Decoder) -> Result<Directory> {
 }
 
 impl<B: AsRef<[u8]>> Archive<B> {
+    #[cfg(test)]
     pub fn open(bytes: B) -> Result<Self> {
+        Self::open_with(bytes, |_, _| {})
+    }
+    /// `progress` hears the packed bytes verified so far and their total.
+    pub fn open_with(bytes: B, mut progress: impl FnMut(usize, usize)) -> Result<Self> {
         let data = bytes.as_ref();
         ensure!(data.len() as u64 <= CART_LIMIT, "cartridge exceeds 8 GiB");
         let mut input = data;
@@ -111,6 +116,7 @@ impl<B: AsRef<[u8]>> Archive<B> {
                     .with_context(|| format!("{name} frame {}", frames.len()))?;
                 ensure!(chunk.len() == expected, "incorrect decoded size for {name}");
                 frames.push(start..data.len() - input.len());
+                progress(data.len() - input.len(), data.len());
                 if let Some(all) = &mut resident {
                     all.extend_from_slice(&chunk);
                     cache -= chunk.len();
@@ -323,6 +329,10 @@ mod tests {
         let bytes = frames.concat();
         let archive = Archive::open(&bytes).unwrap();
         assert_eq!(archive.len("empty"), Some(0));
+        // Verification is heard a frame at a time, to the last packed byte.
+        let mut heard = vec![];
+        Archive::open_with(&bytes, |done, total| heard.push((done, total))).unwrap();
+        assert!(heard.is_sorted() && heard.len() == 3 && heard.last() == Some(&(bytes.len(), bytes.len())));
         let mut start = 0;
         for part in &frames {
             for at in [start + 4, start + part.len() - 1] {

@@ -157,6 +157,9 @@ unsafe extern "C" {
     pub fn zeusIsAttractMode() -> bool;
 }
 unsafe extern "C" {
+    pub fn zeusLoadingProgress(fraction: f32);
+}
+unsafe extern "C" {
     pub fn documentHidden() -> bool;
 }
 unsafe extern "C" {

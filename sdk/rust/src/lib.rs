@@ -394,6 +394,11 @@ pub fn close_game() {
 pub fn is_attract_mode() -> bool {
     unsafe { sys::zeusIsAttractMode() }
 }
+/// How far the game's own loading is, from 0 to 1, for the console's
+/// loading bar until the first picture.
+pub fn loading_progress(fraction: f32) {
+    unsafe { sys::zeusLoadingProgress(fraction) }
+}
 pub fn hidden() -> bool {
     unsafe { sys::documentHidden() }
 }

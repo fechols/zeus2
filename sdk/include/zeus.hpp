@@ -19,6 +19,7 @@
 
 namespace zeus {
 inline bool is_attract_mode() { return zeusIsAttractMode(); }
+inline void loading_progress(float fraction) { zeusLoadingProgress(fraction); }
 template <class T> using Result = std::expected<T, WebError>;
 template <class H, auto Release> class Handle {
     H value{};

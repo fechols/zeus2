@@ -113,6 +113,26 @@ pub const QUIT_GRACE_MS: u64 = 2000;
 /// `sizeof(SensorReading)` in `web.h`, and how many `SensorType`s there are.
 pub const SENSOR_BYTES: usize = 32;
 pub const SENSORS: usize = 2;
+/// The stages of a launch, in the order they happen. The console copies
+/// the cartridge, the worker verifies it and builds what it declares, and
+/// the game then loads until its first picture.
+pub mod stage {
+    pub const COPY: usize = 0;
+    pub const VERIFY: usize = 1;
+    pub const COMPILE: usize = 2;
+    pub const DEVICE: usize = 3;
+    pub const SHADERS: usize = 4;
+    pub const PIPELINES: usize = 5;
+    pub const GAME: usize = 6;
+    pub const COUNT: usize = 7;
+}
+/// What the worker says on its output while it opens a cartridge: how far
+/// the verification is, then the manifest and the sizes of what compiles.
+#[derive(Serialize, Deserialize, Debug)]
+pub enum Opening {
+    Verified(u16),
+    Manifest { json: String, program_bytes: u64, pipelines_bytes: u64 },
+}
 /// Sent once after the guest's initialization, before any frame request.
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, Default)]
 pub struct Startup {
@@ -184,7 +204,8 @@ pub enum SaveOp {
 /// buffer just to decode an operation or path.
 #[derive(Serialize, Deserialize, Debug)]
 pub enum Request {
-    Progress(u8),
+    /// How far one stage of the launch is, of 1000. The console weighs the stages.
+    Progress { stage: u8, permille: u16 },
     Exit(u32),
     Save { op: SaveOp, path: String, size: u32 },
     Surface(Surface),

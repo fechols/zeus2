@@ -36,6 +36,7 @@ mod capture;
 use capture::Captures;
 mod draw;
 mod gestures;
+mod launch;
 mod menu;
 mod preview;
 mod sound;
@@ -267,10 +268,19 @@ struct Player {
     shoot: bool,
     /// Where it was saved, or why not, shown briefly over the game.
     note: Option<(Instant, String)>,
+    /// The loading bar under the console's mark, until the first picture.
+    bar: launch::Bar,
 }
 impl Player {
     fn finish(mut self, settings: &mut Settings, root: &Path, ui: &Ui, bench: &Bench, report: &mut serde_json::Value, reason: &str) -> Result<()> {
         let elapsed = self.play_elapsed();
+        // What this launch took gives the next one's loading bar its shares.
+        // A game first run as a preview on the shelf started under other conditions.
+        if let (Some(startup), Some(first)) = (&self.stats.startup, self.stats.first)
+            && self.preview_time.is_zero()
+        {
+            settings.launched(launch::measured(&self.session.digest, &self.session.launching, startup, first.as_millis()));
+        }
         if bench.collect {
             *report = self.stats.report(elapsed, ui, self.size, bench.fullscreen);
             report["last_picture_sequence"] = self.last_picture.into();
@@ -546,15 +556,8 @@ impl Player {
         }
         let mut covered = [0.; 4];
         if self.paused.is_none() && view.is_none() {
-            if self.stats.startup.is_some() {
-                ui.centered(&t["running"], 0., ui.h * 0.35, ui.w, 20., CYAN);
-            } else {
-                splash(
-                    ui,
-                    self.session.manifest.localized(locale).0,
-                    self.session.progress.load(std::sync::atomic::Ordering::Relaxed),
-                );
-            }
+            let ready = self.stats.startup.is_some();
+            splash(ui, self.bar.fraction(&self.session.launching, ready, Instant::now()));
         }
         if self.typing() {
             let (typed, place) = self.keyboard.2.draw(ui, pad);
@@ -672,6 +675,9 @@ fn present(ui: &mut Ui, sound: Option<&mut Sound>) -> Result<()> {
 /// A cartridge being read and checked, on a thread of its own: the
 /// console's mark is on the screen meanwhile.
 struct Opening {
+    /// How far the opening is, and the bar that shows it.
+    launching: std::sync::Arc<crate::sandbox::Launching>,
+    bar: launch::Bar,
     session: crossbeam_channel::Receiver<Result<Session>>,
     wanted: std::sync::Arc<std::sync::atomic::AtomicBool>,
     approval: Option<Session>,
@@ -694,14 +700,14 @@ impl Opening {
         // One thread opens every game, and lasts as long as the console:
         // on Linux a game's process is ended when the thread that started
         // it ends (PR_SET_PDEATHSIG), so it is not a thread for each.
-        type Job = (PathBuf, std::sync::Arc<std::sync::atomic::AtomicBool>, crossbeam_channel::Sender<Result<Session>>);
+        type Job = (PathBuf, std::sync::Arc<std::sync::atomic::AtomicBool>, std::sync::Arc<crate::sandbox::Launching>, crossbeam_channel::Sender<Result<Session>>);
         static OPENER: std::sync::LazyLock<crossbeam_channel::Sender<Job>> = std::sync::LazyLock::new(|| {
             let (jobs, rx) = crossbeam_channel::unbounded::<Job>();
             std::thread::spawn(move || {
-                for (file, wanted, tx) in rx {
+                for (file, wanted, launching, tx) in rx {
                     let current = || wanted.load(std::sync::atomic::Ordering::Acquire);
                     if current() {
-                        let _ = tx.send(Session::open_while(&file, current));
+                        let _ = tx.send(Session::open_tracked(&file, launching, current));
                     }
                 }
             });
@@ -709,8 +715,11 @@ impl Opening {
         });
         let (tx, session) = crossbeam_channel::bounded(1);
         let wanted = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
-        let _ = OPENER.send((path.to_owned(), wanted.clone(), tx));
+        let launching = std::sync::Arc::<crate::sandbox::Launching>::default();
+        let _ = OPENER.send((path.to_owned(), wanted.clone(), launching.clone(), tx));
         Self {
+            launching,
+            bar: launch::Bar::default(),
             wanted,
             session,
             approval: None,
@@ -790,20 +799,19 @@ fn save_report(dir: &Path, text: &str) -> std::io::Result<()> {
     }
     Ok(())
 }
-/// The console's mark and the game's name, while the game is made ready:
-/// how far along it is once its process has said, of 100.
-fn splash(ui: &mut Ui, title: &str, progress: u8) {
+/// The console's mark while a game is made ready, and under it how far
+/// along the launch is, of 1 (`launch::Bar`). There are no words.
+fn splash(ui: &mut Ui, progress: f32) {
     emblem(ui, 255);
-    let title = ui.fit(title, 30., ui.w - 80.);
-    ui.centered(&title, 0., ui.h * 0.61, ui.w, 30., WHITE);
-    if progress == 0 {
-        return ui.busy(ui.w / 2. - 32., ui.h * 0.61 + 64., 14.);
-    }
-    let (w, x, y) = (280., ui.w / 2. - 140., ui.h * 0.61 + 68.);
+    let (w, x, y) = (280., ui.w / 2. - 140., ui.h * 0.61);
     // The whole of the way is seen with high contrast too, where a panel is black.
     let track = if ui.contrast { ui.dim() } else { ui.panel() };
     ui.round(x, y, w, 6., 3., track, 255);
-    ui.round(x, y, w * f32::from(progress) / 100., 6., 3., CYAN, 255);
+    // Its rounded end needs the room of its own height.
+    let filled = w * progress.clamp(0., 1.);
+    if filled >= 6. {
+        ui.round(x, y, filled, 6., 3., CYAN, 255);
+    }
 }
 
 fn emblem(ui: &mut Ui, alpha: u8) {
@@ -908,6 +916,7 @@ fn start(
         sounded: false,
         shoot: false,
         note: None,
+        bar: launch::Bar::default(),
     })
 }
 
@@ -1578,16 +1587,20 @@ pub fn run(cart: Option<PathBuf>, mut roots: Vec<PathBuf>, script: Option<String
                     ready = o.approval.take().map(Ok);
                 }
             } else {
-                splash(&mut ui, &o.title, 0);
+                o.bar.weigh(&settings.launches, o.expected.as_deref(), &o.launching);
+                splash(&mut ui, o.bar.fraction(&o.launching, false, Instant::now()));
             }
             if let Some(session) = ready {
-                let o = opening.take().unwrap();
+                let mut o = opening.take().unwrap();
                 input.enter_game();
                 match session
                     .and_then(|s| start(s, &o.path, o.expected.as_deref(), o.share, &mut settings, &root, &mut ui, &bench, false))
                 {
                     Ok(mut p) => {
                         p.stats.collect = bench.collect;
+                        // The bar goes on from where the opening left it.
+                        p.bar = std::mem::take(&mut o.bar);
+                        p.bar.weigh(&settings.launches, Some(&p.session.digest), &p.session.launching);
                         player = Some(p);
                     }
                     Err(e) if cart.is_none() || watch.is_some() || !measured => {

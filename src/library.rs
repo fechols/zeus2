@@ -114,9 +114,21 @@ pub struct Settings {
     pin_failures: u32,
     #[serde(default)]
     pin_retry: u64,
+    /// How long the stages of each game's launch took the last time, for
+    /// the loading bar. The games launched longest ago are forgotten.
+    #[serde(default)]
+    pub launches: Vec<Launched>,
     /// No library was found: this one is new.
     #[serde(skip)]
     pub fresh: bool,
+}
+/// One cartridge's launch: its digest, its packed size and the
+/// milliseconds each stage (`zeus_runtime::ipc::stage`) took.
+#[derive(Clone, Serialize, Deserialize, PartialEq, Debug)]
+pub struct Launched {
+    pub digest: String,
+    pub bytes: u64,
+    pub ms: [u32; zeus_runtime::ipc::stage::COUNT],
 }
 /// Wrong PINs allowed before each further one must be waited for, and the
 /// longest such wait in seconds.
@@ -217,6 +229,7 @@ impl Settings {
                 pin: None,
                 pin_failures: 0,
                 pin_retry: 0,
+                launches: vec![],
                 fresh: true,
             });
         }
@@ -272,6 +285,13 @@ impl Settings {
             self.players.remove(self.current);
             self.current = self.current.min(self.players.len() - 1);
         }
+    }
+    /// Remember how a launch went, in place of what was known of that game.
+    pub fn launched(&mut self, launch: Launched) {
+        self.launches.retain(|l| l.digest != launch.digest);
+        self.launches.push(launch);
+        let extra = self.launches.len().saturating_sub(64);
+        self.launches.drain(..extra);
     }
     pub fn save(&self, root: &Path) -> Result<()> {
         storage::replace(&root.join("library.json.zst"), &serde_json::to_vec(self)?, SETTINGS_LIMIT)

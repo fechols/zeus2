@@ -101,6 +101,8 @@ The three languages share an event loop and Wasm imports. Rebuild games for `web
 
 Use `webStartup` to request essential assets and graphics resources concurrently. Call `webReady(0)` to enter `main` or `webReady(1)` if loading failed. The console pumps completions while the loading screen stays responsive. Animation time starts after loading. Request optional assets during play. Pointer lock and rumble require a running game.
 
+While a game starts, the console shows its mark over a loading bar. The bar follows the copy and verification of the cartridge, the compilation of the program, the GPU device, the shaders and the recorded pipelines, then the game's own loading until its first picture. Each stage gets the share of the bar that it took the last time the cartridge was launched. Call `zeusLoadingProgress(fraction)` (C++ `zeus::loading_progress`, Rust `zeus::loading_progress`) with a value from 0 to 1 as your loading advances and the bar follows that instead of the clock. It only moves forward and any rank may call it.
+
 C operations return a `WebPromise`. Check `webPromiseGetState` without waiting, or register one optional `webPromiseThen` callback. Call `webPromiseRelease` on the submitting thread when done with your reference. Releasing it leaves the operation and callback alive. The callback receives a borrowed promise and can take an owned result once. A null promise indicates allocation failure. `webProcessEvents` runs automatically before animation callbacks. A thread with its own loop can call it explicitly.
 
 | Result | C accessor |

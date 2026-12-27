@@ -197,7 +197,11 @@ pub struct Cart<B> {
 }
 impl<B: AsRef<[u8]>> Cart<B> {
     pub fn open(bytes: B) -> Result<Self> {
-        let archive = archive::Archive::open(bytes)?;
+        Self::open_with(bytes, |_, _| {})
+    }
+    /// `progress` hears the packed bytes verified so far and their total.
+    pub fn open_with(bytes: B, progress: impl FnMut(usize, usize)) -> Result<Self> {
+        let archive = archive::Archive::open_with(bytes, progress)?;
         let get = |name: &str| archive.file(name);
         let json = get(MANIFEST)?;
         let m: Manifest = serde_json::from_slice(&json).context("invalid manifest.json")?;
