@@ -81,10 +81,12 @@ pub fn worker() -> Result<()> {
         .skip(2)
         .map(|arg| arg.parse::<usize>())
         .collect::<Result<Vec<_>, _>>()?;
-    ensure!(args.len() == 3, "invalid worker handles");
+    ensure!(args.len() == 5, "invalid worker handles");
     let file = inherited(args[0])?;
     let tx = inherited(args[1])?;
     let rx = inherited(args[2])?;
+    let input = inherited(args[3])?;
+    let sound = inherited(args[4])?;
     platform::enter()?;
     let game = zeus_runtime::open(&file)?;
     ipc::write(io::stdout().lock(), &serde_json::to_string(&game.manifest)?)?;
@@ -117,7 +119,7 @@ pub fn worker() -> Result<()> {
             thread::Builder::new()
                 .name("cpu 0".into())
                 .stack_size(16 << 20)
-                .spawn_scoped(s, || zeus_runtime::play(game, io::stdin().lock(), io::stdout().lock(), tx, rx, opts))?
+                .spawn_scoped(s, || zeus_runtime::play(game, io::stdin().lock(), io::stdout().lock(), tx, rx, opts, (input, sound)))?
                 .join()
                 .map_err(|_| anyhow::anyhow!("the cartridge's thread panicked"))?
         })?;
@@ -135,6 +137,9 @@ pub struct Session {
     pub digest: String,
     cover: Option<Cover>,
     tx: PipeWriter,
+    devices: Option<(PipeWriter, io::PipeReader)>,
+    ticks: Option<crossbeam_channel::Sender<ipc::InputTick>>,
+    pub audio: Option<Receiver<ipc::DeviceOutput>>,
     replies: Receiver<Result<Output>>,
     /// A reply waited for (`wait`) and not yet taken.
     early: Option<Result<Output>>,
@@ -236,6 +241,8 @@ impl Session {
         let (log, stderr) = io::pipe()?;
         let (req, send) = io::pipe()?;
         let (receive, reply) = io::pipe()?;
+        let (input, ticks) = io::pipe()?;
+        let (sound, audio) = io::pipe()?;
         let mut process = platform::spawn(
             &std::env::current_exe()?,
             &[
@@ -245,10 +252,12 @@ impl Session {
                 raw(&file),
                 raw(&send),
                 raw(&receive),
+                raw(&input),
+                raw(&audio),
             ],
         )
         .context("creating restricted player")?;
-        drop((stdin, stdout, stderr, send, receive));
+        drop((stdin, stdout, stderr, send, receive, input, audio));
         let messages=Log::default();
         let last=messages.clone();
         thread::spawn(move || relay(log, io::stderr(), 1<<20, &last));
@@ -307,6 +316,9 @@ impl Session {
             replies,
             early: None,
             saves: Some((req, reply)),
+            devices: Some((ticks, sound)),
+            ticks: None,
+            audio: None,
             progress: Default::default(),
         })
     }
@@ -348,7 +360,28 @@ impl Session {
                 }
             }
         }));
+        let (mut ticks, mut sound) = self.devices.take().context("missing device pipes")?;
+        let (send, samples) = bounded::<ipc::InputTick>(ipc::INPUT_HZ as usize);
+        let (output, audio) = bounded(8);
+        self.ticks = Some(send);
+        self.audio = Some(audio);
+        let live = opts.live;
+        // A child that stalls its input pipe cannot stall SDL or the watchdog.
+        thread::Builder::new().name("devices".into()).spawn(move || {
+            for sample in samples {
+                if ipc::write(&mut ticks, &sample).is_err() { break }
+                if live {
+                    let Ok(batch) = ipc::read::<ipc::DeviceOutput>(&mut sound, 128 << 10) else { break };
+                    if batch.effects.len() > 32 || !batch.audio.len().is_multiple_of(8) { break }
+                    let _ = output.try_send(batch);
+                }
+            }
+        })?;
         ipc::write(&mut self.tx, &Some(opts))
+    }
+    pub fn sample(&self, tick: ipc::InputTick) -> Result<()> {
+        self.ticks.as_ref().context("no input pipe")?.try_send(tick)
+            .map_err(|e| anyhow::anyhow!("cartridge input pipeline: {e}"))
     }
     /// A handle of the game's process (a shared picture's memory), as one of this process's.
     pub fn adopt(&self, handle: u64) -> io::Result<u64> {
@@ -358,10 +391,11 @@ impl Session {
         ipc::write(&mut self.tx, frame)
     }
     /// Sleep until the game's reply has come, or for `delay`.
-    pub fn wait(&mut self, delay: Duration) {
+    pub fn wait(&mut self, delay: Duration) -> bool {
         if self.early.is_none() {
             self.early = self.replies.recv_timeout(delay).ok()
         }
+        self.early.is_some()
     }
     pub fn receive(&mut self, delay: Duration) -> Result<Option<Output>> {
         let reply = match self.early.take() {
@@ -391,12 +425,12 @@ impl Session {
         self.receive(delay)?.map(|v| v.ready.context("worker did not signal readiness")).transpose()
     }
     pub fn stop(mut self) -> (Option<u32>, Result<()>) {
+        // A presenter may be waiting for a tick or a message inside
+        // the outstanding frame. Wake it through the independent pipe.
+        let _ = self.sample(ipc::InputTick::default());
         let quit = self.send(&Frame {
-            hidden: false,
-            sensors: vec![],
+            sequence: 0,
             quit: true,
-            gamepads: vec![],
-            events: vec![],
             elapsed: 0.,
         });
         let status = self.guest_exit.clone();

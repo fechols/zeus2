@@ -16,13 +16,13 @@ use std::{
     path::PathBuf,
     time::{Duration, Instant},
 };
-use zeus_runtime::ipc::Frame;
+use zeus_runtime::ipc::{Frame, INPUT_HZ, InputTick};
 
 const USAGE: &str = "usage: zeus2 [game.zcart] [--games DIR]... [--data DIR]
        zeus2 --version | --help
        zeus2 <game.zcart> [--watch] [--fullscreen] [--copy] [--seconds N] [--report FILE.json]
        zeus2 <game.zcart> [--watch | --headless] --data DIR --dev-saves
-       zeus2 <game.zcart> --headless [--frames N [--fixed-step MS] | --seconds N] [--timeout SECONDS]
+       zeus2 <game.zcart> --headless [--frames N [--fixed-step MS] | --seconds N] [--timeout SECONDS] [--ranks N]
                [--screenshot FILE.png] [--report FILE.json] [--record-pipelines FILE]
                [--input FRAME:BUTTON+BUTTON,...]   as 60:a,90:,120:right+a";
 
@@ -32,6 +32,7 @@ struct Options {
     headless: bool,
     frames: u32,
     timeout: Option<u64>,
+    ranks: Option<u8>,
     fullscreen: bool,
     copy: bool,
     seconds: Option<f64>,
@@ -71,6 +72,7 @@ fn options() -> Result<Options> {
             Some("--fixed-step") => o.fixed_step = Some(value()?.to_str().context(USAGE)?.parse()?),
             Some("--seconds") => o.seconds = Some(value()?.to_str().context(USAGE)?.parse()?),
             Some("--frames") => o.frames = value()?.to_str().context(USAGE)?.parse()?,
+            Some("--ranks") => o.ranks = Some(value()?.to_str().context(USAGE)?.parse()?),
             Some("--timeout") => o.timeout = Some(value()?.to_str().context(USAGE)?.parse()?),
             Some("--screenshot") => o.screenshot = Some(value()?.into()),
             Some("--report") => o.report = Some(value()?.into()),
@@ -82,6 +84,7 @@ fn options() -> Result<Options> {
             _ => o.cart = Some(arg.into()),
         }
     }
+    ensure!(o.ranks.is_none_or(|n| o.headless && (1..=64).contains(&n)), "--ranks requires --headless and 1 to 64");
     ensure!(o.frames > 0, "--frames must be positive");
     ensure!(o.seconds.is_none_or(|s| s > 0. && Duration::try_from_secs_f64(s).is_ok()), "--seconds must be positive and finite");
     ensure!(!o.dev_saves || o.cart.is_some() && o.data.is_some(), "--dev-saves requires a cartridge and --data DIR");
@@ -233,6 +236,47 @@ fn percentile(v: &[u64], n: usize) -> u64 {
     v.get((v.len() * n).div_ceil(100).saturating_sub(1)).copied().unwrap_or(0)
 }
 
+/// In a script, a button changes at a frame boundary and holds until
+/// changed again. A fixed step may contain zero, one or many input ticks.
+fn scripted_ticks(player: &sandbox::Session, sample: &mut InputTick, target: u64,
+    update: Option<(Vec<u8>, Vec<u8>, Vec<u8>)>) -> Result<()> {
+    let emit = |s: &mut InputTick| -> Result<()> {
+        s.sequence += 1;
+        s.timestamp = (s.sequence - 1) as f64 * 1000. / INPUT_HZ as f64;
+        player.sample(s.clone())?;
+        s.events.clear();
+        Ok(())
+    };
+    sample.sequence = sample.sequence.max(target.saturating_sub(INPUT_HZ));
+    while sample.sequence < target.saturating_sub(1) { emit(sample)? }
+    if let Some((gamepads, events, sensors)) = update {
+        sample.gamepads = gamepads;
+        sample.sensors = sensors;
+        let room = zeus_runtime::ipc::MAX_EVENTS * zeus_runtime::ipc::EVENT_BYTES - sample.events.len();
+        sample.events.extend_from_slice(&events[..room.min(events.len())]);
+    }
+    if sample.sequence < target { emit(sample)? }
+    Ok(())
+}
+
+/// In timed headless runs the clock keeps ticking even if a frame is late.
+fn timed_wait(player: &mut sandbox::Session, sample: &mut InputTick, start: Instant,
+    deadline: Instant, pending: bool) -> Result<()> {
+    loop {
+        let now = Instant::now();
+        if now >= deadline { return Ok(()) }
+        let next = start + Duration::from_secs_f64(sample.sequence as f64 / INPUT_HZ as f64);
+        let delay = deadline.min(next).saturating_duration_since(now);
+        if pending {
+            if player.wait(delay) { return Ok(()) }
+        } else {
+            std::thread::sleep(delay);
+        }
+        if next >= deadline { return Ok(()) }
+        scripted_ticks(player, sample, sample.sequence + 1, None)?;
+    }
+}
+
 /// Play a cartridge with no window, pad or sound device, and say what it did.
 fn headless(opts: Options, root: PathBuf, mut settings: library::Settings, report: &mut serde_json::Value) -> Result<()> {
     let path = opts.cart.context(USAGE)?;
@@ -250,6 +294,7 @@ fn headless(opts: Options, root: PathBuf, mut settings: library::Settings, repor
         settings.save(&root)?;
     }
     let mut launch = settings.launch_options();
+    launch.ranks = opts.ranks.unwrap_or(64);
     launch.record_pipelines = opts.record_pipelines.is_some();
     if opts.test_input {
         // The scripted keyboard is French: its Q key types "a".
@@ -264,6 +309,7 @@ fn headless(opts: Options, root: PathBuf, mut settings: library::Settings, repor
     let (mut timing, mut readback) = (Vec::new(), Vec::new());
     let (mut driver, mut undeclared, mut errors, mut peak) = (None, 0, 0, 0f32);
     let mut wanted = 0;
+    let mut sample = InputTick::default();
     // `--seconds N` plays that long at 60 frames a second in place of
     // `--frames`: what a game that loads as it goes needs to be recorded.
     let paced = opts.seconds.map(Duration::from_secs_f64);
@@ -290,17 +336,27 @@ fn headless(opts: Options, root: PathBuf, mut settings: library::Settings, repor
                 None if frames == 0 => 0.,
                 None => start.elapsed().as_secs_f64() * 1000.,
             };
-            let (gamepads, events, sensors) = devices.as_mut().map(|d| d.frame(frames, wanted, elapsed)).unwrap_or_default();
-            player.send(&Frame {
-                hidden: false,
-                elapsed,
-                gamepads,
-                events,
-                sensors,
-                quit: false,
-            })?;
-            let wait = opts.timeout.unwrap_or(if frames == 0 { 90 } else { 30 });
-            let out = player.receive(Duration::from_secs(wait))?.context("frame timed out")?;
+            let target = if opts.fixed_step.is_some() || paced.is_some() {
+                ((elapsed * INPUT_HZ as f64 / 1000. + 1e-4).floor() as u64).saturating_add(1)
+            } else {
+                2 * u64::from(frames) + 1
+            };
+            let update = devices.as_mut().map(|d| d.frame(frames, wanted, elapsed));
+            scripted_ticks(&player, &mut sample, target, update)?;
+            player.send(&Frame { elapsed, sequence: sample.sequence, quit: false })?;
+            let wait = Duration::from_secs(opts.timeout.unwrap_or(if frames == 0 { 90 } else { 30 }));
+            let out = if let Some(length) = paced {
+                let deadline = (start + length).min(tick.checked_add(wait).unwrap_or(start + length));
+                timed_wait(&mut player, &mut sample, start, deadline, true)?;
+                let reply = player.receive(Duration::ZERO)?;
+                if reply.is_none() && start.elapsed() >= length {
+                    reason = "seconds";
+                    break;
+                }
+                reply
+            } else {
+                player.receive(wait)?
+            }.context("frame timed out")?;
             frames += 1;
             undeclared = out.undeclared_pipelines;
             errors = out.errors;
@@ -329,8 +385,9 @@ fn headless(opts: Options, root: PathBuf, mut settings: library::Settings, repor
                 reason = "game_exit";
                 break;
             }
-            if paced.is_some() {
-                std::thread::sleep(Duration::from_micros(16_667).saturating_sub(tick.elapsed()));
+            if let Some(length) = paced {
+                let next = start + Duration::from_secs_f64(f64::from(frames) / 60.).min(length);
+                timed_wait(&mut player, &mut sample, start, next, false)?;
             }
         }
         Ok(())
@@ -350,7 +407,7 @@ fn headless(opts: Options, root: PathBuf, mut settings: library::Settings, repor
     *report = serde_json::json!({
         "end_reason": reason, "guest_exit_status": guest_exit, "startup": startup,
         "title": title, "sha256": digest, "driver": driver,
-        "frames": frames, "presented": presented, "audio_frames": samples, "audio_peak": peak,
+        "frames": frames, "input_ticks": sample.sequence, "presented": presented, "audio_frames": samples, "audio_peak": peak,
         "startup_ms": startup_ms, "elapsed_ms": loading.elapsed().as_millis(), "play_ms": elapsed.as_millis(),
         "ready_ms": start.map(|s| s.duration_since(loading).as_millis()), "fixed_step_ms": opts.fixed_step,
         "frame_p50_us": percentile(&timing, 50), "frame_p95_us": percentile(&timing, 95),

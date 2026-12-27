@@ -189,6 +189,8 @@ impl Settings {
         let mut system = sysinfo::System::new();
         system.refresh_memory();
         zeus_runtime::ipc::Launch {
+            live: false,
+            ranks: 64,
             available_bytes: system.available_memory(),
             locale: self.locale.clone(),
             width,

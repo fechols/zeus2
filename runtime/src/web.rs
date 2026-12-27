@@ -31,6 +31,7 @@ pub(crate) fn import(ns: &str, name: &str) -> Option<Host> {
         ("web", "file_mkdir") => |c, a| Ok(store(c, "mkdir", text(c, a[0], a[1])?, vec![])?.is_some() as u64),
         ("web", "file_list") => file_list,
         ("web", "gamepads") => gamepads,
+        ("web", "input_tick") => super::input::tick,
         ("web", "event") => event,
         ("web", "effect") => effect,
         ("web", "pointer_lock") => pointer_lock,
@@ -39,10 +40,18 @@ pub(crate) fn import(ns: &str, name: &str) -> Option<Host> {
         ("web", "sensor_read") => sensor_read,
         ("web", "wgpu") => wgpu,
         ("web", "audio") => audio,
+        ("zeus", "rank") => |c, _| Ok(c.data.rank as u64),
+        ("zeus", "ranks") => |c, _| Ok(c.data.team.as_ref().map_or(1, |t| t.bus.memories.len() as u64)),
+        ("zeus", "frame_rank") => |c, a| Ok(c.data.team.as_ref().filter(|_| !c.data.helper)
+            .map_or(-2, |t| t.presenter(a[0] as usize)) as u64),
+        ("zeus", "turbo") => super::turbo::message,
         ("zeus", "wait") => |c, a| Ok(c.memory.wait(a[0], a[1] as u32 as u64, false, a[2] as i64)? as u64),
         ("zeus", "wake") => |c, a| Ok(c.memory.notify(a[0], a[1] as u32)? as u64),
         ("zeus", "cpu_free") => |_, _| Ok(0),
-        ("wasi", "thread-spawn") => |c, a| Ok(c.data.spawn(c.memory, a[0]) as u32 as u64),
+        ("wasi", "thread-spawn") => |c, a| {
+            let worklet = if c.data.helper { 0 } else { std::mem::take(&mut c.data.worklet) };
+            Ok(c.data.spawn(c.memory, a[0], c.data.rank, worklet) as u32 as u64)
+        },
         ("wasi_snapshot_preview1", "clock_time_get") => clock,
         ("wasi_snapshot_preview1", "fd_write") => fd_write,
         ("wasi_snapshot_preview1", "random_get") => random,
@@ -110,12 +119,12 @@ fn log(c: &mut Call<'_>, a: &[u64]) -> Result<u64> {
 }
 /// `window.close()`, and the C library's `exit`.
 fn close(c: &mut Call<'_>, _: &[u64]) -> Result<u64> {
-    c.data.done.store(true, Release);
+    c.data.finish();
     Err(Closed.into())
 }
 /// `document.hidden`.
 fn hidden(c: &mut Call<'_>, _: &[u64]) -> Result<u64> {
-    Ok(c.data.input.lock().unwrap().hidden as u64)
+    Ok(c.data.input.state.lock().unwrap().hidden as u64)
 }
 /// `navigator.language`.
 fn language(c: &mut Call<'_>, a: &[u64]) -> Result<u64> {
@@ -290,16 +299,17 @@ fn file_list(c: &mut Call<'_>, a: &[u64]) -> Result<u64> {
 
 /// `navigator.getGamepads()`: the four records as the broker made them.
 fn gamepads(c: &mut Call<'_>, a: &[u64]) -> Result<u64> {
-    let input = c.data.input.lock().unwrap();
-    give(c, &input.gamepads, a[0], a[1])
+    let pads = c.data.input.state.lock().unwrap().gamepads(c.data.rank);
+    give(c, &pads, a[0], a[1])
 }
 /// The next event for the game's listeners, if there is one.
 fn event(c: &mut Call<'_>, a: &[u64]) -> Result<u64> {
-    let mut input = c.data.input.lock().unwrap();
-    if input.events.len() < ipc::EVENT_BYTES {
+    let mut input = c.data.input.state.lock().unwrap();
+    let events = &mut input.events[c.data.rank];
+    if events.len() < ipc::EVENT_BYTES {
         return Ok(0);
     }
-    let record: Vec<u8> = input.events.drain(..ipc::EVENT_BYTES).collect();
+    let record: Vec<u8> = events.drain(..ipc::EVENT_BYTES).collect();
     c.memory.write(a[0], &record)?;
     Ok(1)
 }
@@ -328,18 +338,18 @@ fn pointer_lock(c: &mut Call<'_>, a: &[u64]) -> Result<u64> {
 fn sensor(c: &mut Call<'_>, a: &[u64]) -> Result<u64> {
     ensure!(a[0] < ipc::SENSORS as u64, "no such sensor");
     match a[1] {
-        0 => c.data.sensors.fetch_and(!(1 << a[0]), Relaxed),
-        _ => c.data.sensors.fetch_or(1 << a[0], Relaxed),
+        0 => c.data.sensors[c.data.rank].fetch_and(!(1 << a[0]), Relaxed),
+        _ => c.data.sensors[c.data.rank].fetch_or(1 << a[0], Relaxed),
     };
     Ok(0)
 }
 /// The sensor's reading of this frame: (type, to). 0 if it has none.
 fn sensor_read(c: &mut Call<'_>, a: &[u64]) -> Result<u64> {
-    let input = c.data.input.lock().unwrap();
+    let input = c.data.input.state.lock().unwrap();
     let from = (a[0] as usize).saturating_mul(ipc::SENSOR_BYTES);
-    match input.sensors.get(from..from + ipc::SENSOR_BYTES) {
+    match input.latest().and_then(|t| t.sensors.get(from..from + ipc::SENSOR_BYTES)) {
         // (No reading has a timestamp of zero: its last eight bytes.)
-        Some(r) if c.data.sensors.load(Relaxed) >> a[0] & 1 != 0 && r[24..] != [0; 8] => {
+        Some(r) if c.data.sensors[c.data.rank].load(Relaxed) >> a[0] & 1 != 0 && r[24..] != [0; 8] => {
             c.memory.write(a[1], r)?;
             Ok(1)
         }
@@ -375,7 +385,7 @@ fn wgpu(c: &mut Call<'_>, a: &[u64]) -> Result<u64> {
         c.memory.read(a[1] + 8 * i as u64, &mut b)?;
         *w = u64::from_le_bytes(b)
     }
-    Ok(c.data.gpu.lock().unwrap().call(&Guest(c.memory), a[0] as u32, &words[..n]))
+    Ok(c.data.gpu.lock().unwrap().call(&Guest(c.memory, c.data.rank), a[0] as u32, &words[..n]))
 }
 /// Every `webaudio.h` function, likewise. A worklet's thread waits in here,
 /// so nothing is locked around it.
@@ -387,11 +397,19 @@ fn audio(c: &mut Call<'_>, a: &[u64]) -> Result<u64> {
         c.memory.read(a[1] + 8 * i as u64, &mut b)?;
         *w = u64::from_le_bytes(b)
     }
-    Ok(c.data.audio.call(&Guest(c.memory), a[0] as u32, &words[..n]))
+    let op = a[0] as u32;
+    if c.data.team.is_some() && op == zeus_audio::WORKLET_WAIT
+        && (!c.data.helper || c.data.worklet != words[0]) { return Ok(0) }
+    let result = c.data.audio.call(&Guest(c.memory, c.data.rank), op, &words[..n]);
+    if c.data.team.is_some() && !c.data.helper && op == zeus_audio::CREATE_WORKLET {
+        c.data.worklet = result;
+    }
+    Ok(result)
 }
 /// The game's memory, as the GPU engine reads and writes it.
-struct Guest<'a>(&'a zap::SharedMemory);
+struct Guest<'a>(&'a zap::SharedMemory, usize);
 impl zeus_gpu::Memory for Guest<'_> {
+    fn owner(&self) -> usize { self.1 }
     fn read(&self, addr: u64, len: usize) -> Option<Vec<u8>> {
         let mut v = vec![0; len];
         self.0.read(addr, &mut v).ok().map(|()| v)
@@ -401,6 +419,7 @@ impl zeus_gpu::Memory for Guest<'_> {
     }
 }
 impl zeus_audio::Memory for Guest<'_> {
+    fn owner(&self) -> usize { self.1 }
     fn read(&self, addr: u64, len: usize) -> Option<Vec<u8>> {
         zeus_gpu::Memory::read(self, addr, len)
     }

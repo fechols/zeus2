@@ -123,6 +123,8 @@ type R<T> = Result<T, String>;
 
 /// The caller's memory, as its CPU has it.
 pub trait Memory {
+    /// Address space that owns asynchronous callbacks.
+    fn owner(&self) -> usize { 0 }
     /// `len` bytes at `addr`, or None if any of them is not memory.
     fn read(&self, addr: u64, len: usize) -> Option<Vec<u8>>;
     /// False, and nothing written, if any of the bytes is not memory that
@@ -364,6 +366,7 @@ type Reported = (u32, String);
 /// (`Engine::device`), made before the cartridge starts so that its shaders
 /// and pipelines can be too; what each has of its own is its errors.
 struct DeviceState {
+    owner: usize,
     /// The handle the cartridge was first given for it (events name it).
     handle: u64,
     /// The error scopes, innermost last: each one's filter and the first
@@ -901,10 +904,10 @@ impl Engine {
     }
 
 
-    fn future(&mut self) -> u64 {
+    fn future(&mut self, owner: usize) -> u64 {
         // (The top bit is the cartridge's library's.)
         self.next_future += 1;
-        (self.next_future - 1) & (u64::MAX >> 1)
+        ((owner as u64) << 56) | ((self.next_future - 1) & ((1u64 << 56) - 1))
     }
 
     fn surface(&mut self, handle: impl Into<u64>) -> R<()> {
@@ -1076,19 +1079,29 @@ impl Engine {
         }
     }
 
+    fn owned_event(&self, e: &Event, owner: usize) -> bool {
+        if e.future != 0 {
+            (e.future >> 56) as usize == owner
+        } else {
+            self.devices.iter().any(|d| d.handle == e.device && d.owner == owner)
+        }
+    }
+
     /// EVENTS: up to `room` event records stored at `at`.
     fn events(&mut self, g: &Guest, at: u64, room: u64, wait: bool) -> R<u64> {
         let _ = self.device.poll(wgpu::PollType::Poll);
-        if wait && self.events.lock().unwrap().is_empty() && self.waiting.load(Ordering::SeqCst) > 0 {
+        if wait && !self.events.lock().unwrap().iter().any(|e| self.owned_event(e, g.0.owner())) && self.waiting.load(Ordering::SeqCst) > 0 {
             let _ = self.device.poll(wgpu::PollType::wait_indefinitely());
         }
         // What the polls found wrong becomes events too.
         self.sort_errors();
         let mut given = 0;
         while given < room {
-            let Some(event) = self.events.lock().unwrap().pop_front() else { break };
+            let mut events = self.events.lock().unwrap();
+            let Some(index) = events.iter().position(|e| self.owned_event(e, g.0.owner())) else { break };
+            let event = events.remove(index).unwrap();
             if let Err(e) = g.put(at + given * spec::EVENT_BYTES as u64, &event.record()) {
-                self.events.lock().unwrap().push_front(event);
+                events.insert(index, event);
                 return Err(e);
             }
             given += 1;

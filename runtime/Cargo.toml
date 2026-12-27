@@ -19,5 +19,11 @@ flate2 = "1"
 # Distinguish Adler-32 mismatches from malformed DEFLATE data.
 miniz_oxide = "0.9"
 
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_System_SystemInformation", "Win32_System_Threading"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+libc = "0.2"
+
 [dev-dependencies]
 wat = "1"

@@ -1,7 +1,7 @@
 /* The web platform, for a WebAssembly game with no JavaScript.
  *
- * Every interface here is a W3C or WHATWG one with its own names and
- * meanings, so its documentation is the web's: MDN describes each of them.
+ * The web interfaces follow W3C and WHATWG naming. InputTick is a Zeus
+ * extension for reading every sample between animation callbacks.
  * Where JavaScript has a promise or an object, C has a return value or a
  * structure. WebGPU is <webgpu/webgpu.h> and Web Audio is <webaudio.h>. */
 #ifndef WEB_H
@@ -19,7 +19,7 @@ extern "C" {
 /* ---- HTML: the frame loop, the window, the console -------------------- */
 /* `main` sets the game up, asks for its first frame and returns.
  * Up to 16 frame callbacks can wait at once: one more is not taken, and its
- * id is 0. Callbacks and listeners run on the game's first thread. The lists
+ * id is 0. Callbacks and listeners run on the game's first thread (per rank for Turbo). The lists
  * of them have no lock: ask for frames and add listeners from that thread. */
 typedef void (*FrameRequestCallback)(double milliseconds);
 uint32_t requestAnimationFrame(FrameRequestCallback callback);
@@ -153,7 +153,7 @@ typedef struct SensorReading {
 } SensorReading;
 void sensorStart(SensorType type); /* new Gyroscope().start() */
 void sensorStop(SensorType type);
-/* The latest reading (there is one each frame): false while the sensor is
+/* The latest reading (sampled at 120 Hz): false while the sensor is
  * not activated yet, or where there is none. */
 bool sensorRead(SensorType type, SensorReading *reading);
 
@@ -208,6 +208,24 @@ typedef struct Event {
 _Static_assert(sizeof(Event) == 64, "the console sends events of 64 bytes");
 _Static_assert(sizeof(Gamepad) == 384, "the console sends gamepads of 384 bytes");
 _Static_assert(sizeof(SensorReading) == 32 && sizeof(FontData) == 224, "the console's records");
+/* The console samples input at 120 Hz, independently of presentation.
+ * Initialize sequence to zero and reuse the same record for each call.
+ * Each reader gets the next retained tick. A gap indicates missed samples.
+ * timestamp is the sampling time in milliseconds. Events are also delivered
+ * normally to listeners. Neither reader steals events from the other. */
+enum { INPUT_HZ = 120, INPUT_EVENTS = 512 };
+typedef struct InputTick {
+    uint64_t sequence;
+    double timestamp;
+    Gamepad gamepads[GAMEPADS];
+    SensorReading sensors[2];
+    uint32_t eventCount;
+    Event events[INPUT_EVENTS];
+} InputTick;
+_Static_assert(offsetof(InputTick, events) == 1624, "input layout");
+bool readInputTick(InputTick *tick); /* false if there is no newer sample */
+bool waitInputTick(InputTick *tick); /* sleeps during pause, false on shutdown */
+
 /* A kind of event has up to 4 listeners; a fifth is not added. Adding one
  * that is there already does nothing. */
 typedef void (*EventListener)(const Event *event);

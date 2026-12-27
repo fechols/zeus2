@@ -24,6 +24,7 @@ WEB(file_write) int web_file_write(const char *path, size_t length, const void *
 WEB(file_remove) int web_file_remove(const char *path, size_t length, int recursive);
 WEB(file_mkdir) int web_file_mkdir(const char *path, size_t length);
 WEB(file_list) int64_t web_file_list(const char *path, size_t length, char *to, size_t room);
+WEB(input_tick) int web_input_tick(InputTick *tick, int wait);
 WEB(gamepads) size_t web_gamepads(Gamepad *to, size_t room);
 WEB(event) int web_event(Event *to);
 WEB(effect) void web_effect(int32_t pad, uint32_t ms, double strong, double weak, double left, double right);
@@ -121,6 +122,8 @@ size_t keyboardLayoutMapGet(uint32_t code, char *to, size_t room) {
     return n;
 }
 
+bool readInputTick(InputTick *tick) { return web_input_tick(tick, 0); }
+bool waitInputTick(InputTick *tick) { return web_input_tick(tick, 1); }
 void navigatorGetGamepads(Gamepad pads[GAMEPADS]) {
     memset(pads, 0, GAMEPADS * sizeof *pads);
     web_gamepads(pads, GAMEPADS * sizeof *pads);
@@ -175,6 +178,14 @@ void cancelAnimationFrame(uint32_t id) {
         if (frames[i].id == id) frames[i].callback = NULL;
         if (now[i].id == id) now[i].callback = NULL;
     }
+}
+
+/* A Turbo main with no listeners or animation callbacks can retire. */
+__attribute__((export_name("__web_active"))) int __web_active(void) {
+    for (int i = 0; i < FRAMES; i++) if (frames[i].callback) return 1;
+    for (int i = 0; i < EVENT_TYPES; i++)
+        for (int j = 0; j < LISTENERS; j++) if (listeners[i][j]) return 1;
+    return 0;
 }
 
 /* One turn of the event loop: the console calls this for each frame. */

@@ -64,15 +64,16 @@ zeus-cart pack game -o hello.zcart
 zeus2 hello.zcart
 ```
 
-`sdk/examples` has more: `spin` (a triangle), `texture`, `input`, `save` (progress kept between runs), `tone` (sound), `orbit` (3D sound, for headphones), `compress`, and `stress` (shadows, many pipelines, a pipeline list).
+`sdk/examples` has more: `spin` (a triangle), `texture`, `input`, `save` (progress kept between runs), `tone` (sound), `orbit` (3D sound, for headphones), `compress`, `stress` (shadows, many pipelines, a pipeline list) and [Flight](examples/flight) (120 Hz controls and a Turbo renderer).
 
 ## The interfaces
 
-Each is a W3C or WHATWG interface under its own names, so its documentation is the web's (MDN). Where JavaScript has a promise or an object, C has a return value or a structure.
+The web interfaces follow W3C or WHATWG naming. Zeus adds an input history and optional Turbo messaging. Where JavaScript has a promise or an object, C has a return value or a structure.
 
 | Header | What |
 |---|---|
 | `<web.h>` | The frame loop, time, language, the log; `fetch` of the cartridge's files; saves (Origin Private File System); Compression Streams; gamepads and rumble; pointer, key, wheel and text events; pointer lock |
+| `<turbo.h>` | Rank identity, frame pacing and local message passing |
 | `<webgpu/webgpu.h>` | WebGPU, as the standard C header has it. Shaders are SPIR-V (`WGPUShaderSourceSPIRV`) |
 | `<webaudio.h>` | Web Audio: one context at 48 kHz, stereo, with AudioWorklet and decoding of FLAC, Ogg Vorbis and Ogg Opus |
 
@@ -83,10 +84,51 @@ The C library is wasi-libc: `malloc`, `printf`, `pthread` and the rest are there
 - **The game is told before it stops.** Save on `EVENT_PAGEHIDE`. The player allows two seconds for one final event dispatch on orderly exit, including `windowClose()`, restart, a time limit and watch reload. A timeout or trap fails the run. Checkpoint during play as well. A crash or power loss can prevent shutdown events. Use `EVENT_VISIBILITYCHANGE` and `documentHidden()` for pause and resume. The SDK suspends animation callbacks while hidden.
 - **Saves are whole files.** `createWritable(path, data, size)` writes one, `getFile` reads one. A file in a folder needs the folder first: `getDirectoryHandle("slots")`, then `createWritable("slots/1", ...)`. Each game and player have 64 MiB and 4,096 entries. Check the return value. An oversized write returns false so you can retry a smaller checkpoint.
 - **Each named save is independently compressed and checked.** The 64 MiB quota counts logical bytes. Write plain data directly. The broker verifies the requested file before returning any bytes, even for a size query. A missing name returns -1. If the file recorded in the catalog is missing or damaged, the game stops. Other slots are checked separately.
-- **Start, Select and Guide belong to the console first.** Guide, Start with Select, and Start held for a second open the console's menu. A game sees Start (`buttons[9]`) and Select (`buttons[8]`) as pressed for one frame when the button is let go, never as held. Do not put an action on holding either, or on Guide.
+- **Start, Select and Guide belong to the console first.** Guide, Start with Select, and Start held for a second open the console's menu. A game sees Start (`buttons[9]`) and Select (`buttons[8]`) as a one-tick pulse on release. Slower gamepad polling retains that tap until the next read. Do not put an action on holding either, or on Guide.
 - **The manifest's texts are short and plain.** A title has at most 100 characters and a description 2,000, with up to 16 content notes of 40; none may contain control characters or characters that change the direction of text.
-- **Threads** are pthreads. Each is another instance of the program on the same memory.
+- **Ordinary cartridges** use pthreads. Each is another instance of the program on the same memory. Turbo cartridges use private ranks.
 - **What goes wrong is logged.** `printf`, `consoleLog`, WebGPU errors that no error scope caught and refused calls go to the player's standard error. A game that calls `exit` with a status, returns one from `main`, or traps, is reported to the player as stopped.
+
+### Sampling controls at 120 Hz
+
+The console samples controllers, enabled motion sensors and window input every 1/120 second during play. A short stick deflection can start and finish between two pictures. Integrate each sample so its effect survives until the next draw. For an ordinary game, drain the samples in the animation callback.
+
+```c
+static InputTick tick;  /* one zero-initialized cursor per reader */
+static double heading;
+
+static void frame(double ms) {
+    while (readInputTick(&tick)) {
+        /* At full deflection turn at 90 degrees per second. */
+        heading += tick.gamepads[0].axes[0] * 90.0 / INPUT_HZ;
+    }
+    draw(heading);
+    requestAnimationFrame(frame);
+}
+```
+
+Each record includes four gamepads, two sensor slots, a millisecond timestamp and `eventCount` events in order. Call `sensorStart` to enable a sensor. Key, mouse, wheel, touch, pen and text events remain available to ordinary listeners too. Use one path per action to avoid counting an event twice. Existing games can still read the latest state with `navigatorGetGamepads` and `sensorRead`.
+
+A dedicated worker can loop on `waitInputTick(&tick)`. It sleeps when caught up or paused and returns false at shutdown. Use a separate record for every reader and keep it between calls. History holds 120 samples and each sample holds up to 512 events. A jump in `sequence` indicates a gap, including a pause or a reader falling behind. Use `timestamp` to measure actual spacing. The OS or device can deliver data late or more slowly than the console samples it. A windowed `--report` includes `input_ticks`, `input_missed` and `input_interval_p95_us`.
+
+### Turbo cartridges
+
+Set `"turbo": true` in the v3 manifest and compile with `ZEUS_TURBO=1`. To try [Flight](examples/flight), run these commands from the project root with the player and packer on PATH.
+
+```sh
+mkdir -p target/flight
+cp sdk/examples/flight/game/manifest.json target/flight/
+ZEUS_TURBO=1 sh sdk/build.sh -o target/flight/main.wasm sdk/examples/flight/main.c
+zeus-cart pack target/flight -o target/flight.zcart
+zeus2 target/flight.zcart
+```
+
+The player compiles the program once. Each rank runs its own constructors and `main` on a thread pinned to a different available physical core. It prefers faster cores, leaves one core free on hosts with more than four and runs at most 64 ranks. Use `turboRank()` and `turboCount()` from [turbo.h](include/turbo.h) to assign roles. Handle the one-rank case. Every rank has a private 4 GiB address space. Pages count against the cart budget as memory grows. A pointer only makes sense in the rank that owns it.
+
+- **Timing.** Rank 0 paces animation by default. Call `turboSetFrameRank(rank)` to select the presenter. The player waits only for that rank's animation turn. Other ranks can keep working through VSync, wait for input or receive the latest animation time when ready. Slow ranks skip intermediate animation callbacks. A fixed-step headless replay advances input with its frame clock, so the presenter should drain available ticks without waiting for a future one.
+- **Devices.** All ranks can use the shared GPU, audio context, input and saves. Coordinate access to the single display surface and audio context. Pass device handles by value. Each rank has its own listener queue. GPU futures and audio completions go to the registering rank. Return from `main` to run listeners and animation callbacks. A long-running loop can read its own input history directly. The SDK can start an AudioWorklet helper in the creating rank's memory. Other pthread creation in Turbo fails.
+- **Messages.** Use `turboTrySend` and `turboTryRecv` with a peer and port for small updates. A successful send copies up to 4096 bytes. `TURBO_AGAIN` means the receiver has no matching message or the destination queue is full. Each rank has 256 queue slots and 256 request slots. For larger transfers use `turboSendRecv` or post `turboIRecv` and `turboISend` and complete the requests before reusing buffers. The header also provides blocking calls, probe, cancellation, wait-any, wait-all, broadcast, scatter, gather, reduce and an explicit barrier. Agree on participants, ports and ordering. All ranks must participate in a barrier.
+- **Exit.** Returning zero from `main` with no registered listeners or animation callbacks retires that rank. A peer can drain buffered messages and then receives `TURBO_CLOSED`. A trap, a nonzero return, `exit` or `windowClose()` ends the cart. On orderly shutdown the console wakes input and message waiters and dispatches `EVENT_PAGEHIDE` to active listeners. Use a single writer for each save file.
 
 ### Compression Streams
 
@@ -102,7 +144,9 @@ Version 3 replaces the old ZIP container with independent Zstd frames. The worke
 
 The first decoded bytes are `ZCART3\r\n`, the directory JSON length as a little-endian `u32`, then a UTF-8 JSON array of `[path, decoded_byte_count]` pairs with `manifest.json` first. File contents follow in directory order. The directory and each file start a new frame. Each frame decodes to exactly 1 MiB except the last frame of each object. Empty files have one checked empty frame. The limits are 65,536 files, 80 MiB of directory JSON, 64 KiB of manifest and 8 GiB each for the packed cartridge and total decoded file data.
 
-Compile for `wasm32-wasip1-threads`. The SDK enables shared memory, SIMD, bulk memory and pthreads. Pointers, handles, table indexes and `size_t` are 32 bits. The integer type `i64` remains available for arithmetic and large file offsets. Set `ZEUS_MAX_MEMORY` in bytes to override the 2 GiB SDK default. A single linear memory has a 4 GiB address space and must fit the host budget.
+Compile for `wasm32-wasip1-threads`. The SDK enables shared memory, SIMD, bulk memory and pthreads. Pointers, handles, table indexes and `size_t` are 32 bits. The integer type `i64` remains available for arithmetic and large file offsets. The SDK sets a 4 GiB maximum for a linear memory. An ordinary cartridge can set a smaller `ZEUS_MAX_MEMORY` in bytes. Existing binaries keep their linked maxima.
+
+**All cartridges have a single ceiling of 80% of the host's physical RAM.** The console charges initial memory and growth in 64 KiB WASM pages. Ordinary pthreads share one memory. In Turbo, every rank's private pages count against the same total. Shared graphics memory also draws on that allowance. Exceeding the initial budget prevents launch. A growth request over budget fails with the WASM `memory.grow` failure value. Check allocations even below that limit. The worker's process limit includes runtime overhead and the host may have less RAM available.
 
 The packer and worker check import and export signatures. Export `main` with no parameters or two i32 parameters and a void or i32 result. An optional `_initialize` takes no parameters and returns nothing. Without `__web_frame(f64) -> void`, the program finishes after `main`. For pthreads, import shared `env.memory` and export `wasi_thread_start(i32, i32) -> void`. On systems with integrated graphics, including Pi 5, GPU resources and WASM memory draw from the same allowance.
 
@@ -117,6 +161,7 @@ The player has no network API. Fetch reads from this cartridge only. WASI socket
 | `title`, `description` | Shown on the shelf. `translations` holds others by language: `{"de": {"title": "..."}}` |
 | `age` | The youngest player it is for, in years. `content` lists why, in words |
 | `entry` | The program. It exports `main` |
+| `turbo` | Optional boolean, defaults to false. Set to true for private ranks |
 | `shaders` | Every `.spv` file in the game: all are built before play |
 | `pipelines` | A pipeline list (below) |
 | `textures` | Each `.ktx2` file and its kind: `{"picture.ktx2": {"kind": "rgba", "srgb": true}}` |
@@ -160,9 +205,9 @@ A texture is UASTC in a KTX2 file, one file for every GPU. The console transcode
 zeus2 game.zcart --headless --frames 120 --fixed-step 16.666667 --data target/test --dev-saves --screenshot shot.png --report report.json
 ```
 
-Use a positive finite `--fixed-step MS` with a headless frame count. Frame and scripted device timestamps become 0, MS, 2 × MS and so on. Wall clocks, threads and GPU scheduling still vary. Use `--seconds N` separately for wall-clock tests. The time budget begins when initialization finishes, even for an audio-only game.
+Use a positive finite `--fixed-step MS` with a headless frame count. Frame times advance by MS from zero. Input starts at time zero and advances every 1/120 s. Scripted button changes take effect at their specified frame and hold between changes. A one-second replay including both endpoints gives 121 input samples at 30, 60 or 120 FPS. Without a fixed step, frame-count runs assume 60 pictures per second with two samples per frame after the first. Add `--ranks N` to cap Turbo at 1 to 64 ranks for a headless test. Wall clocks, threads and GPU scheduling still vary. Use `--seconds N` separately for wall-clock tests. The time budget begins when initialization finishes, even for an audio-only game.
 
-Headless stdout contains one JSON report. Logs and rumble diagnostics go to stderr. A trap, timeout or failed shutdown produces a nonzero exit status. Check `errors`, `undeclared_pipelines`, `presented`, first and last image hashes, `audio_frames` and `audio_peak` as appropriate. Zero pictures can be valid for sound or compute.
+The startup section reports the actual rank count in `ranks` and the combined memory ceiling in `ram_budget_bytes`. Headless stdout contains one JSON report. Logs and rumble diagnostics go to stderr. A trap, timeout or failed shutdown produces a nonzero exit status. Check `errors`, `undeclared_pipelines`, `presented`, first and last image hashes, `audio_frames` and `audio_peak` as appropriate. Zero pictures can be valid for sound or compute.
 
 | Headless field | Meaning |
 | --- | --- |

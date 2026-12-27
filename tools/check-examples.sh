@@ -11,7 +11,9 @@ for dir in sdk/examples/*/; do
     name=$(basename "$dir")
     game="$tmp/$name"
     cp -R "$dir/game" "$game"
-    sh sdk/build.sh -o "$game/main.wasm" "$dir/main.c"
+    turbo=0
+    if grep -q '"turbo"[[:space:]]*:[[:space:]]*true' "$game/manifest.json"; then turbo=1; fi
+    ZEUS_TURBO=$turbo sh sdk/build.sh -o "$game/main.wasm" "$dir/main.c"
     cart="$out/$name.zcart"
     if [ "${1:-}" = record ]; then
         for shader in "$dir"*.vert "$dir"*.frag; do
@@ -39,6 +41,10 @@ mkdir "$tmp/console"
 cp tests/console/manifest.json tests/console/answer.spv "$tmp/console/"
 sh sdk/build.sh -o "$tmp/console/main.wasm" tests/console/main.c
 "$bin/zeus-cart" pack "$tmp/console" -o "$out/console.zcart"
+mkdir "$tmp/turbo"
+cp tests/turbo/manifest.json "$tmp/turbo/"
+ZEUS_TURBO=1 sh sdk/build.sh -o "$tmp/turbo/main.wasm" tests/turbo/main.c
+"$bin/zeus-cart" pack "$tmp/turbo" -o "$out/turbo.zcart"
 if [ -f "$bin/zeus2.exe" ]; then
     "${PYTHON:-python}" tools/check-player.py "$bin/zeus2.exe" "$out"
 else

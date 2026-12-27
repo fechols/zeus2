@@ -1,6 +1,6 @@
 //! The console's own screens, and a cartridge on the screen: its pictures
 //! in an SDL window, its sound on the speakers, and the player's devices
-//! sent to it each frame. Everything is drawn with SDL's 2D renderer.
+//! sampled 120 times a second. Everything is drawn with SDL's 2D renderer.
 use crate::{
     input::{self, Input, View},
     library::{self, Console, Settings},
@@ -19,7 +19,13 @@ use std::{
     path::{Path, PathBuf},
     time::{Duration, Instant},
 };
-use zeus_runtime::ipc::Frame;
+use zeus_runtime::ipc::{Frame, INPUT_HZ, InputTick};
+
+// See tools/sdl-ready.cmake. SDL's Vulkan renderer acquires the next
+// backbuffer in bounded waits so we can pump window events between waits.
+unsafe extern "C" {
+    fn Zeus_SDLReady(renderer: *mut sdl3_sys::render::SDL_Renderer, timeout_ns: u64) -> i32;
+}
 
 mod draw;
 mod gestures;
@@ -109,6 +115,10 @@ struct Stats {
     /// A picture not presented yet: the child's render and readback, and our upload.
     fresh: Option<[u64; 3]>,
     received: u64,
+    samples: u64,
+    missed: u64,
+    previous_input: Option<Duration>,
+    intervals: Vec<u64>,
     /// Per picture presented: since the one before, render, readback, upload, present.
     series: [Vec<u64>; 5],
     undeclared: u64,
@@ -139,6 +149,7 @@ impl Stats {
         let presented = self.series[0].len() as u64;
         self.series.iter_mut().for_each(|v| v.sort_unstable());
         let [interval, render, readback, upload, present] = &self.series;
+        self.intervals.sort_unstable();
         let p = crate::percentile;
         serde_json::json!({
             "startup": self.startup, "ready_ms": self.ready_ms,
@@ -147,6 +158,8 @@ impl Stats {
             "output": ui.canvas.output_size().unwrap_or_default(), "picture": picture,
             "warmup_seconds": WARMUP, "seconds": seconds,
             "play_ms": elapsed.as_millis(),
+            "input_ticks": self.samples, "input_missed": self.missed,
+            "input_interval_p95_us": p(&self.intervals, 95),
             "received": self.received, "presented": presented,
             "repeats": ((seconds * f64::from(hz)).round() as u64).saturating_sub(presented),
             "fps": presented as f64 / seconds.max(0.001),
@@ -182,6 +195,9 @@ struct Player {
     /// Since when, with the overlay's rows and its message.
     paused: Option<(Instant, Nav, String)>,
     sent_hidden: bool,
+    input_hidden: bool,
+    sequence: u64,
+    next_tick: u64,
     pressed: input::Pressed,
     pointer_lock: bool,
     /// The game's asking for the keyboard, the one the player put away,
@@ -258,32 +274,79 @@ impl Player {
         }
         Ok(path)
     }
-    /// While the game has the screen there is nothing to draw until its
-    /// next picture: sleep until that has come or the next is to be asked
-    /// for, so that neither waits for this process to finish a redraw.
-    fn wait(&mut self) -> bool {
-        if self.paused.is_some() || self.size.0 == 0 {
-            return false;
+    /// Deadlines stay on the original grid even after a late wakeup.
+    fn input_delay(&self) -> Duration {
+        if self.stats.startup.is_none() || self.paused.is_some() { return Duration::MAX }
+        let ns = (u128::from(self.next_tick) * 1_000_000_000).div_ceil(INPUT_HZ.into());
+        Duration::from_nanos(ns as u64).saturating_sub(self.elapsed())
+    }
+    fn sample(&mut self, input: &mut Input, pads: &[u8], sound: Option<&AudioStreamOwner>, c: Console) -> Result<()> {
+        let hidden = self.paused.is_some();
+        let elapsed = self.elapsed();
+        let tick = (elapsed.as_nanos() * INPUT_HZ as u128 / 1_000_000_000) as u64;
+        let visibility = hidden != self.input_hidden;
+        if !visibility && (hidden || tick < self.next_tick) { return Ok(()) }
+        self.input_hidden = hidden;
+        if !hidden {
+            let missed = tick.saturating_sub(self.next_tick);
+            self.next_tick = tick + 1;
+            self.sequence += missed;
+            self.stats.missed += missed;
+            self.stats.samples += 1;
+            if self.stats.collect && let Some(last) = self.stats.previous_input.replace(elapsed) {
+                self.stats.intervals.push(elapsed.saturating_sub(last).as_micros() as u64);
+            }
         }
-        let most = Duration::from_millis(20);
-        match self.pending {
-            Some(_) => self.session.wait(most),
-            None => std::thread::sleep(self.next.saturating_duration_since(Instant::now()).min(most)),
+        self.sequence += 1;
+        while let Some(mut frame) = self.session.audio.as_ref().and_then(|rx| rx.try_recv().ok()) {
+            self.sensors = frame.sensors;
+            if !hidden {
+                if let Some(stream) = sound
+                    && !frame.audio.is_empty()
+                {
+                    limit(&mut frame.audio);
+                    if c.mono {
+                        mix_mono(&mut frame.audio);
+                    }
+                    let mut audio = &frame.audio[..];
+                    let queued = stream.queued_bytes()?;
+                    if queued == 0 {
+                        // The device has run dry, or has not begun. Sound
+                        // can arrive unevenly from the game,
+                        // so it is given a margin of silence to stay ahead
+                        // by, and of sound that is late only the newest.
+                        self.stats.underruns += u64::from(self.sounded);
+                        self.sounded = true;
+                        audio = &audio[audio.len().saturating_sub(LATE)..];
+                        stream.put_data(&[0; MARGIN])?
+                    }
+                    if queued < 48000 {
+                        stream.put_data(audio)?
+                    }
+                }
+                if c.vibration {
+                    for e in &frame.effects {
+                        input.effect(e)
+                    }
+                }
+            }
         }
-        true
+        let timestamp = elapsed.as_secs_f64() * 1000.;
+        self.session.sample(InputTick {
+            sequence: self.sequence, timestamp, hidden,
+            gamepads: if hidden || self.typing() { vec![0; pads.len()] } else { self.gestures.frame(pads) },
+            events: self.pressed.deliver(if hidden { vec![] } else { input.events() }),
+            sensors: input.sensors(if hidden { 0 } else { self.sensors }, timestamp),
+        })
     }
     /// Ask for a frame if one is due and none is being made.
-    fn ask(&mut self, input: &mut Input, pads: &[u8], fps: u16) -> Result<()> {
+    fn ask(&mut self, fps: u16) -> Result<()> {
         let hidden = self.paused.is_some();
         let now = Instant::now();
         if self.pending.is_none() && (hidden != self.sent_hidden || !hidden && now >= self.next) {
             self.session.send(&Frame {
-                hidden,
                 elapsed: self.elapsed().as_secs_f64() * 1000.,
-                // The keyboard has the controllers while it is up.
-                gamepads: if hidden || self.typing() { vec![0; pads.len()] } else { self.gestures.frame(pads) },
-                events: self.pressed.deliver(if hidden { vec![] } else { input.events() }),
-                sensors: input.sensors(if hidden { 0 } else { self.sensors }, self.elapsed().as_secs_f64() * 1000.),
+                sequence: self.sequence,
                 quit: false,
             })?;
             self.sent_hidden = hidden;
@@ -314,9 +377,10 @@ impl Player {
             if let Some((at, ..)) = &mut self.paused { *at = self.start; }
         }
         let hidden = self.paused.is_some();
-        self.ask(input, pads, fps)?;
+        self.sample(input, pads, sound, c)?;
+        self.ask(fps)?;
         if self.pending.is_some()
-            && let Some(mut frame) = self.session.receive(Duration::from_millis(2))?
+            && let Some(frame) = self.session.receive(self.input_delay().min(Duration::from_millis(2)))?
         {
             self.pending = None;
             self.stats.undeclared = frame.undeclared_pipelines;
@@ -347,45 +411,16 @@ impl Player {
                 self.pixels = (frame.width, frame.height, frame.rgba);
             }
             if !hidden {
-                if let Some(stream) = sound
-                    && !frame.audio.is_empty()
-                {
-                    limit(&mut frame.audio);
-                    if c.mono {
-                        mix_mono(&mut frame.audio);
-                    }
-                    let mut audio = &frame.audio[..];
-                    let queued = stream.queued_bytes()?;
-                    if queued == 0 {
-                        // The device has run dry, or has not begun. Sound
-                        // comes a frame at a time and frames are not even,
-                        // so it is given a margin of silence to stay ahead
-                        // by, and of sound that is late only the newest.
-                        self.stats.underruns += u64::from(self.sounded);
-                        self.sounded = true;
-                        audio = &audio[audio.len().saturating_sub(LATE)..];
-                        stream.put_data(&[0; MARGIN])?
-                    }
-                    if queued < 48000 {
-                        stream.put_data(audio)?
-                    }
-                }
-                if c.vibration {
-                    for e in &frame.effects {
-                        input.effect(e)
-                    }
-                }
                 self.pointer_lock = frame.pointer_lock;
                 let typing = self.typing();
                 self.keyboard.0 = frame.keyboard;
                 if self.typing() != typing { self.gestures = Default::default(); }
-                self.sensors = frame.sensors;
             }
             if frame.done {
                 return Ok(true);
             }
             // The game starts its next frame while this one is drawn here.
-            self.ask(input, pads, fps)?;
+            self.ask(fps)?;
         }
         let limit = if self.size.0 == 0 { 90 } else { 30 };
         ensure!(!self.pending.is_some_and(|p| p.elapsed() > Duration::from_secs(limit)), "the cartridge stopped answering");
@@ -658,13 +693,14 @@ fn start(mut session: Session, path: &Path, expected: Option<&str>, share: bool,
         }
     }
     let mut launch = settings.launch_options();
+    launch.live = true;
     launch.share = ui.gpu.map(|g| g.uuid);
     launch.layout = crate::input::layout();
     let store = settings.play_store(root, &session.digest, &session.manifest.id, bench.dev_saves);
     session.start(store, launch)?;
     ui.forget();
     let (start, path, pixels) = (Instant::now(), path.into(), (0, 0, vec![]));
-    Ok(Player { stats: Stats::default(), size: (0, 0), session, path, pixels, start, pending: None, paused: None, sent_hidden: false, pressed: input::Pressed::default(), pointer_lock: false, keyboard: Default::default(), sensors: 0, gestures: Default::default(), accounted: 0, next: start, fps: 0., last: None, shown: None, sounded: false, shoot: false, note: None })
+    Ok(Player { stats: Stats::default(), size: (0, 0), session, path, pixels, start, pending: None, paused: None, sent_hidden: false, input_hidden: false, sequence: 0, next_tick: 0, pressed: input::Pressed::default(), pointer_lock: false, keyboard: Default::default(), sensors: 0, gestures: Default::default(), accounted: 0, next: start, fps: 0., last: None, shown: None, sounded: false, shoot: false, note: None })
 }
 
 /// The first of the system's languages the console has, if any.
@@ -763,6 +799,11 @@ pub fn run(cart: Option<PathBuf>, mut roots: Vec<PathBuf>, script: Option<String
     // for always, some systems keep their own keyboard or an input method up.
     let mut texting = false;
     let creator = canvas.texture_creator();
+    // Software VSync is an uninterruptible SDL sleep. Use our timer there.
+    // SAFETY: canvas owns a valid renderer and its static driver name.
+    let software = unsafe {
+        std::ffi::CStr::from_ptr(sdl3::sys::render::SDL_GetRendererName(canvas.raw())) == c"software"
+    };
     let mut ui = Ui::new(canvas, &creator, gpu.as_ref());
     let mut input = Input::new(&sdl)?;
     let mut pump = sdl.event_pump()?;
@@ -807,6 +848,57 @@ pub fn run(cart: Option<PathBuf>, mut roots: Vec<PathBuf>, script: Option<String
     let measured = bench.seconds.is_some() || bench.collect || script.is_some();
     let run = until_closed(|| {
         let c = settings.console;
+        // All SDL video, touch, pen and controller calls stay on this thread.
+        // Deliver events to the game at the sample boundary. Keep a copy for
+        // the shell's next draw (menus, focus, shortcuts and gestures).
+        let mut deferred = Vec::new();
+        let mut reserved = false;
+        let mut gesture = false;
+        let mut early_error = None;
+        let mut waited = false;
+        let deadline = Instant::now() + Duration::from_millis(20);
+        loop {
+            let delay = player.as_ref().filter(|_| !reserved && !gesture && early_error.is_none()).map_or(Duration::MAX, Player::input_delay);
+            let timeout = delay.min(Duration::from_millis(4));
+            // SAFETY: no renderer calls between present and successful acquisition.
+            let ready = unsafe { Zeus_SDLReady(ui.canvas.raw(), timeout.as_nanos() as u64) };
+            ensure!(ready >= 0, "acquiring the display: {}", sdl3::get_error());
+            if ready == 0 && delay == Duration::MAX {
+                // Let a minimized or obscured window receive restore events.
+                pump.pump_events();
+            }
+            if ready > 0 {
+                let Some(p) = &mut player else { break };
+                if p.paused.is_some() || p.size.0 == 0 || reserved || gesture || early_error.is_some() { break }
+                let now = Instant::now();
+                if now >= deadline { break }
+                waited = true;
+                let most = p.input_delay().min(deadline - now);
+                if p.pending.is_some() {
+                    if p.session.wait(most) { break }
+                } else {
+                    if now >= p.next { break }
+                    std::thread::sleep(most.min(p.next - now));
+                }
+            }
+            if let Some(p) = &mut player && !reserved && !gesture && early_error.is_none()
+                && p.input_delay().is_zero()
+            {
+                for e in pump.poll_iter() {
+                    input.event(&e, view);
+                    reserved |= matches!(e, Event::Quit { .. }
+                        | Event::KeyDown { keycode: Some(Keycode::Escape), .. }
+                        | Event::Window { win_event: WindowEvent::Minimized | WindowEvent::FocusLost, .. });
+                    deferred.push(e);
+                }
+                let pads = input.gamepads(p.elapsed().as_secs_f64() * 1000.);
+                gesture = p.gestures.poll(&pads, Instant::now(), true);
+                reserved |= input.lost;
+                if !gesture && !reserved {
+                    early_error = p.sample(&mut input, &pads, sound.as_ref(), c).err();
+                }
+            }
+        }
         if applied != Some(c) {
             let window = ui.canvas.window_mut();
             if applied.is_none_or(|old: Console| old.mode != c.mode || old.resolution != c.resolution) {
@@ -851,7 +943,7 @@ pub fn run(cart: Option<PathBuf>, mut roots: Vec<PathBuf>, script: Option<String
             // A picture waits for the display and is never torn, unless
             // the player wants every picture the game can make.
             // SAFETY: the canvas's own renderer.
-            unsafe { sdl3::sys::render::SDL_SetRenderVSync(ui.canvas.raw(), i32::from(c.fps != 0)) };
+            unsafe { sdl3::sys::render::SDL_SetRenderVSync(ui.canvas.raw(), i32::from(!software && c.fps != 0)) };
             input.deadzone = c.deadzone;
             if !c.vibration && applied.is_none_or(|old| old.vibration) {
                 input.stop_vibration();
@@ -863,17 +955,17 @@ pub fn run(cart: Option<PathBuf>, mut roots: Vec<PathBuf>, script: Option<String
         }
         if c.mode >= 2 { last_fullscreen = c.mode }
         let other = if c.mode >= 2 { 0 } else { last_fullscreen };
-        let waited = player.as_mut().is_some_and(Player::wait);
         if !ui.locales.iter().any(|(id, _)| *id == settings.locale) {
             settings.locale = "en".into();
         }
         ui.begin(&c, settings.locale == "ja");
         let mut keys = Keys::default();
-        let (mut quit, mut shot, mut toggled, mut snap, mut away) = (false, false, false, None, false);
+        let (mut quit, mut shot, mut toggled, mut snap, mut away) = (false, false, gesture, None, false);
         // SDL has the pointer in window points.
         let points = ui.canvas.window().pixel_density() / ui.u;
-        for e in pump.poll_iter() {
-            input.event(&e, view);
+        let delivered = deferred.len();
+        for (i, e) in deferred.into_iter().chain(pump.poll_iter()).enumerate() {
+            if i >= delivered { input.event(&e, view) }
             if matches!(e, Event::KeyDown { .. } | Event::MouseButtonDown { .. } | Event::FingerDown { .. } | Event::PenDown { .. }) {
                 gamepad_hints = false;
             }
@@ -1001,9 +1093,9 @@ pub fn run(cart: Option<PathBuf>, mut roots: Vec<PathBuf>, script: Option<String
             // A game asked for as many pictures as the display shows is paced
             // by the display, one to a refresh: a timer would drift against it.
             let hz = ui.canvas.window().get_display().and_then(|d| d.get_mode()).map_or(0., |m| m.refresh_rate);
-            let fps = if f32::from(c.fps) >= hz - 1. && hz > 0. { 0 } else { c.fps };
+            let fps = if !software && f32::from(c.fps) >= hz - 1. && hz > 0. { 0 } else { c.fps };
             let mut fault = None;
-            let mut stop = match p.advance(&mut ui, &mut input, &pads, sound.as_ref(), Console { fps, ..c }) {
+            let mut stop = match early_error.map_or_else(|| p.advance(&mut ui, &mut input, &pads, sound.as_ref(), Console { fps, ..c }), Err) {
                 Ok(finished) => finished,
                 Err(e) => {
                     fault = Some(format!("{e:#}"));

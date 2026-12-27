@@ -39,3 +39,6 @@ foreach(lang C CXX)
         set(CMAKE_${lang}_FLAGS_${config} "${flags}" CACHE STRING "" FORCE)
     endforeach()
 endforeach()
+
+# Run only in the SDL project. The registry checkout stays untouched.
+set(CMAKE_PROJECT_SDL3_INCLUDE "${CMAKE_CURRENT_LIST_DIR}/sdl-ready.cmake")

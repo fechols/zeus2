@@ -488,7 +488,7 @@ impl Script {
         desc.name = c"Test pad".as_ptr();
         desc.r#type = SDL_JOYSTICK_TYPE_GAMEPAD.0 as u16;
         (desc.vendor_id, desc.product_id, desc.naxes, desc.nbuttons) = (0x045e, 0x0b12, 6, 15);
-        let sensors = [sdl3::sys::sensor::SDL_SENSOR_ACCEL, sdl3::sys::sensor::SDL_SENSOR_GYRO].map(|r#type| SDL_VirtualJoystickSensorDesc { r#type, rate: 60. });
+        let sensors = [sdl3::sys::sensor::SDL_SENSOR_ACCEL, sdl3::sys::sensor::SDL_SENSOR_GYRO].map(|r#type| SDL_VirtualJoystickSensorDesc { r#type, rate: 120. });
         // SDL 3.2's virtual pad corrupts its memory when sent a sensor's
         // reading (seen with 3.2.10 on the Pi), so only a newer one's has them.
         let version = sdl3::version::version();
@@ -539,6 +539,8 @@ impl Script {
                 Event::MouseButtonUp { timestamp: 0, window_id: 0, which: 0, mouse_btn: MouseButton::Right, clicks: 1, x: 300., y: 50. },
                 Event::FingerDown { timestamp: 0, touch_id: 1, finger_id: 7, x: 0.5, y: 0.5, dx: 0., dy: 0., pressure: 0.75, window_id: 0 },
                 Event::FingerUp { timestamp: 0, touch_id: 1, finger_id: 7, x: 0.5, y: 0.5, dx: 0., dy: 0., pressure: 0., window_id: 0 },
+                Event::PenDown { timestamp: 0, which: 1, window: 0, x: 420., y: 230., eraser: false },
+                Event::PenUp { timestamp: 0, which: 1, window: 0, x: 420., y: 230., eraser: false },
                 Event::MouseWheel { timestamp: 0, window_id: 0, which: 0, x: 0., y: -1., direction: sdl3::mouse::MouseWheelDirection::Normal, mouse_x: 0., mouse_y: 0., integer_x: 0, integer_y: -1 },
                 Event::TextInput { timestamp: 0, window_id: 0, text: "é".into() },
             ],

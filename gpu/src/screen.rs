@@ -84,14 +84,16 @@ impl Surface {
         std::mem::take(&mut self.fresh)
     }
 
-    /// The newest shared picture the GPU has finished, if there is one
-    /// not handed over yet. The cartridge does not wait for the picture
-    /// it has just presented: when that one is still being drawn, the one
-    /// before it is handed over, so the CPU and the GPU work at once.
+    /// Prefer the newest completed picture. If an older picture is
+    /// queued, let the GPU keep drawing the new one while we hand it over.
     pub fn take_shared(&mut self, device: &wgpu::Device) -> Option<u32> {
         let done = |work: &wgpu::SubmissionIndex, wait| device.poll(wgpu::PollType::Wait { submission_index: Some(work.clone()), timeout: wait }).is_ok();
         let newest = self.drawn.len().checked_sub(1)?;
-        let ready = if done(&self.drawn[newest].1, Some(std::time::Duration::ZERO)) {
+        // With no fallback, a transfer finishing just after this poll
+        // would repeat the previous picture for a whole refresh. Give
+        // that one fence half a millisecond. Input uses a separate pipe.
+        let grace = if newest == 0 { std::time::Duration::from_micros(500) } else { std::time::Duration::ZERO };
+        let ready = if done(&self.drawn[newest].1, Some(grace)) {
             newest
         } else {
             let before = newest.checked_sub(1)?;

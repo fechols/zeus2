@@ -45,6 +45,8 @@ mod tests;
 mod worklet;
 
 use calls::F;
+pub const CREATE_WORKLET: u32 = F::AudioWorkletNodeCreate as u32;
+pub const WORKLET_WAIT: u32 = F::WorkletWait as u32;
 use std::collections::{HashMap, VecDeque};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::atomic::Ordering;
@@ -58,6 +60,8 @@ type R<T> = Result<T, String>;
 
 /// The caller's memory, as its CPU has it.
 pub trait Memory {
+    /// Address space that owns asynchronous callbacks.
+    fn owner(&self) -> usize { 0 }
     /// `len` bytes at `addr`, or None if any of them is not memory.
     fn read(&self, addr: u64, len: usize) -> Option<Vec<u8>>;
     /// False, and nothing written, if any of the bytes is not memory that
@@ -332,7 +336,7 @@ struct Shared {
     audio: Arc<Mutex<Vec<f32>>>,
     /// Sources that ended: the callback and userdata of each one's
     /// `onended`.
-    events: Mutex<VecDeque<[u64; 2]>>,
+    events: Mutex<VecDeque<(usize, [u64; 2])>>,
     refusals: Mutex<Vec<String>>,
     /// The worklet nodes' ends, by handle: found without `State`'s lock.
     ports: Mutex<HashMap<u64, Arc<worklet::Port>>>,
@@ -560,10 +564,17 @@ impl State {
             F::WorkletWait => unreachable!(),
             F::Events => {
                 let mut events = lock(&shared.events);
-                let count = a.n(1)?.min(events.len());
-                let bytes: Vec<u8> = events.iter().take(count).flatten().flat_map(|word| word.to_le_bytes()).collect();
+                let owner = guest.0.owner();
+                let bytes: Vec<u8> = events.iter().filter(|e| e.0 == owner).take(a.n(1)?)
+                    .flat_map(|e| e.1).flat_map(u64::to_le_bytes).collect();
                 guest.put(this, &bytes)?;
-                events.drain(..count);
+                let count = bytes.len() / 16;
+                let mut left = count;
+                events.retain(|e| {
+                    if left == 0 || e.0 != owner { return true }
+                    left -= 1;
+                    false
+                });
                 count as u64
             }
             F::Release => {
@@ -832,6 +843,7 @@ impl State {
                 scheduled!(node, |n| n.stop_at(when)).pass()
             }
             F::AudioScheduledSourceNodeSetOnEnded => {
+                let owner = guest.0.owner();
                 let (callback, userdata, shared) = (a.u(1)?, a.u(2)?, shared.clone());
                 let node = self.node(this)?;
                 if callback == 0 {
@@ -840,7 +852,7 @@ impl State {
                 let ended = move |_| {
                     let mut events = lock(&shared.events);
                     if events.len() < 1024 {
-                        events.push_back([callback, userdata]);
+                        events.push_back((owner, [callback, userdata]));
                     }
                 };
                 scheduled!(node, |n| n.set_onended(ended)).pass()

@@ -22,6 +22,7 @@ Zeus 2 is a **retro game console for Windows, Linux and Raspberry Pi 5**. Each g
 
 - **Local multiplayer for up to four players.** Mix and match controllers in games that support local play.
 - **Bring your favourite controller.** SDL3 supports PS4 DualShock 4, PS5 DualSense, Xbox 360, Xbox One, Xbox Series X|S, Nintendo Switch Pro Controllers and Joy-Cons.
+- **120 Hz input.** Games can read each controller, motion, keyboard, mouse, touch and pen sample between pictures. A game drawing at 30 FPS can take four control steps per picture.
 - **Motion controls and rumble.** Games can use gyroscopes, accelerometers and trigger vibration on compatible hardware.
 - **More ways to play.** Keyboard, mouse, touch and pen input are built in.
 - **Stay in the game.** Open the console menu to pause, restart, take a screenshot or adjust sound and display settings.
@@ -51,6 +52,7 @@ Zeus 2 is a **retro game console for Windows, Linux and Raspberry Pi 5**. Each g
 
 ## ⚙️ Under the hood
 
+- **Optional [Turbo cartridges](sdk/README.md#turbo-cartridges).** Split work across physical cores. Each rank has its own WASM32 memory and can use the console's devices. The cartridge shares one 80% host RAM ceiling across every rank.
 - **WASM32 only.** [Zap](zap/README.md) compiles game code to native machine instructions before play, with support for SIMD and multithreading.
 - **WebGPU over Vulkan 1.3.** Cartridges use exactly **SPIR-V 1.6** for vertex, fragment and compute shaders.
 - **Web Audio, KTX2 textures and compression** are built into the player.
@@ -153,7 +155,7 @@ The launcher hides languages that lack a supported font and falls back to Englis
 
 ## Making a game
 
-Start with the [C and C++ SDK guide](sdk/README.md#the-smallest-game) or explore the [nine example cartridges](sdk/examples). Try [Spin](sdk/examples/spin) for a first triangle, [Tone](sdk/examples/tone) for audio, [Orbit](sdk/examples/orbit) for 3D sound on headphones or [Stress](sdk/examples/stress) for a scene with 250 spinning cubes, shadows and multithreaded processing.
+Start with the [C and C++ SDK guide](sdk/README.md#the-smallest-game) or explore the [ten example cartridges](sdk/examples). Try [Flight](sdk/examples/flight) for independent controls and rendering, [Spin](sdk/examples/spin) for a first triangle, [Tone](sdk/examples/tone) for audio, [Orbit](sdk/examples/orbit) for 3D sound on headphones or [Stress](sdk/examples/stress) for a scene with 250 spinning cubes, shadows and multithreaded processing.
 
 A version 3 `.zcart` contains one WASM32 program, its assets and any shaders. The packer writes checked Zstd frames for the directory and every file. Zeus checks the entire cartridge before running the game, including files only accessed through `fetchRange`. Every game shader must match a declared SPIR-V 1.6 file byte for byte. The packer and sandboxed worker use the Khronos validator. SDL and wgpu retain their private shaders. See the [migration instructions](sdk/README.md#updating-an-existing-game) for older projects.
 
@@ -183,7 +185,7 @@ Native Pi builds automatically select Cortex-A76. For a Pi 5 cross-build on x64 
 
 The pinned nightly rebuilds the Rust standard library with the target CPU and optimization flags. [The build script](tools/build.py) uses one codegen unit, fat LTO, symbol stripping and panic unwinding. It checks direct imports, the embedded outline and the active player dependency tree. It enforces a **30,000,000-byte limit** on the Windows player.
 
-Run the workspace tests with Cargo. To build and play all nine examples, install the [SDK prerequisites](sdk/README.md#what-you-need) and run the example check in a POSIX shell such as Git Bash on Windows.
+Run the workspace tests with Cargo. To build and play all ten examples, install the [SDK prerequisites](sdk/README.md#what-you-need) and run the example check in a POSIX shell such as Git Bash on Windows.
 
 ```sh
 cargo test --locked --profile checks --workspace --features zeus-cart/tool

@@ -81,7 +81,7 @@ def exercise(player, carts, root):
             if not window:
                 check(r["frames"] > 0 and r["elapsed_ms"] >= r["play_ms"], log)
                 if "--fixed-step" in flags:
-                    check(r["fixed_step_ms"] == 16.666667, log)
+                    check(r["fixed_step_ms"] == float(flags[flags.index("--fixed-step") + 1]), log)
         return r, log
 
     for game in ("hello", "save", "input", "compress", "tone", "orbit", "spin", "texture", "stress"):
@@ -107,7 +107,7 @@ def exercise(player, carts, root):
         if game in ("tone", "orbit", "stress"):
             check(r["audio_frames"] > 0 and 0 < r["audio_peak"] <= 1, log)
         if game == "input":
-            check("effect: pad 0" in log and "pointerdown touch" in log, log)
+            check("effect: pad 0" in log and "pointerdown touch" in log and "pointerdown pen" in log, log)
         if game == "compress":
             check("compression: all well" in log, log)
         if game == "save":
@@ -119,6 +119,38 @@ def exercise(player, carts, root):
         if game == "hello":
             check("frame 1 at 0.0 ms" in log and r["end_reason"] == "game_exit", log)
         print(f"{game} passed", flush=True)
+
+    # Replay the same half-second deflection. The physics consumes 121
+    # ticks by t=1s, even when a single rank draws only every fourth tick.
+    images = set()
+    for fps in (30, 60, 120):
+        r, log = run("flight", "--ranks", "1", "--frames", str(fps + 1),
+                     "--input", f"0:right,{fps // 2}:", "--fixed-step", str(1000 / fps))
+        check(r["input_ticks"] == 121 and r["presented"] == fps + 1, log)
+        check(r["image_sha256"] and r["image_sha256"] != r["first_image_sha256"], log)
+        images.add(r["image_sha256"])
+    check(len(images) == 1, "Flight control integration depends on frame rate")
+    r, log = run("flight", "--ranks", "4", "--fixed-step", "16.666667")
+    check(r["presented"] == 20 and ("rendering on rank 1" in log or "rank 0 of 1" in log), log)
+    ordinary = root / "ordinary.zcart"
+    meta = json.loads(read_cart(carts / "flight.zcart")["manifest.json"])
+    del meta["turbo"]
+    variant(carts / "flight.zcart", ordinary, {"manifest.json": json.dumps(meta).encode()})
+    r, log = run(ordinary, "--frames", "31", "--input", "0:right,15:", "--fixed-step", str(1000 / 30))
+    check(r["input_ticks"] == 121 and r["image_sha256"] in images, log)
+    check(r["startup"]["ranks"] == 1, log)
+    budget = r["startup"]["ram_budget_bytes"]
+    print("Flight passed at 30, 60 and 120 FPS and as an ordinary cart", flush=True)
+
+    r, log = run("turbo", "--ranks", "4", "--test-input", "--fixed-step", "16.666667", "--timeout", "10")
+    ranks = r["startup"]["ranks"]
+    check(budget == r["startup"]["ram_budget_bytes"] and budget > 0, log)
+    check(1 <= ranks <= 4 and f"rank {ranks-1} paced independently" in log, log)
+    for i in range(ranks):
+        check(f"pagehide rank {i} keys 3 touch 1 pen 1" in log, log)
+    r, log = run("turbo", "--ranks", "4", "--test-input", "--seconds", "0.6", "--timeout", "10")
+    check(f"audio ended on rank {min(1, ranks - 1)}" in log and r["audio_frames"] > 0, log)
+    print(f"Turbo passed on {ranks} rank(s)", flush=True)
 
     cart = carts / "console.zcart"
     recorded = root / "pipelines.bin"
@@ -183,6 +215,9 @@ def exercise(player, carts, root):
     check(r["guest_exit_status"] == 7, log)
     r, log = run(cart, "--seconds", "0.4", window=True, data="window-timed")
     check(r["elapsed_ms"] >= 400 and r["end_reason"] == "seconds", log)
+    # A cart with no pictures still has a 120 Hz clock. Count late slots
+    # explicitly so a busy test host need not have a real-time scheduler.
+    check(r["input_ticks"] > 0 and r["input_ticks"] + r["input_missed"] >= 48, log)
     variant(cart, other, {"mode": b"h"})
     run(other, "--seconds", "0.4", failure="shutdown timed out")
     library = root / "local" / "library.json.zst"

@@ -15,7 +15,11 @@ case $(uname -m) in
     *) arch=x86_64 ;;
 esac
 : "${WASI_SDK:=$HOME/opt/wasi-sdk-35.0-$arch-$host}"
-: "${ZEUS_MAX_MEMORY:=2147483648}"
+if [ "${ZEUS_TURBO:-0}" = 1 ]; then
+    ZEUS_MAX_MEMORY=4294967296
+    set -- -DZEUS_TURBO=1 "$@"
+fi
+: "${ZEUS_MAX_MEMORY:=4294967296}"
 [ "${ZEUS_TARGET:-wasm32}" = wasm32 ] || { echo "Zeus 2 requires wasm32" >&2; exit 1; }
 # (The include folder is given on its own, quoted: a path may have spaces.)
 flags="--target=wasm32-wasip1-threads -Os -pthread -msimd128 -mbulk-memory"

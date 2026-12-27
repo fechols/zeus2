@@ -38,6 +38,7 @@ imports!(p;
     ("web", "file_mkdir") => [p,p], [I32];
     ("web", "file_list") => [p,p,p,p], [I64];
     ("web", "gamepads") => [p,p], [p];
+    ("web", "input_tick") => [p,I32], [I32];
     ("web", "event") => [p], [I32];
     ("web", "effect") => [I32,I32,F64,F64,F64,F64], [];
     ("web", "pointer_lock") => [I32], [];
@@ -46,6 +47,10 @@ imports!(p;
     ("web", "sensor_read") => [I32,p], [I32];
     ("web", "wgpu") => [I32,p,I32], [I64];
     ("web", "audio") => [I32,p,I32], [I64];
+    ("zeus", "rank") => [], [I32];
+    ("zeus", "ranks") => [], [I32];
+    ("zeus", "frame_rank") => [I32], [I32];
+    ("zeus", "turbo") => [I32,I32,I32,p,I32,p], [I32];
     ("zeus", "wait") => [p,I32,I64], [I32];
     ("zeus", "wake") => [p,I32], [I32];
     ("zeus", "cpu_free") => [], [];
@@ -120,7 +125,7 @@ pub(super) fn contract(types: TypesRef<'_>, memory: MemoryType) -> Result<bool> 
             ensure!(
                 !matches!(
                     name,
-                    "main" | "__web_frame" | "_initialize" | "wasi_thread_start"
+                    "main" | "__web_frame" | "_initialize" | "__web_active" | "wasi_thread_start"
                 ),
                 "expected a function for export {name}"
             );
@@ -133,6 +138,7 @@ pub(super) fn contract(types: TypesRef<'_>, memory: MemoryType) -> Result<bool> 
                 (ty.params().is_empty() || ty.params() == [I32, p])
                     && (ty.results().is_empty() || ty.results() == [I32])
             }
+            "__web_active" => matches_type(ty, &[], &[I32]),
             "_initialize" => matches_type(ty, &[], &[]),
             "__web_frame" => matches_type(ty, &[F64], &[]),
             "wasi_thread_start" => {

@@ -3,6 +3,10 @@
 //! It owns no window, device or path: frames, samples and save requests go
 //! to the broker over the pipes it was started with.
 mod compression;
+mod cores;
+mod input;
+mod ranks;
+mod turbo;
 pub mod fonts;
 pub mod ipc;
 mod web;
@@ -29,28 +33,20 @@ pub fn open(file: &File) -> Result<Game> {
     Ok(Arc::new(cart))
 }
 
-/// What the broker last said of the player's devices.
-#[derive(Default)]
-struct Input {
-    gamepads: Vec<u8>,
-    sensors: Vec<u8>,
-    events: VecDeque<u8>,
-    hidden: bool,
-}
-
 /// What every CPU of the cartridge shares.
 pub(crate) struct Shared {
     game: Game,
     launch: Launch,
     start: Instant,
     broker: Mutex<(Box<dyn Write + Send>, Box<dyn Read + Send>)>,
-    input: Mutex<Input>,
+    input: input::Feed,
+    team: Option<ranks::Team>,
     effects: Mutex<Vec<Effect>>,
     pointer_lock: AtomicBool,
     /// The on-screen keyboard is asked for: odd, and new with each asking.
     keyboard: std::sync::atomic::AtomicU32,
     /// The sensors started: a bit for each `SensorType`.
-    sensors: std::sync::atomic::AtomicU8,
+    sensors: Vec<std::sync::atomic::AtomicU8>,
     /// The last texture a fetch had transcoded, by its URL.
     fetched: Mutex<(String, Vec<u8>)>,
     /// The compressed formats the GPU reads (`zeus_gpu::Engine::compression`).
@@ -67,7 +63,22 @@ pub(crate) struct Shared {
     /// Those of them that have not ended.
     live: AtomicI32,
 }
-pub(crate) type Cpu = Arc<Shared>;
+pub(crate) struct Cpu {
+    shared: Arc<Shared>,
+    rank: usize,
+    helper: bool,
+    /// A successful AudioWorklet creation permits its SDK pthread.
+    worklet: u64,
+}
+impl Cpu {
+    fn new(shared: &Arc<Shared>, rank: usize) -> Self {
+        Self { shared: shared.clone(), rank, helper: false, worklet: 0 }
+    }
+}
+impl std::ops::Deref for Cpu {
+    type Target = Arc<Shared>;
+    fn deref(&self) -> &Self::Target { &self.shared }
+}
 pub(crate) type Call<'a> = Caller<'a, Cpu>;
 
 /// The game asked to end (`close()`, `exit()`): not an error.
@@ -149,6 +160,20 @@ impl Drop for Ended<'_> {
     }
 }
 impl Shared {
+    fn wanted_sensors(&self) -> u8 {
+        self.sensors.iter().fold(0, |mask, value| mask | value.load(Relaxed))
+    }
+    fn finish(&self) {
+        self.done.store(true, Release);
+        self.input.close();
+        if let Some(t) = &self.team { t.wake() }
+    }
+    fn fail(&self, reason: String) {
+        self.fault.lock().unwrap().get_or_insert(reason);
+        self.finish();
+        if let Some(t) = &self.team { t.cancel.cancel() }
+    }
+
     // Report the actual guest code separately from the worker's exit code
     // and from the game's own (untrusted, bounded) log messages.
     fn report_exit(&self, code: u32) {
@@ -162,8 +187,9 @@ impl Shared {
 
     /// Another CPU: `wasi_thread_start` in an instance of its own on the
     /// same memory. Answers the thread's number, or a negative errno.
-    pub(crate) fn spawn(self: &Arc<Self>, memory: &SharedMemory, arg: u64) -> i32 {
+    pub(crate) fn spawn(self: &Arc<Self>, memory: &SharedMemory, arg: u64, rank: usize, worklet: u64) -> i32 {
         const EAGAIN: i32 = 6;
+        if self.team.is_some() && worklet == 0 { return -EAGAIN }
         // Sixty-four at once; a thread that has ended makes room for another.
         // (A thread's number is not used again, and has 29 bits.)
         if self.live.fetch_add(1, AcqRel) >= 64 {
@@ -184,13 +210,12 @@ impl Shared {
                 let shared = &shared;
                 let _ended = Ended(shared);
                 let result = linker
-                    .instantiate_with_memory(module, shared.clone(), None, None, Some(&memory))
+                    .instantiate_with_memory(module, Cpu { helper: true, worklet, ..Cpu::new(shared, rank) }, None, None, Some(&memory))
                     .and_then(|mut i| i.call::<_, ()>("wasi_thread_start", (tid, arg as u32)));
                 if let Err(e) = result
                     && !e.is::<Closed>()
                 {
-                    shared.fault.lock().unwrap().get_or_insert(format!("cpu {tid}: {e:#}"));
-                    shared.done.store(true, Release);
+                    shared.fail(format!("cpu {tid}: {e:#}"));
                 }
             });
         if made.is_ok() {
@@ -239,6 +264,7 @@ pub fn play(
     mut tx: impl Write + Send + 'static,
     rx: impl Read + Send + 'static,
     launch: Launch,
+    devices: (File, File),
 ) -> Result<()> {
     // How far along this is, for the console's loading screen: the three
     // things made here, each by what it is expected to take. It is told
@@ -262,7 +288,12 @@ pub fn play(
         stage = Instant::now();
         us
     };
-    let (config, room) = compiler(launch.available_bytes.min(launch.memory_bytes), program.len() as u64)?;
+    let (mut config, room) = compiler(launch.available_bytes.min(launch.memory_bytes), program.len() as u64)?;
+    let pins = if game.manifest.turbo {
+        config.sparse = true;
+        config.interruptible = true;
+        cores::game(launch.ranks as usize)?
+    } else { Vec::new() };
     let engine = zap::Engine::new(config)?;
     let mut fits = true;
     let compiled = engine.compile_with_progress(&program, |s| {
@@ -300,10 +331,17 @@ pub fn play(
 
     let pipelines_us = lap();
     let mut linker = link(&module)?;
-    if game.memory.imported {
+    let team = if game.manifest.turbo {
+        let bus = turbo::Bus::within(pins.len(), game.memory.initial, budget.clone())
+            .map_err(anyhow::Error::msg)?;
+        let team = ranks::Team::new(bus);
+        linker.cancellation(team.cancel.clone());
+        Some(team)
+    } else { None };
+    if team.is_none() && game.memory.imported {
         let ty = module.memory_type().context("missing memory import")?;
         linker.memory(SharedMemory::within_budget(ty, launch.memory_bytes, Some(budget))?);
-    } else {
+    } else if team.is_none() {
         linker.limit_defined_memory(launch.memory_bytes, budget);
     }
     let shared = Arc::new(Shared {
@@ -311,11 +349,12 @@ pub fn play(
         launch,
         start: Instant::now(),
         broker: Mutex::new((Box::new(tx), Box::new(rx))),
-        input: Default::default(),
+        input: input::Feed::new(pins.len().max(1)),
+        team,
         effects: Default::default(),
         pointer_lock: Default::default(),
         keyboard: Default::default(),
-        sensors: Default::default(),
+        sensors: (0..pins.len().max(1)).map(|_| Default::default()).collect(),
         fetched: Default::default(),
         compression: gpu.compression(),
         streams: Default::default(),
@@ -329,66 +368,56 @@ pub fn play(
     });
     let _ = shared.program.set((module.clone(), linker));
     let linker = &shared.program.get().unwrap().1;
-    let mut cpu = linker.instantiate(&module, shared.clone())?;
+    input::Feed::start(&shared, devices.0, devices.1)?;
 
     let ended = |r: Result<()>| match r {
         Err(e) if e.is::<Closed>() => Ok(()),
         r => r,
     };
-    ended(run(&mut cpu, &module, "_initialize").and_then(|()| run(&mut cpu, &module, "main")))?;
+    // A regular cart can wait for input in main or a constructor. Start
+    // its clock first. Old cartridges retain the original startup timing.
+    let early = shared.team.is_none() && module.imports().any(|(ns, name, _)| (ns, name) == ("web", "input_tick"));
+    let ranks = pins.len().max(1);
+    let mut ready = || -> Result<()> {
+        let startup = ipc::Startup {
+            ranks, ram_budget_bytes: shared.launch.memory_bytes,
+            compile_us, device_us, shaders_us, pipelines_us, init_us: lap(),
+        };
+        Output { ready: Some(startup), ..Default::default() }.send(&mut pictures)
+    };
+    let mut cpu = if shared.team.is_some() {
+        ranks::Team::launch(&shared, pins)?;
+        None
+    } else {
+        let mut cpu = linker.instantiate(&module, Cpu::new(&shared, 0))?;
+        if early { ready()? }
+        ended(run(&mut cpu, &module, "_initialize").and_then(|()| run(&mut cpu, &module, "main")))?;
+        if module.export_type("__web_frame").is_none() { shared.finish() }
+        Some(cpu)
+    };
     if let Some(fault) = shared.fault.lock().unwrap().take() {
         bail!(fault)
     }
-    if module.export_type("__web_frame").is_none() {
-        shared.done.store(true, Release);
-    }
-    let startup = ipc::Startup { compile_us, device_us, shaders_us, pipelines_us, init_us: lap() };
-    Output { ready: Some(startup), ..Default::default() }.send(&mut pictures)?;
+    if !early { ready()? }
     let mut driver = Some(driver);
     let record = shared.launch.record_pipelines;
     let (mut recorded, mut errors, mut elapsed) = (None, 0u64, 0.);
     loop {
         let frame: Frame = ipc::read(&mut frames, 1 << 20)?;
+        shared.input.before(&frame);
+        let tick = Instant::now();
+        if !frame.quit { elapsed = frame.elapsed }
+        if let Some(team) = &shared.team {
+            team.dispatch(&shared, elapsed, frame.quit);
+        } else if let Some(cpu) = cpu.as_mut() && module.export_type("__web_frame").is_some()
+            && (frame.quit || !shared.done.load(Acquire))
         {
-            // Being paused and being closed are events of the game's too.
-            let mut input = shared.input.lock().unwrap();
-            let event = |ty: u32| {
-                let mut record = [0; ipc::EVENT_BYTES];
-                record[..4].copy_from_slice(&ty.to_le_bytes());
-                record
-            };
-            if frame.quit {
-                // A call to windowClose can interrupt dispatch of the previous frame.
-                input.events.clear();
-            }
-            if (frame.hidden || frame.quit) != input.hidden {
-                input.events.extend(event(ipc::VISIBILITYCHANGE))
-            }
-            if frame.quit {
-                input.events.extend(event(ipc::PAGEHIDE))
-            }
-            input.hidden = frame.hidden || frame.quit;
-            if !frame.quit {
-                input.gamepads = frame.gamepads;
-                input.events.extend(frame.events);
-            }
+            let result = ended(cpu.call::<_, ()>("__web_frame", elapsed));
+            if frame.quit { result.context("closing the game")? } else { result? }
         }
         if frame.quit {
-            // Deliver pagehide for both a player quit and the game's own close.
-            // A main-only program has no frame callback to save in.
-            if module.export_type("__web_frame").is_some() {
-                ended(cpu.call::<_, ()>("__web_frame", elapsed)).context("closing the game")?;
-            }
-            if let Some(fault) = shared.fault.lock().unwrap().take() {
-                bail!(fault)
-            }
+            if let Some(fault) = shared.fault.lock().unwrap().take() { bail!(fault) }
             break;
-        }
-        elapsed = frame.elapsed;
-        shared.input.lock().unwrap().sensors = frame.sensors;
-        let tick = Instant::now();
-        if !shared.done.load(Acquire) {
-            ended(cpu.call::<_, ()>("__web_frame", frame.elapsed))?;
         }
         let render_us = tick.elapsed().as_micros() as u64;
         let mut gpu = shared.gpu.lock().unwrap();
@@ -427,7 +456,7 @@ pub fn play(
                 n if n & 1 != 0 => n,
                 _ => 0,
             },
-            sensors: shared.sensors.load(Relaxed),
+            sensors: shared.wanted_sensors(),
             width,
             height,
             render_us,
@@ -435,8 +464,8 @@ pub fn play(
             rgba,
             pictures: opened,
             picture,
-            audio: shared.audio.take_audio(),
-            effects: std::mem::take(&mut shared.effects.lock().unwrap()),
+            audio: if shared.launch.live { Vec::new() } else { shared.audio.take_audio() },
+            effects: if shared.launch.live { Vec::new() } else { std::mem::take(&mut shared.effects.lock().unwrap()) },
             done,
         }
         .send(&mut pictures)?;

@@ -8,13 +8,13 @@ use std::cell::{Cell, RefCell};
 
 /// A megabyte near the end of guest memory, and where the
 /// next structure put in it goes.
-struct Ram(RefCell<Vec<u8>>, Cell<u64>);
+struct Ram(RefCell<Vec<u8>>, Cell<u64>, usize);
 const BASE: u64 = 0xffe0_0000;
 const END: u64 = BASE + (1 << 20);
 
 impl Ram {
     fn new() -> Ram {
-        Ram(RefCell::new(vec![0; 1 << 20]), Cell::new(BASE))
+        Ram(RefCell::new(vec![0; 1 << 20]), Cell::new(BASE), 0)
     }
 
     fn range(&self, addr: u64, len: usize) -> Option<std::ops::Range<usize>> {
@@ -41,6 +41,7 @@ impl Ram {
 }
 
 impl Memory for Ram {
+    fn owner(&self) -> usize { self.2 }
     fn read(&self, addr: u64, len: usize) -> Option<Vec<u8>> {
         Some(self.0.borrow()[self.range(addr, len)?].to_vec())
     }
@@ -716,4 +717,17 @@ fn a_cartridge_holds_no_more_of_the_gpus_memory_than_its_budget() {
     let unusable = ram.put(abi::BufferDescriptor { usage: flags::buffer_usage::MAP_READ | flags::buffer_usage::MAP_WRITE, size: 64, ..Default::default() });
     e.call(&ram, call::DEVICE_CREATE_BUFFER, &[device, unusable]);
     assert_eq!((e.vram_held(), e.refusals().len()), (512 << 10, 0));
+}
+
+#[test]
+fn work_completion_goes_to_the_requesting_rank_on_a_shared_queue() {
+    let first = Ram::new();
+    let Some((mut e, _, device)) = engine(&first) else { return };
+    let mut second = Ram::new();
+    second.2 = 63;
+    let future = e.call(&second, spec::WORK_DONE, &[device]);
+    assert_ne!(future, 0);
+    assert_eq!(e.call(&first, spec::EVENTS, &[BASE, 1, 1]), 0);
+    assert_eq!(e.call(&second, spec::EVENTS, &[BASE, 1, 1]), 1);
+    assert_eq!(second.read(BASE, 8).unwrap(), future.to_le_bytes());
 }

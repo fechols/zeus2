@@ -299,7 +299,7 @@ impl Calls for Engine {
                 }
                 let index = self.devices.len();
                 let handle = self.insert(Object::Device(index));
-                self.devices.push(DeviceState { handle, scopes: Vec::new() });
+                self.devices.push(DeviceState { owner: g.0.owner(), handle, scopes: Vec::new() });
                 Ok(handle)
             }
             call::DEVICE_GET_QUEUE => {
@@ -372,7 +372,7 @@ impl Calls for Engine {
                     abi::flags::map_mode::WRITE => wgpu::MapMode::Write,
                     other => return Err(format!("{other:#x} is not a map mode")),
                 };
-                let future = self.future();
+                let future = self.future(g.0.owner());
                 let events = self.events.clone();
                 let done = move |status: u32, message: String| {
                     events.lock().unwrap().push_back(Event { future, kind: spec::EVENT_MAPPED, status, device: 0, error: 0, message });
@@ -460,7 +460,7 @@ impl Calls for Engine {
             }
             spec::WORK_DONE => {
                 self.device(a(0)?)?;
-                let future = self.future();
+                let future = self.future(g.0.owner());
                 let (events, waiting) = (self.events.clone(), self.waiting.clone());
                 waiting.fetch_add(1, Ordering::SeqCst);
                 self.queue.on_submitted_work_done(move || {

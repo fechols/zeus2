@@ -26,6 +26,8 @@ pub struct Manifest {
     pub id: String,
     /// The one WebAssembly module. Threads and worklets are further instances of it.
     pub entry: String,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub turbo: bool,
     /// Every SPIR-V 1.6 module in the cart. All are built before play.
     #[serde(default)]
     pub shaders: Vec<String>,
@@ -170,6 +172,10 @@ impl<B: AsRef<[u8]>> Cart<B> {
         );
         ensure!(m.entry.ends_with(".wasm"), "expected a .wasm entry");
         let memory = program(&get(&m.entry)?).with_context(|| format!("invalid program {}", m.entry))?;
+        if m.turbo {
+            ensure!(memory.imported && memory.shared && memory.maximum == MAX_PAGES,
+                "Turbo requires shared env.memory with a 4 GiB maximum (build with ZEUS_TURBO=1)");
+        }
         for name in &m.shaders {
             shader::header(&get(name)?).with_context(|| format!("invalid SPIR-V shader {name}"))?;
         }
@@ -348,6 +354,13 @@ mod tests {
         manifest("");
         pack(&src, &dest).unwrap();
         assert_eq!(validate(&dest).unwrap().id, "test");
+        assert!(!validate(&dest).unwrap().turbo);
+        std::fs::write(&file, std::fs::read_to_string(&file).unwrap().replace(r#""version":3"#, r#""version":3,"turbo":true"#)).unwrap();
+        assert!(format!("{:#}", pack(&src, &dest).unwrap_err()).contains("Turbo requires"));
+        std::fs::write(src.join("main.wasm"), wasm(r#"(import "env" "memory" (memory 1 65536 shared))(func (export "main"))"#)).unwrap();
+        pack(&src, &dest).unwrap();
+        assert!(validate(&dest).unwrap().turbo);
+        manifest("");
         // Code the manifest does not name is refused.
         std::fs::write(src.join("helper.wasm"), wasm("(memory i64 1)")).unwrap();
         assert!(pack(&src, &dest).is_err());

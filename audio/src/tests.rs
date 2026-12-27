@@ -4,12 +4,12 @@ use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 /// A cartridge's memory: 1 MiB from address 0x10000.
-struct Mem(Mutex<Vec<u8>>);
+struct Mem(Mutex<Vec<u8>>, usize);
 const BASE: u64 = 0x10000;
 
 impl Mem {
     fn new() -> Mem {
-        Mem(Mutex::new(vec![0; 1 << 20]))
+        Mem(Mutex::new(vec![0; 1 << 20]), 0)
     }
     fn range(&self, addr: u64, len: usize) -> Option<std::ops::Range<usize>> {
         let start = usize::try_from(addr.checked_sub(BASE)?).ok()?;
@@ -24,6 +24,7 @@ impl Mem {
 }
 
 impl Memory for Mem {
+    fn owner(&self) -> usize { self.1 }
     fn read(&self, addr: u64, len: usize) -> Option<Vec<u8>> {
         Some(self.0.lock().unwrap()[self.range(addr, len)?].to_vec())
     }
@@ -691,4 +692,18 @@ fn how_long_many_3d_sources_take() {
             1e6 / (hrtf - none).max(1.0)
         );
     }
+}
+
+#[test]
+fn onended_callbacks_keep_the_address_space_of_the_listener() {
+    let e = Engine::new().unwrap();
+    let first = Mem::new();
+    let mut second = Mem::new();
+    second.1 = 1;
+    e.shared.events.lock().unwrap().extend([(1, [9, 1]), (0, [9, 2]), (1, [9, 3])]);
+    for (mem, value) in [(&first, 2u64), (&second, 1), (&second, 3)] {
+        assert_eq!(e.call(mem, F::Events as u32, &[BASE, 1]), 1);
+        assert_eq!(mem.read(BASE + 8, 8).unwrap(), value.to_le_bytes());
+    }
+    assert_eq!(e.call(&second, F::Events as u32, &[BASE, 1]), 0);
 }

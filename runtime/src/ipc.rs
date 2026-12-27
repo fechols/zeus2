@@ -5,6 +5,10 @@ use std::io::{Read, Write};
 #[derive(Serialize, Deserialize)]
 pub struct Launch {
     pub locale: String,
+    /// Live audio travels independently of frame output.
+    pub live: bool,
+    /// Optional developer cap. Physical placement still determines the maximum.
+    pub ranks: u8,
     pub width: u32,
     pub height: u32,
     /// The most linear memory the cart may grow to.
@@ -32,6 +36,20 @@ pub struct Picture {
 }
 #[derive(Serialize, Deserialize)]
 pub struct Frame {
+    pub elapsed: f64,
+    pub quit: bool,
+    /// Finish ingesting this tick before dispatch (important for scripted input).
+    pub sequence: u64,
+}
+
+pub const INPUT_HZ: u64 = 120;
+pub const GAMEPAD_BYTES: usize = 384;
+pub const MAX_EVENTS: usize = 512;
+/// Independent of display cadence. Time in milliseconds since play began.
+#[derive(Serialize, Deserialize, Default, Clone)]
+pub struct InputTick {
+    pub sequence: u64,
+    pub timestamp: f64,
     pub hidden: bool,
     /// Four `Gamepad` records, as `web.h` lays them out.
     #[serde(with = "serde_bytes")]
@@ -43,8 +61,14 @@ pub struct Frame {
     /// started (`Output::sensors`); one with no timestamp is no reading.
     #[serde(with = "serde_bytes")]
     pub sensors: Vec<u8>,
-    pub elapsed: f64,
-    pub quit: bool,
+}
+
+#[derive(Serialize, Deserialize)]
+pub struct DeviceOutput {
+    #[serde(with = "serde_bytes")]
+    pub audio: Vec<u8>,
+    pub sensors: u8,
+    pub effects: Vec<Effect>,
 }
 /// `sizeof(Event)` in `web.h`.
 pub const EVENT_BYTES: usize = 64;
@@ -59,6 +83,9 @@ pub const SENSORS: usize = 2;
 /// Sent once after the guest's initialization, before any frame request.
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, Default)]
 pub struct Startup {
+    /// Active capacity at launch, before any rank returns from main.
+    pub ranks: usize,
+    pub ram_budget_bytes: u64,
     pub compile_us: u64,
     pub device_us: u64,
     pub shaders_us: u64,

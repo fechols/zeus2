@@ -1,5 +1,36 @@
 # Zeus 2 release measurements
 
+## Turbo and 120 Hz input, December 26, 2026
+
+Both Windows x86-64-v3 players used `python tools/build.py --out ...`, Rust and native `-Os`, and UPX 5.3.1 with the same settings. The change includes physical core selection, rank scheduling, messaging, device routing, the independent input and audio pipes and the SDL presentation changes.
+
+| Windows player | Linked bytes | Packed bytes |
+| --- | ---: | ---: |
+| Base `2452fac` | 14,030,848 | 5,335,552 |
+| With Turbo and 120 Hz input | 14,160,384 | 5,382,144 |
+| Increase | 129,536 (0.92%) | 46,592 (0.87%) |
+
+The corresponding Linux player was 12,253,480 bytes linked and 5,042,864 packed. The Pi 5 cross-build was 11,372,520 bytes linked and 4,805,208 packed.
+
+### Sampling during live play
+
+[Flight](sdk/examples/flight) ran in a 1280 × 720 window on Windows with an RTX 5080 at 119.99 Hz and on a 2 GB Raspberry Pi 5 with V3D at 59.96 Hz. Rank 0 integrated controls and rank 1 drew the instrument. Each row is one timed release run with shared Vulkan pictures. Input counts cover the full play interval, starting at time zero. The FPS measurement omits the first two seconds of pictures.
+
+| Host | FPS cap | Presented FPS | Play seconds | Input samples | Missed ticks | 95th percentile sample interval |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Windows | 60 | 58.85 | 8.003 | 961 | 0 | 8.609 ms |
+| Windows | 30 | 29.34 | 6.002 | 721 | 0 | 8.677 ms |
+| Pi 5 | 60 | 59.79 | 8.021 | 962 | 0 | 8.627 ms |
+| Pi 5 | 30 | 29.83 | 6.003 | 721 | 0 | 8.351 ms |
+
+These measurements describe console sampling. Each physical device has its own report rate. Host stalls can cause late or missing samples. The first Pi runs of Flight repeated pictures when an image was almost ready and there was no older image to present. The final build allows up to 0.5 ms for that fence on the worker, while the input pipe keeps running.
+
+[The player tests](tools/check-player.py) also replayed a half-second control deflection through one second of simulation. The final image hashes matched at 30, 60 and 120 FPS on a single Turbo rank and at 30 FPS in an ordinary cart. The four-rank test held one rank across several animation turns and checked independent input events, a shared audio context, a worklet, message passing and shutdown.
+
+### Shared RAM budget
+
+A Windows Turbo rank grew to 65,536 WASM pages and successfully wrote and read byte `0xffffffff`. On the Pi, ordinary and four-rank carts reported the same 1,686,123,312-byte budget. Three ranks grew to 448 MiB each and the fourth growth failed. An ordinary cart's request for 4 GiB failed too. These probes grew logical memory and touched the last byte of each successful allocation. They did not fill physical RAM.
+
 ## Release review, December 26, 2026
 
 The [release review](RELEASE_REVIEW.md) lists the fixes and remaining hardware checks. The baseline is `ad8f308`. The candidate at `1429f1e` includes the changes through `803e329` as well as the review fixes. Both players were built with `-Os` and packed with the same UPX 5.3.1 settings described below. Each unpacked copy matched its original byte for byte.
