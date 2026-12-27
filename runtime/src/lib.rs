@@ -50,6 +50,9 @@ pub(crate) struct Shared {
     keyboard: std::sync::atomic::AtomicU32,
     /// The sensors started: a bit for each `SensorType`.
     sensors: Vec<std::sync::atomic::AtomicU8>,
+    /// The ranks whose startup is over: every thread of one may then ask
+    /// for rumble or the pointer.
+    running: Vec<AtomicBool>,
     jobs: jobs::Jobs,
     stream_id: std::sync::atomic::AtomicU32,
     compression: u32,
@@ -73,11 +76,10 @@ pub(crate) struct Cpu {
     /// A successful AudioWorklet creation permits its SDK pthread.
     worklet: u64,
     media_started: bool,
-    running: bool,
 }
 impl Cpu {
     fn new(shared: &Arc<Shared>, rank: usize) -> Self {
-        Self { shared: shared.clone(), rank, helper: false, worklet: 0, media_started: false, running: false }
+        Self { shared: shared.clone(), rank, helper: false, worklet: 0, media_started: false }
     }
 }
 impl std::ops::Deref for Cpu {
@@ -170,7 +172,8 @@ fn startup(cpu: &mut Instance<Cpu>, module: &Module) -> Result<()> {
         }
         ensure!(state == 0, "game startup failed");
     }
-    cpu.data_mut().running = true;
+    let cpu = cpu.data();
+    cpu.running[cpu.rank].store(true, Release);
     Ok(())
 }
 
@@ -410,6 +413,7 @@ pub fn play(
         pointer_lock: Default::default(),
         keyboard: Default::default(),
         sensors: (0..pins.len().max(1)).map(|_| Default::default()).collect(),
+        running: (0..pins.len().max(1)).map(|_| Default::default()).collect(),
         jobs: jobs::Jobs::new(budget)?,
         stream_id: std::sync::atomic::AtomicU32::new(1),
         compression: gpu.compression(),

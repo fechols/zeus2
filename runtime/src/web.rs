@@ -164,8 +164,9 @@ fn effect(c: &mut Call<'_>, a: &[u64]) -> Result<u64> {
     if list.len() >= 32 {
         return Ok(0);
     }
-    let id = c.data.jobs.device(c.data.rank, c.data.running);
-    if c.data.running && id != 0 {
+    let running = c.data.running[c.data.rank].load(Relaxed);
+    let id = c.data.jobs.device(c.data.rank, running);
+    if running && id != 0 {
         list.push(ipc::Effect {
             id,
             index: a[0] as u32,
@@ -183,8 +184,9 @@ fn pointer_lock(c: &mut Call<'_>, a: &[u64]) -> Result<u64> {
     let mut lock = c.data.pointer_lock.lock().unwrap();
     c.data.jobs.acknowledge(lock.1, ipc::DeviceResult::Refused);
     let request = a[0] != 0;
-    let id = if request { c.data.jobs.device(c.data.rank, c.data.running) } else { 0 };
-    *lock = (request && c.data.running && id != 0, id);
+    let running = c.data.running[c.data.rank].load(Relaxed);
+    let id = if request { c.data.jobs.device(c.data.rank, running) } else { 0 };
+    *lock = (request && running && id != 0, id);
     Ok(id as u64)
 }
 /// `Sensor.start()` and `stop()`: (type, on).
