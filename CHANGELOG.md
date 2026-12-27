@@ -9,7 +9,7 @@
   - The console checks the manifest, bounds messages and tracks frame order. Only the console can authorize a preview to publish its saves.
   - The packer and runtime enforce the same import signatures. Zap uses a guarded compilation profile for games and checks function indices on indirect calls.
 - Rust listeners waiting for GPU device loss no longer delay shutdown. Final saves still run through the shared event loop.
-- Windowed gameplay requires a Vulkan FIFO swapchain. The menu remains available when the renderer falls back to software.
+- Windowed gameplay requires a Vulkan FIFO swapchain and requests triple buffering by default. Games can set `"buffering": "double"` in the manifest to request lower latency. The menu remains available when the renderer falls back to software.
 - AudioWorklet output stays on the audio timeline after a processor stall. The Pi has an extra 8 ms of playback reserve.
 - On ARM64, Zeus checks multi-byte stores before writing across the end of Wasm memory.
 - Rust joins C and C++ as a game language. The packaged SDK includes Cargo bindings, project creation and hot reload.

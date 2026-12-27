@@ -19,6 +19,27 @@ const MANIFEST: &str = "manifest.json";
 const CODE_LIMIT: usize = 1 << 30;
 const MAX_PAGES: u64 = 65536;
 
+/// Preferred buffering for the console's FIFO display swapchain.
+#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum Buffering {
+    #[default]
+    Triple,
+    Double,
+}
+impl Buffering {
+    fn is_triple(&self) -> bool {
+        *self == Self::Triple
+    }
+
+    // Serde also accepts {"double":null} for a unit variant. The manifest
+    // only takes the name.
+    fn from_name<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        use serde::de::IntoDeserializer;
+        Self::deserialize(String::deserialize(d)?.into_deserializer())
+    }
+}
+
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Manifest {
@@ -28,6 +49,8 @@ pub struct Manifest {
     pub entry: String,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub turbo: bool,
+    #[serde(default, deserialize_with = "Buffering::from_name", skip_serializing_if = "Buffering::is_triple")]
+    pub buffering: Buffering,
     /// Every SPIR-V 1.6 module in the cart. All are built before play.
     #[serde(default)]
     pub shaders: Vec<String>,
@@ -326,6 +349,17 @@ mod tests {
         assert!(adult.check().is_err());
     }
     #[test]
+    fn manifest_buffering_takes_only_a_name() {
+        let parse = |value: serde_json::Value| serde_json::from_value::<Manifest>(serde_json::json!({
+            "version": 3, "id": "game", "entry": "main.wasm", "title": "Game", "age": 0, "buffering": value
+        }));
+        assert_eq!(parse("triple".into()).unwrap().buffering, Buffering::Triple);
+        assert_eq!(parse("double".into()).unwrap().buffering, Buffering::Double);
+        for invalid in ["mailbox".into(), "Double".into(), 2.into(), serde_json::Value::Null, serde_json::json!({"double": null})] {
+            assert!(parse(invalid).is_err());
+        }
+    }
+    #[test]
     fn paths() {
         for s in [
             "../x",
@@ -374,8 +408,19 @@ mod tests {
         assert!(pack(&src, &dest).unwrap_err().to_string().contains("version 3"));
         manifest("");
         pack(&src, &dest).unwrap();
-        assert_eq!(validate(&dest).unwrap().id, "test");
-        assert!(!validate(&dest).unwrap().turbo);
+        let original = validate(&dest).unwrap();
+        assert_eq!(original.id, "test");
+        assert!(!original.turbo);
+        assert_eq!(original.buffering, Buffering::Triple);
+        let mut json = serde_json::to_value(original).unwrap();
+        assert!(json.get("buffering").is_none());
+        json["buffering"] = "double".into();
+        std::fs::write(&file, serde_json::to_vec(&json).unwrap()).unwrap();
+        pack(&src, &dest).unwrap();
+        let packed = validate(&dest).unwrap();
+        assert_eq!(packed.buffering, Buffering::Double);
+        assert_eq!(serde_json::to_value(packed).unwrap()["buffering"], "double");
+        manifest("");
         std::fs::write(&file, std::fs::read_to_string(&file).unwrap().replace(r#""version":3"#, r#""version":3,"turbo":true"#)).unwrap();
         assert!(format!("{:#}", pack(&src, &dest).unwrap_err()).contains("Turbo requires"));
         std::fs::write(src.join("main.wasm"), wasm(r#"(import "env" "memory" (memory 1 65536 shared))(func (export "main"))"#)).unwrap();

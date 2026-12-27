@@ -12,13 +12,49 @@ function(zeus_sdl_ready)
     endif()
     string(SUBSTRING "${code}" 0 ${start} before)
     string(SUBSTRING "${code}" ${end} -1 after)
-    string(REPLACE "uint32_t currentSwapchainImageIndex;" "bool pendingAcquisition; uint32_t currentSwapchainImageIndex;" before "${before}")
+    string(REPLACE "uint32_t currentSwapchainImageIndex;" "bool pendingAcquisition, doubleBuffered; uint32_t currentSwapchainImageIndex;" before "${before}")
     string(REPLACE "VULKAN_AcquireNextSwapchainImage(SDL_Renderer *renderer)"
         "VULKAN_AcquireNextSwapchainImage(SDL_Renderer *renderer, Uint64 timeout)" before "${before}")
     string(REPLACE "VULKAN_AcquireNextSwapchainImage(renderer);" "rendererData->pendingAcquisition = false; VULKAN_AcquireNextSwapchainImage(renderer, UINT64_MAX);" before "${before}")
     string(REPLACE "rendererData->swapchain, UINT64_MAX," "rendererData->swapchain, timeout," before "${before}")
     string(REPLACE "SET_ERROR_CODE(\"vkAcquireNextImageKHR()\", result);"
         "if (result != VK_TIMEOUT && result != VK_NOT_READY) { SET_ERROR_CODE(\"vkAcquireNextImageKHR()\", result); }" before "${before}")
+    # The renderer is zero-initialized, including for the first shelf frame.
+    # Request a total image count instead of adding queue depth to the minimum.
+    set(create "static VkResult VULKAN_CreateSwapChain(SDL_Renderer *renderer, int w, int h)")
+    set(old_count [=[    rendererData->swapchainDesiredImageCount = rendererData->surfaceCapabilities.minImageCount + SDL_VULKAN_FRAME_QUEUE_DEPTH;
+    if ((rendererData->swapchainDesiredImageCount > rendererData->surfaceCapabilities.maxImageCount) &&
+        (rendererData->surfaceCapabilities.maxImageCount > 0)) {
+        rendererData->swapchainDesiredImageCount = rendererData->surfaceCapabilities.maxImageCount;
+    }]=])
+    string(FIND "${before}" "${create}" create_at)
+    string(FIND "${before}" "${old_count}" count_at)
+    if(create_at LESS 0 OR count_at LESS create_at OR NOT before MATCHES "swapchainCreateInfo.minImageCount = rendererData->swapchainDesiredImageCount")
+        message(FATAL_ERROR "Review Vulkan swapchain image selection for this version of SDL")
+    endif()
+    set(image_count [=[
+Uint32 Zeus_SDLImageCount(bool doubleBuffered, Uint32 minimum, Uint32 maximum);
+Uint32 Zeus_SDLImageCount(bool doubleBuffered, Uint32 minimum, Uint32 maximum)
+{
+    Uint32 count = doubleBuffered ? 2 : 3;
+    if (count < minimum) return minimum;
+    return maximum && count > maximum ? maximum : count;
+}
+
+]=])
+    string(REPLACE "${create}" "${image_count}${create}" before "${before}")
+    string(REPLACE "${old_count}" [=[    rendererData->swapchainDesiredImageCount = Zeus_SDLImageCount(rendererData->doubleBuffered,
+        rendererData->surfaceCapabilities.minImageCount, rendererData->surfaceCapabilities.maxImageCount);]=] before "${before}")
+    # A command buffer fence can fire while presentation still waits on its
+    # semaphore. Reacquiring the same image makes that semaphore safe to reuse.
+    # Keep both submit paths and the matching present indexed by that image.
+    string(REGEX MATCHALL "renderingFinishedSemaphores\\[rendererData->currentCommandBufferIndex\\]" uses "${before}")
+    list(LENGTH uses use_count)
+    if(NOT use_count EQUAL 3)
+        message(FATAL_ERROR "Review Vulkan presentation semaphore reuse for this version of SDL")
+    endif()
+    string(REPLACE "renderingFinishedSemaphores[rendererData->currentCommandBufferIndex]"
+        "renderingFinishedSemaphores[rendererData->currentSwapchainImageIndex]" before "${before}")
     # The first swapchain can precede SDL_SetRenderVSync. Require FIFO at
     # creation, including every recreation after a resize or mode change.
     string(FIND "${before}" "    VkPresentModeKHR presentMode = VK_PRESENT_MODE_FIFO_KHR;" mode)
@@ -32,6 +68,31 @@ function(zeus_sdl_ready)
     set(poll [=[
         rendererData->pendingAcquisition = true;
     }
+    return true;
+}
+
+// Called between frames. SDL rebuilds the swapchain at the next draw,
+// just as it does after a resize.
+void Zeus_SDLSetDoubleBuffered(SDL_Renderer *renderer, bool enabled);
+void Zeus_SDLSetDoubleBuffered(SDL_Renderer *renderer, bool enabled)
+{
+    if (renderer->RenderPresent != VULKAN_RenderPresent) return;
+    VULKAN_RenderData *d = (VULKAN_RenderData *)renderer->internal;
+    if (d->doubleBuffered != enabled) {
+        d->doubleBuffered = enabled;
+        d->recreateSwapchain = true;
+    }
+}
+
+bool Zeus_SDLGetSwapchain(SDL_Renderer *renderer, bool *doubleBuffered, Uint32 *requested, Uint32 *actual);
+bool Zeus_SDLGetSwapchain(SDL_Renderer *renderer, bool *doubleBuffered, Uint32 *requested, Uint32 *actual)
+{
+    if (renderer->RenderPresent != VULKAN_RenderPresent) return false;
+    VULKAN_RenderData *d = (VULKAN_RenderData *)renderer->internal;
+    if (!d->swapchain) return false;
+    *doubleBuffered = d->doubleBuffered;
+    *requested = d->swapchainDesiredImageCount;
+    *actual = d->swapchainImageCount;
     return true;
 }
 

@@ -186,7 +186,7 @@ python tools/build.py --out target/release
 python tools/build.py --cart --out target/release
 ```
 
-If an incremental build cannot link `Zeus_SDLCapture`, `Zeus_SDLCollect` or `Zeus_SDLFinishCaptures`, rebuild the cached SDL library. For example, on Windows run `cargo clean -p sdl3-sys --target-dir target/dist-s --target x86_64-pc-windows-msvc --release` for the default release build or `cargo clean -p sdl3-sys --profile checks` for the tests, then repeat the build.
+If an incremental build cannot link a `Zeus_SDL` function, rebuild the cached SDL library. For example, on Windows run `cargo clean -p sdl3-sys --target-dir target/dist-s --target x86_64-pc-windows-msvc --release` for the default release build or `cargo clean -p sdl3-sys --profile checks` for the tests, then repeat the build.
 
 The first build produces the `zeus2` player. The second produces `zeus-cart`, the separate developer tool for packing and validating games. Both use **`-Os`** by default.
 
@@ -218,7 +218,9 @@ The video check requires FFmpeg. It remuxes the bundled example into IVF and ord
 
 By default the console allocates the shared pictures for each game and lends them to its worker. Use `--copy` to keep GPU acceleration while passing frames as pixel data. The windowed `--report` includes `shared_pictures` and `pictures_submitted`. See [Security](SECURITY.md#shared-pictures) for limits and driver assumptions.
 
-To test physical presentation, run `python tools/check-display.py target/release/zeus2 target/games/spin.zcart` after the example check. Append `.exe` to the player name on Windows. This opens three windows in succession and verifies ordered submissions, pause, resizing, PNG captures, copy mode and takeover from a live preview. Add `--require-shared` to require zero-copy presentation on every frame of the default run. Run `python tools/check-languages.py --packaged` to check the SDK beside the tools. Set `ZEUS_BIN` for a different installation.
+Both paths use a FIFO display swapchain with triple buffering by default. Games can [request double buffering](sdk/README.md#display-buffering) for lower latency. The Vulkan report includes `buffering`, `swapchain_min_images` and `swapchain_images` for the preference, requested minimum and actual image count.
+
+To test physical presentation, run `python tools/check-display.py target/release/zeus2 target/games/spin.zcart` after the example check. Append `.exe` to the player name on Windows. This opens six windows in succession and tests both buffering preferences, ordered submissions, pause, resizing, fullscreen transitions, PNG captures, copy mode and takeover from a live preview. Add `--require-shared` to require zero-copy presentation on every frame of the default transport. Run `python tools/check-languages.py --packaged` to check the SDK beside the tools. Set `ZEUS_BIN` for a different installation.
 
 [CI](.github/workflows/ci.yml) runs workspace tests and builds and packs all three game starters on Windows and Linux for every push. Linux additionally checks the generated Rust bindings, runs all three SDKs on software Vulkan and exercises audio decoding. It also packs the checks-profile player and isolation test, checks the player version, runs the sandboxed worker and checks the player and packer notices for missing licence texts.
 

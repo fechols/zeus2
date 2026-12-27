@@ -13,17 +13,23 @@ use sdl3::{
     mouse::MouseButton,
     pixels::PixelFormat,
 };
+use sdl3_sys::render::SDL_Renderer;
 use std::{
     collections::BTreeMap,
     path::{Path, PathBuf},
     time::{Duration, Instant},
 };
+use zeus_cart::Buffering;
 use zeus_runtime::ipc::{Frame, INPUT_HZ, InputTick};
 
 // See tools/sdl-ready.cmake. SDL's Vulkan renderer acquires the next
 // backbuffer in bounded waits so we can pump window events between waits.
 unsafe extern "C" {
-    fn Zeus_SDLReady(renderer: *mut sdl3_sys::render::SDL_Renderer, timeout_ns: u64) -> i32;
+    fn Zeus_SDLReady(renderer: *mut SDL_Renderer, timeout_ns: u64) -> i32;
+    fn Zeus_SDLSetDoubleBuffered(renderer: *mut SDL_Renderer, enabled: bool);
+    fn Zeus_SDLGetSwapchain(renderer: *mut SDL_Renderer, double: *mut bool, requested: *mut u32, actual: *mut u32) -> bool;
+    #[cfg(test)]
+    fn Zeus_SDLImageCount(double: bool, minimum: u32, maximum: u32) -> u32;
 }
 
 mod capture;
@@ -172,7 +178,7 @@ impl Stats {
         let [interval, render, readback, upload, present] = &self.series;
         self.intervals.sort_unstable();
         let p = crate::percentile;
-        serde_json::json!({
+        let mut report = serde_json::json!({
             "startup": self.startup, "ready_ms": self.ready_ms,
             "startup_ms": self.first.map_or(0, |d| self.ready_ms + d.as_millis()),
             "driver": self.driver, "fullscreen": fullscreen, "refresh_hz": hz,
@@ -192,7 +198,15 @@ impl Stats {
             "upload_p50_us": p(upload, 50), "upload_p95_us": p(upload, 95),
             "present_p50_us": p(present, 50), "present_p95_us": p(present, 95),
             "undeclared_pipelines": self.undeclared, "errors": self.errors, "audio_underruns": self.underruns,
-        })
+        });
+        let (mut double, mut requested, mut actual) = (false, 0, 0);
+        // SAFETY: on the renderer's thread, reading only the live swapchain's counts.
+        if unsafe { Zeus_SDLGetSwapchain(ui.canvas.raw(), &mut double, &mut requested, &mut actual) } {
+            report["buffering"] = serde_json::json!(if double { Buffering::Double } else { Buffering::Triple });
+            report["swapchain_min_images"] = requested.into();
+            report["swapchain_images"] = actual.into();
+        }
+        report
     }
 }
 /// How long Start is held for the menu.
@@ -1188,6 +1202,12 @@ pub fn run(cart: Option<PathBuf>, mut roots: Vec<PathBuf>, script: Option<String
         if !ui.locales.iter().any(|(id, _)| *id == settings.locale) {
             settings.locale = "en".into();
         }
+        // Only foreground play owns the display preference. The shelf keeps
+        // its default through previews, including Spectate, until takeover.
+        let double = player.as_ref().is_some_and(|p| p.session.manifest.buffering == Buffering::Double);
+        // SAFETY: back on the renderer's thread after acquisition and capture
+        // collection, before queueing any draws for this frame.
+        unsafe { Zeus_SDLSetDoubleBuffered(ui.canvas.raw(), double) };
         ui.begin(&c, settings.locale == "ja");
         let mut keys = Keys::default();
         let (mut quit, mut shot, mut toggled, mut snap, mut away) = (false, false, gesture, None, false);
@@ -1772,6 +1792,18 @@ pub fn run(cart: Option<PathBuf>, mut roots: Vec<PathBuf>, script: Option<String
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn fifo_swapchain_targets_respect_surface_limits() {
+        // SAFETY: pure calculation from the patched SDL renderer. A zero
+        // maximum means there is no upper limit.
+        let images = |double, min, max| unsafe { Zeus_SDLImageCount(double, min, max) };
+        assert_eq!(images(false, 2, 0), 3);
+        assert_eq!(images(true, 2, 0), 2);
+        assert_eq!(images(false, 1, 2), 2);
+        assert_eq!(images(true, 3, 4), 3);
+        assert_eq!(images(false, 4, 0), 4);
+    }
+
     #[test]
     fn only_our_own_reports_rotate() -> Result<()> {
         let dir = tempfile::tempdir()?;

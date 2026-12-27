@@ -8,6 +8,8 @@ import subprocess
 import tempfile
 import zlib
 
+from checked_zstd import read_cart, write_cart
+
 
 def png_size(path):
     with path.open("rb") as f:
@@ -25,27 +27,39 @@ def png_size(path):
                 return size
 
 
-def check(player, game, root, require_shared):
+def check(player, game, root, require_shared, buffering):
     def run(mode, *args):
         data = root / mode
         path = data / "report.json"
         data.mkdir(parents=True)
-        subprocess.run([player, game, "--data", data, "--dev-saves", "--report", path, *args],
-                       check=True, timeout=90, stdout=subprocess.DEVNULL)
+        result = subprocess.run([player, "--data", data, "--report", path, *args],
+                                capture_output=True, timeout=90)
+        # Vulkan validation can report a presentation error even on a successful run.
+        log = result.stdout + result.stderr
+        if result.returncode or b"VUID-" in log or b"SYNC-HAZARD-" in log:
+            raise RuntimeError(log.decode(errors="replace"))
         report = json.loads(path.read_bytes())
         assert not report["errors"] and not report["error"], report
+        if mode != "headless":
+            assert report["buffering"] == buffering, report
+            requested = report["swapchain_min_images"]
+            actual = report["swapchain_images"]
+            # The surface can bound the request and Vulkan can supply extra images.
+            assert 0 < requested <= actual, report
+            print(buffering, "FIFO requested", requested, "images, got", actual, flush=True)
         return data / "shots", report
 
-    _, report = run("headless", "--headless", "--fixed-step", "16", "--frames", "120",
-                    "--screenshot", root / "last.png")
-    assert report["frames"] == report["presented"] == 120, report
-    assert report["image_sha256"] != report["first_image_sha256"], report
+    _, headless = run("headless", game, "--dev-saves", "--headless", "--fixed-step", "16", "--frames", "120",
+                      "--screenshot", root / "last.png")
+    assert headless["frames"] == headless["presented"] == 120, headless
+    assert headless["image_sha256"] != headless["first_image_sha256"], headless
+    assert "swapchain_images" not in headless, headless
     print("Headless drained 120 pictures", png_size(root / "last.png"), flush=True)
 
     script = ("wait:1600 shot:first shot:second resize:960x540 wait:500 "
               "pause wait:400 pause wait:700 shot:resized wait:12000")
     for mode, flags in (("default", []), ("copy", ["--copy"])):
-        shots, report = run(mode, *flags, "--seconds", "5", "--shell-script", script)
+        shots, report = run(mode, game, "--dev-saves", *flags, "--seconds", "5", "--shell-script", script)
         submitted = report["pictures_submitted"]
         assert report["end_reason"] == "seconds" and submitted > 0, report
         assert submitted == report["last_picture_sequence"], report
@@ -65,12 +79,10 @@ def check(player, game, root, require_shared):
     shelf = root / "shelf"
     shelf.mkdir()
     shutil.copyfile(game, shelf / "spin.zcart")
-    path = root / "takeover.json"
-    subprocess.run([player, "--games", shelf, "--data", root / "takeover", "--report", path,
-                    "--shell-script", "wait:1600 hover:640,540 wait:2500 ok wait:4000"],
-                   check=True, timeout=60, stdout=subprocess.DEVNULL)
-    report = json.loads(path.read_bytes())
-    assert not report["errors"] and not report["error"], report
+    # Pause before changing display modes so the switch time stays out of FPS.
+    script = ("wait:1600 hover:640,540 wait:2500 ok wait:4000 pause wait:350 "
+              "f11 wait:1200 f11 wait:1200 up ok wait:900")
+    _, report = run("takeover", "--games", shelf, "--shell-script", script)
     submitted = report["pictures_submitted"]
     assert report["last_picture_sequence"] > submitted > 0, report
     assert 0 <= report["shared_pictures"] <= submitted, report
@@ -80,6 +92,7 @@ def check(player, game, root, require_shared):
     assert 0 < report["seconds"] and abs(after_warmup - report["seconds"]) < 0.5, report
     print("Takeover", submitted, "submitted,", report["shared_pictures"], "shared,",
           round(report["fps"], 2), "FPS", flush=True)
+    return headless["image_sha256"]
 
 
 if __name__ == "__main__":
@@ -89,4 +102,15 @@ if __name__ == "__main__":
     ap.add_argument("--require-shared", action="store_true", help="fail if the default mode fell back to copying")
     args = ap.parse_args()
     with tempfile.TemporaryDirectory() as tmp:
-        check(args.player.resolve(), args.spin.resolve(), Path(tmp), args.require_shared)
+        root = Path(tmp)
+        player, game = args.player.resolve(), args.spin.resolve()
+        files = read_cart(game)
+        manifest = json.loads(files["manifest.json"])
+        assert "buffering" not in manifest, "Use the unmodified Spin example to test the default"
+        manifest["buffering"] = "double"
+        files["manifest.json"] = json.dumps(manifest).encode()
+        double = root / "double.zcart"
+        write_cart(double, files)
+        first = check(player, game, root / "triple", args.require_shared, "triple")
+        second = check(player, double, root / "double", args.require_shared, "double")
+        assert first == second, "Display buffering changed the headless result"

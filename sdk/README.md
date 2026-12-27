@@ -327,12 +327,21 @@ Port libraries that expect open files by passing a buffer or using their memory-
 | `age` | The youngest player it is for, in years. `content` lists why, in words |
 | `entry` | The program. It exports `main` |
 | `turbo` | Optional boolean, defaults to false. Set to true for private ranks |
+| `buffering` | Optional. Defaults to `"triple"`. Use `"double"` to request lower display latency |
 | `shaders` | Every `.spv` file in the game: all are built before play |
 | `pipelines` | A pipeline list (below) |
 | `textures` | Each `.ktx2` file and its kind: `{"picture.ktx2": {"kind": "rgba", "srgb": true}}` |
 | `cover` | One of the textures, up to 1024 by 1024, for the shelf |
 
 A key the console does not know is an error, and so is a program, a shader or a `.ktx2` texture in the folder that the manifest does not name. Other files are the game's data, for `fetchArrayBuffer`.
+
+### Display buffering
+
+The player requests three images for its Vulkan FIFO swapchain by default. The extra image gives the renderer room to work while a picture waits for the next refresh. A game that prioritizes input latency can add `"buffering": "double"` to `manifest.json` to request two images. Both settings keep frames in order and synchronized to the display.
+
+The player adjusts the request to the display's limits, and the driver can supply extra images. The latency benefit depends on the driver and workload. In a windowed `--report`, `buffering` gives the preference, `swapchain_min_images` the request sent to Vulkan and `swapchain_images` the actual allocation.
+
+The preference applies during play, including fullscreen and `--copy`. The shelf, live previews and Spectate keep the default. Headless runs have no display swapchain. Omit the key for compatibility with earlier v3 players and packers.
 
 ## Shaders and the pipeline list
 
