@@ -641,6 +641,45 @@ fn float_selection_bits() -> Result<()> {
 }
 
 #[test]
+fn scalar_and_bulk_instruction_selection() -> Result<()> {
+    let wasm = wat::parse_str(
+        r#"(module (memory 1 2 shared)
+            (func (param i32 i32)
+                local.get 0 local.get 1 i32.const 96 memory.copy
+                local.get 0 i32.const 0 i32.const 160 memory.fill)
+            (func (param f32 f32 f32 f32) (result f32)
+                local.get 0 local.get 1 local.get 2 local.get 3 f32.ne select)
+            (func (param i32) (result i32)
+                local.get 0 i32.const 7 i32.div_u))"#,
+    )?;
+    // Compile only. These checks cover all three ABIs on every test host.
+    for target in [Target::Aarch64Linux, Target::X64Windows, Target::X64Linux] {
+        let mut e = Engine::new(Config { target, threads: 1, ..Default::default() })?;
+        e.cpu = Cpu { avx: true, sse41: true, ..Cpu::default() };
+        let module = e.compile(&wasm)?;
+        let code = module.native_code();
+        if target == Target::Aarch64Linux {
+            let words = code.as_chunks::<4>().0.iter().copied().map(u32::from_le_bytes);
+            for len in [96, 160] {
+                assert!(words.clone().any(|w| w == 0xd280_0003 | (len << 5))); // mov x3,#len
+            }
+            assert!(words.clone().any(|w| w & 0xffe0_fc00 == 0x1e20_1c00)); // fcsel ...,ne
+            assert!(words.clone().any(|w| w & 0xffe0_fc00 == 0x1ac0_0800)); // udiv
+        } else {
+            for len in [96, 160] {
+                // mov r9d,#len on Windows and mov ecx,#len on Linux.
+                let mov = [0x41, 0xb9, len, 0, 0, 0];
+                let ins = &mov[usize::from(target == Target::X64Linux)..];
+                assert!(code.windows(ins.len()).any(|w| w == ins));
+            }
+            assert!(code.windows(4).any(|w| w[0] == 0xc4 && w[1] & 31 == 3 && w[3] == 0x4a));
+            assert!(code.windows(4).any(|w| w == [0x48, 15, 0xaf, 0xc1])); // imul rax,rcx
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn loop_instruction_selection() -> Result<()> {
     let bytes = wat::parse_str(
         r#"(module (func (param i32 i32 f32) (result i32 f32)
