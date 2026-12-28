@@ -13,7 +13,10 @@ for dir in sdk/examples/*/; do
     cp -R "$dir/game" "$game"
     turbo=0
     if grep -q '"turbo"[[:space:]]*:[[:space:]]*true' "$game/manifest.json"; then turbo=1; fi
-    ZEUS_TURBO=$turbo sh sdk/build.sh -o "$game/main.wasm" "$dir/main.c"
+    # An example is C, or C++ where its API is a C++ one.
+    source="$dir/main.c"
+    [ -f "$source" ] || source="$dir/main.cpp"
+    ZEUS_TURBO=$turbo sh sdk/build.sh -o "$game/main.wasm" "$source"
     cart="$out/$name.zcart"
     if [ "${1:-}" = record ]; then
         for shader in "$dir"*.vert "$dir"*.frag; do

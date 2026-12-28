@@ -145,7 +145,7 @@ thread_local! {
     static REQUESTING: Cell<bool> = const { Cell::new(false) };
     static WAITERS: RefCell<Vec<Promise<()>>> = const { RefCell::new(Vec::new()) };
     static ASSETS: RefCell<Assets_> = RefCell::new(Assets_::default());
-    static TICKERS: RefCell<Vec<Weak<TickerState>>> = const { RefCell::new(Vec::new()) };
+    static TICKERS: RefCell<Vec<Rc<TickerState>>> = const { RefCell::new(Vec::new()) };
     static PLAYING: Cell<bool> = const { Cell::new(false) };
     static LOOPING: Cell<bool> = const { Cell::new(false) };
     static SHARED: Ticker = { let t = Ticker::new(); t.0.auto_start.set(true); t };
@@ -332,16 +332,14 @@ impl Ticker {
             return;
         }
         self.0.last_time.set(-1.);
-        TICKERS.with_borrow_mut(|all| {
-            all.retain(|t| t.strong_count() > 0);
-            if !all.iter().any(|t| t.as_ptr() == Rc::as_ptr(&self.0)) {
-                all.push(Rc::downgrade(&self.0));
-            }
-        });
+        // A started ticker lasts, as one with a frame requested does in a browser.
+        TICKERS.with_borrow_mut(|all| all.push(self.0.clone()));
         schedule();
     }
     pub fn stop(&self) {
-        self.0.started.set(false);
+        if self.0.started.replace(false) {
+            TICKERS.with_borrow_mut(|all| all.retain(|t| !Rc::ptr_eq(t, &self.0)));
+        }
     }
     pub fn update(&self, now: f64) {
         let s = &self.0;
@@ -382,7 +380,7 @@ impl Ticker {
     }
 }
 fn tickers() -> Vec<Ticker> {
-    TICKERS.with_borrow(|all| all.iter().filter_map(Weak::upgrade).map(Ticker).filter(Ticker::started).collect())
+    TICKERS.with_borrow(|all| all.iter().cloned().map(Ticker).collect())
 }
 fn schedule() {
     if !PLAYING.get() || LOOPING.get() || tickers().is_empty() {
@@ -1095,14 +1093,14 @@ impl Container {
         let mut n = self.0.borrow_mut();
         match n.kind {
             Kind::Tiling { width, .. } | Kind::NineSlice { width, .. } => width,
-            _ => n.scale.x.abs() * Self::size(&mut n).width,
+            _ => n.scale.x.abs() * Self::extent(&mut n).width,
         }
     }
     pub fn height(&self) -> f32 {
         let mut n = self.0.borrow_mut();
         match n.kind {
             Kind::Tiling { height, .. } | Kind::NineSlice { height, .. } => height,
-            _ => n.scale.y.abs() * Self::size(&mut n).height,
+            _ => n.scale.y.abs() * Self::extent(&mut n).height,
         }
     }
     pub fn set_width(&self, v: f32) {
@@ -1111,7 +1109,7 @@ impl Container {
             *width = v;
             return;
         }
-        let w = Self::size(&mut n).width;
+        let w = Self::extent(&mut n).width;
         if w != 0. {
             n.scale.x = v.copysign(n.scale.x) / w;
         }
@@ -1122,7 +1120,7 @@ impl Container {
             *height = v;
             return;
         }
-        let h = Self::size(&mut n).height;
+        let h = Self::extent(&mut n).height;
         if h != 0. {
             n.scale.y = v.copysign(n.scale.y) / h;
         }
@@ -1130,6 +1128,13 @@ impl Container {
     pub fn set_size(&self, width: f32, height: f32) {
         self.set_width(width);
         self.set_height(height);
+    }
+    /// What `width` and `height` scale: a sprite's texture, whatever its children are.
+    fn extent(n: &mut Node) -> Rectangle {
+        match &n.kind {
+            Kind::Sprite { texture, .. } => texture.orig(),
+            _ => Self::size(n),
+        }
     }
     fn size(n: &mut Node) -> Rectangle {
         let mut b = NOTHING;

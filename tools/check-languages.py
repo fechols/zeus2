@@ -162,6 +162,16 @@ def exercise(work, packaged, build_only):
                 report = play()
                 for rank in range(report["startup"]["ranks"]):
                     assert f"Rust movie passed on rank {rank}" in report["log"], report
+        if language == "rust":
+            # The examples written in Rust: each replaces the starter's source and game folder.
+            for source in sorted((sdk / "examples").glob("*/main.rs")):
+                shutil.copyfile(source, project / entry)
+                shutil.rmtree(game)
+                shutil.copytree(source.parent / "game", game)
+                report = play()
+                assert report["presented"] > 1 and "for Rust running" in report["log"], report
+                assert report["image_sha256"] != report["first_image_sha256"], report
+                print(source.parent.name, "in Rust passed", flush=True)
         print(language, "passed", flush=True)
     if not build_only:
         assert results[0] == results[1], results

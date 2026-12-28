@@ -343,6 +343,17 @@ macro_rules! game {
     };
 }
 
+pub type KeyboardEvent = sys::Event__bindgen_ty_1__bindgen_ty_1;
+pub type PointerEvent = sys::Event__bindgen_ty_1__bindgen_ty_2;
+/// What a key event says, if it is one.
+pub fn keyboard(e: &sys::Event) -> Option<&KeyboardEvent> {
+    matches!(e.type_, sys::EVENT_KEYDOWN | sys::EVENT_KEYUP).then(|| unsafe { &e.__bindgen_anon_1.keyboard })
+}
+/// What a pointer event says, if it is one.
+pub fn pointer(e: &sys::Event) -> Option<&PointerEvent> {
+    (sys::EVENT_POINTERDOWN..=sys::EVENT_POINTERCANCEL).contains(&e.type_).then(|| unsafe { &e.__bindgen_anon_1.pointer })
+}
+
 /// A listener stays installed while its subscription is alive.
 #[must_use]
 pub struct Subscription {

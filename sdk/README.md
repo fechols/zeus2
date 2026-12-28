@@ -176,6 +176,8 @@ The native upload worker processes writes in order. Fulfillment means the write 
 | [`<webcodecs.h>`](include/webcodecs.h) | Asynchronous 8-bit AV1 decoding, frame copies and direct WebGPU uploads |
 | [`<av1.h>`](include/av1.h) | Read and seek local IVF, WebM, MP4 and fragmented MP4 video |
 | [`<zeus_vector.h>`](include/zeus_vector.h) | The SVG Vector Graphics Co-Processor: packed and live SVG drawings and immediate paths in a WebGPU frame |
+| [`<zeus_sprite.h>`](include/zeus_sprite.h) | The Sprite Co-Processor: textured sprites in a vector batch, sprite sheets, bitmap fonts and a path builder |
+| [`<pixi.hpp>`](include/pixi.hpp) | [PixiJS's API](#pixijs) for C++23 over both devices. Rust has it as `zeus::pixi` |
 
 The C library is wasi-libc: `malloc`, `printf`, `pthread` and the rest are there. A game has no files but its own (through `fetchArrayBuffer`) and its saves, no network, and no clock but `performanceNow` and the C library's.
 
@@ -529,6 +531,8 @@ static void frame(double ms) {
 | `seed` | u32 | Change each frame for deterministic jitter |
 | `falloff` | 0–16 | Gaussian falloff across direct line segments |
 
+`ZEUS_VECTOR_ALIASED` draws the batch with one sample a pixel, straight into the target. It is for frames that are mostly sprites, and with `ZEUS_VECTOR_LOAD` it needs no intermediate image.
+
 Combine `ZEUS_VECTOR_ADDITIVE`, `ZEUS_VECTOR_LOAD` and `ZEUS_VECTOR_RESET` in `flags` with one colour, `ZEUS_VECTOR_RGB` (the default), `GREEN`, `AMBER` or `WHITE`. Additive mode adds light where lines cross. A cartridge has one phosphor image. Use `RESET` for one batch at a scene cut.
 
 **Artwork.** The format is a subset of [SVG 1.1](https://www.w3.org/TR/SVG11/). Give the document the SVG namespace and a size or a `viewBox`.
@@ -540,6 +544,103 @@ Combine `ZEUS_VECTOR_ADDITIVE`, `ZEUS_VECTOR_LOAD` and `ZEUS_VECTOR_RESET` in `f
 - A batch is at most 1 MiB, with up to 65,536 instances, 24 million indices and 16 isolated opacity groups. Each group needs a full-size intermediate image. Geometry and targets count against the cartridge's GPU memory.
 
 Compiling SVG is CPU work on the thread that calls. A drawing that changes every frame costs its whole compilation every frame: see [the measurements](../MEASUREMENTS.md#svg-vector-graphics-co-processor). Reuse compiled drawings for artwork that recurs, draw passing lines directly and rebuild only what needs new geometry. A player older than this device refuses its calls, so `zeusVectorFromSVG` returns zero there.
+
+## PixiJS
+
+[`<pixi.hpp>`](include/pixi.hpp) for C++23 and `zeus::pixi` for Rust are [PixiJS 8](https://pixijs.com/8.x/guides)'s objects under their own names, so that a game written for PixiJS ports line by line. PixiJS itself is JavaScript and is not in the console. The objects keep the scene in the game, and each frame they record one batch for the Sprite Co-Processor and the [vector device](#vector-graphics), which draw it on the GPU. [Drops](examples/pixi/main.cpp) is a PixiJS game ported to both languages, and [Sprites](examples/sprites/main.cpp) uses a sheet, an animation, particles, bitmap text and a render texture.
+
+```js
+const app = new Application();
+await app.init({ background: 0x1099bb });
+const texture = await Assets.load("mote.png");
+const mote = app.stage.addChild(new Sprite(texture));
+mote.anchor.set(0.5);
+mote.position.set(app.screen.width / 2, app.screen.height / 2);
+app.ticker.add((ticker) => {
+    mote.rotation += 0.1 * ticker.deltaTime;
+});
+```
+
+```cpp
+#include <pixi.hpp>
+using namespace pixi;
+static Application app;
+
+static Promise<void> game() {
+    co_await app.init({.background = 0x1099bb});
+    auto texture = co_await Assets::load("mote.ktx2");
+    auto mote = app.stage->addChild(new Sprite(texture));
+    mote->anchor.set(0.5f);
+    mote->position.set(app.screen.width / 2, app.screen.height / 2);
+    app.ticker.add([=](Ticker &ticker) {
+        mote->rotation += 0.1f * ticker.deltaTime;
+    });
+}
+PIXI_MAIN(game)
+```
+
+```rust
+use zeus::pixi::*;
+
+async fn game() -> zeus::Result<()> {
+    let app = Application::new();
+    app.init(ApplicationOptions { background: 0x1099bb, ..Default::default() }).await?;
+    let texture = Assets::load("mote.ktx2").await?;
+    let mote = app.stage().add_child(Sprite::new(&texture));
+    mote.anchor().set(0.5);
+    mote.position().set((app.screen().width / 2., app.screen().height / 2.));
+    app.ticker().add(move |ticker| {
+        mote.set_rotation(mote.rotation() + 0.1 * ticker.delta_time());
+    });
+    Ok(())
+}
+zeus::game!(game, zeus::pixi::play);
+```
+
+Start from `zeus-cart new --lang cpp` or `--lang rust` and replace the starter's source. `game` is what a PixiJS module does at its top level. It runs while the console shows its loading bar, and play starts when it returns.
+
+**What is asynchronous.** The calls that return a promise in PixiJS return one here: `app.init`, `Assets.load`, `Assets.unload` and `Spritesheet.parse`. Everything else is synchronous, as there. In C++ `co_await` gives the value, and a rejection ends the game with a message, as an exception nobody catches would. Await `std::move(promise).result()` for a `zeus::Result` to handle it. In Rust each is a future of a `zeus::Result`. A ticker's listeners are first called after `game` returns, because the console sends no animation frames while a game loads.
+
+**Objects.** `Application`, `Renderer`, `Ticker`, `Container`, `Sprite`, `AnimatedSprite`, `TilingSprite`, `NineSliceSprite`, `ParticleContainer` and `Particle`, `Graphics`, `BitmapText` and `BitmapFont`, `Texture`, `TextureSource`, `RenderTexture`, `Spritesheet`, `Assets`, `Point`, `Rectangle` and `Matrix`. A container has `position`, `scale`, `pivot`, `skew`, `rotation`, `angle`, `alpha`, `tint`, `visible`, `renderable`, `zIndex`, `sortableChildren`, `blendMode`, `label`, `width` and `height`, the child calls from `addChild` to `getChildByLabel`, and `toGlobal`, `toLocal`, `getBounds` and `getLocalBounds`.
+
+| PixiJS | C++ | Rust |
+| --- | --- | --- |
+| `new Sprite(texture)` | `new Sprite(texture)` | `Sprite::new(&texture)` |
+| `Sprite.from("a.png")` | `Sprite::from("a.png")` | `Sprite::from("a.png")` |
+| `stage.addChild(sprite)` | `stage->addChild(sprite)` | `stage.add_child(&sprite)` |
+| `sprite.x = 10` | `sprite->x = 10` | `sprite.set_x(10.)` |
+| `sprite.rotation += 0.1` | `sprite->rotation += 0.1f` | `sprite.set_rotation(sprite.rotation() + 0.1)` |
+| `sprite.width = 64` | `sprite->width = 64` | `sprite.set_width(64.)` |
+| `sprite.scale.set(2, 3)` | `sprite->scale.set(2, 3)` | `sprite.scale().set((2., 3.))` |
+| `sprite.tint = 0xff8800` | `sprite->tint = 0xff8800` | `sprite.set_tint(0xff8800)` |
+| `sprite.blendMode = "add"` | `sprite->blendMode = "add"` | `sprite.set_blend_mode(BlendMode::Add)` |
+| `texture.source.scaleMode = "nearest"` | `texture->source->scaleMode = "nearest"` | `source.set_scale_mode(ScaleMode::Nearest)` |
+| `new Graphics().rect(0, 0, 9, 9).fill(0xff0000)` | `(new Graphics())->rect(0, 0, 9, 9).fill(0xff0000)` | `Graphics::new().rect(0., 0., 9., 9.).fill(0xff0000)` |
+| `g.stroke({ color, width: 2 })` | `g->stroke({.color = color, .width = 2})` | `g.stroke(StrokeStyle { color, width: 2., alpha: 1. })` |
+| `await Assets.load("sheet.json")` | `co_await Assets::load<Spritesheet>("sheet.json")` | `Assets::load_spritesheet("sheet.json").await?` |
+| `sheet.textures["a.png"]` | `sheet->textures["a.png"]` | `sheet.texture("a.png")` |
+| `new AnimatedSprite(sheet.animations.hop)` | `new AnimatedSprite(sheet->animations["hop"])` | `AnimatedSprite::new(&sheet.animation("hop"))` |
+| `new BitmapText({ text, style })` | `new BitmapText({.text = text, .style = style})` | `BitmapText::new(text, style)` |
+| `RenderTexture.create({ width, height })` | `RenderTexture::create({.width = w, .height = h})` | `RenderTexture::create(w, h)?` |
+| `renderer.render({ container, target })` | `renderer.render({.container = c, .target = t})` | `renderer.render_to(&c, &t, true)` |
+| `ticker.add(fn)`, `ticker.remove(fn)` | `ticker.add(fn, context)`, `ticker.remove(context)` | `let id = ticker.add(fn)`, `ticker.remove(id)` |
+
+**Who owns an object.** JavaScript collects what nothing refers to. In C++ make objects with `new` and keep them in `auto` or `Ref<T>`, which counts who holds an object and deletes one nobody holds. A parent holds its children. In Rust every object is a handle, and a clone is the same object. A ticker that has started lasts until it is stopped, with what its listeners hold.
+
+**Textures, sheets and fonts.** An image is a [KTX2 texture](#textures) listed under `"textures"` in the manifest, where PixiJS loads a PNG, so `Assets.load("mote.png")` becomes `Assets::load("mote.ktx2")`. Encode with straight (not premultiplied) alpha, for example `basisu -uastc -ktx2 mote.png` or `toktx --t2 --encode uastc mote.ktx2 mote.png`. A sprite sheet is TexturePacker's JSON, hash or array, with trimmed and rotated frames, anchors and animations. A bitmap font is BMFont's `.fnt`, as text or XML, with kerning. Both name their images as PNG files, and the loader reads the `.ktx2` of the same name beside them. Frames of a loaded sheet are also found by name with `Texture::from` and `Sprite::from`.
+
+**What differs from PixiJS.**
+
+- There is no `Text`, `HTMLText`, filter, mask, mesh or `eventMode`. Use `BitmapText` for text. For input, listen with `<web.h>` and ask `toLocal` or `getBounds().contains`.
+- `antialias` smooths `Graphics` with four samples a pixel, and costs fill rate on a Pi. Sprites are filtered by their texture and do not need it. It is off unless asked for, as in PixiJS.
+- `blendMode` is `normal`, `add`, `multiply` or `screen`, and applies to sprites and text. Shapes are always `normal`.
+- A `Graphics` is compiled to triangles when its shapes change, and moved, scaled and tinted for free afterwards. Clearing and redrawing one every frame costs its compilation every frame. Its curves are flattened at the size they were drawn, and fills and strokes are plain colours.
+- A `TilingSprite` repeats a whole texture, not a frame of a sheet.
+- The picture is the console's suggested size unless `width` and `height` are given, and follows it as it changes. There is no `resolution`, `autoDensity` or `resizeTo`.
+- C++ members are reached with `->`, and options are designated initializers in the order they are declared. With `-Wextra` add `-Wno-missing-designated-field-initializers`.
+- Rust has setters where JavaScript assigns, `add_child` gives back what it was given, and a point takes one number or a pair: `scale().set(2.)`, `position().set((x, y))`.
+
+**The device underneath.** [`<zeus_sprite.h>`](include/zeus_sprite.h) is the C API that both layers use, for a game with its own scene. Between `zeusVectorBeginBatch` and `zeusVectorEncode`, `zeusSpriteDraw(texture, flags, sprites, count)` records sprites of one texture, each a transform of the unit square, a rectangle of the texture from 0 to 1 and a tint. Sprites and drawings are drawn in the order recorded, in one render pass. The texture is any single-sample 2D texture of the game's with `TextureBinding` usage and a format that can be filtered, other than the target. The same header parses sprite sheets and bitmap fonts, lays out text, cuts nine-slice cells and builds paths into a drawing. A batch holds about 23,800 sprites. The PixiJS layer starts another when one is full, so a scene may hold more.
 
 ## Testing with no window
 

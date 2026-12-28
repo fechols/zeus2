@@ -5,6 +5,10 @@
 - Fixed writes of no bytes at an address that is not a multiple of 8, which cleared up to 7 bytes of the game's memory. An empty data segment was enough.
 - Added the SVG Vector Graphics Co-Processor. A game draws SVG artwork compiled by `zeus-cart vector`, SVG it writes while it plays and immediate lines and paths, with optional phosphor glow and trails, into its own WebGPU encoder. See [Vector graphics](sdk/README.md#vector-graphics), `<zeus_vector.h>`, `zeus::vector` and the Ionwake example.
 - The packed player grows by 252,416 bytes on Windows x64 and 222,980 bytes on the Pi 5, about 3.9%. The compiler is `usvg`, `tiny-skia-path` and `lyon_tessellation`. Its shaders are SPIR-V built ahead of time, so the player still has no shader compiler.
+- Added PixiJS's API for C++23 (`<pixi.hpp>`) and Rust (`zeus::pixi`): `Application`, `Container`, `Sprite`, `AnimatedSprite`, `TilingSprite`, `NineSliceSprite`, `ParticleContainer`, `Graphics`, `BitmapText`, `RenderTexture`, `Spritesheet`, `Assets` and `Ticker`, under PixiJS 8's names, so that a game written for PixiJS ports line by line. What PixiJS awaits is awaited: `app.init`, `Assets.load` and `Spritesheet.parse`. Images are KTX2 textures. `Text`, filters, masks and pointer events on objects are not there. See [PixiJS](sdk/README.md#pixijs) and the Drops and Sprites examples, each in both languages.
+- Added the Sprite Co-Processor beneath it. A vector batch takes lists of textured sprites, drawn among its drawings in the order recorded and in the same pass, with nearest or linear filtering, repeat, and normal, add, multiply and screen blending. `<zeus_sprite.h>` also reads TexturePacker sheets and BMFont fonts, lays out text and builds paths.
+- A vector batch with `ZEUS_VECTOR_ALIASED` is drawn with one sample a pixel, straight into its target.
+- A C++ coroutine can return `zeus::Future`. Rust has `zeus::keyboard` and `zeus::pointer` to read an event's fields, and `Adapter::device_with_features`.
 
 ## 0.1.0
 

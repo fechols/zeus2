@@ -565,6 +565,17 @@ struct Sprite : Container {
     }
     static Ref<Sprite> from(const std::string &id) { return new Sprite(Texture::from(id)); }
     static Ref<Sprite> from(Ref<Texture> t) { return new Sprite(t); }
+    // A sprite's size is its texture's, scaled, whatever its children are.
+    float getWidth() override { return std::abs(scale.x) * texture->orig.width; }
+    float getHeight() override { return std::abs(scale.y) * texture->orig.height; }
+    void setWidth(float v) override {
+        if (texture->orig.width != 0)
+            scale.x = (scale.x < 0 ? -v : v) / texture->orig.width;
+    }
+    void setHeight(float v) override {
+        if (texture->orig.height != 0)
+            scale.y = (scale.y < 0 ? -v : v) / texture->orig.height;
+    }
     Rectangle content() override { return {-anchor.x * texture->orig.width, -anchor.y * texture->orig.height, texture->orig.width, texture->orig.height}; }
     void draw(Renderer &r, uint32_t rgba, uint8_t blend) override;
 };
