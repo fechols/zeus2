@@ -710,6 +710,97 @@ fn loop_instruction_selection() -> Result<()> {
     Ok(())
 }
 
+// In the two loops below the accumulator is set just before call 0.
+// A result produced in the local's register leaves local.set no code to emit.
+fn writes_accumulator(bytes: &[u8], target: Target, local: u8) -> Result<bool> {
+    let set = bytes
+        .windows(4)
+        .position(|w| w == [0x21, local, 0x10, 0])
+        .unwrap() as u32;
+    let e = Engine::build(Config {
+        target,
+        address_map: true,
+        threads: 1,
+        ..Default::default()
+    })?;
+    let m = e.compile(bytes)?;
+    let mut sites = m.address_map().unwrap();
+    let (start, _) = sites.find(|&(_, pc)| pc == Some(set)).unwrap();
+    Ok(sites.next() == Some((start, Some(set + 2))))
+}
+
+#[test]
+fn integer_registers_in_medium_loops() -> Result<()> {
+    // Eight locals get more static references than the loop accumulator.
+    let mut init = String::new();
+    for i in 1..=8 {
+        init.push_str(&format!("local.get {i} i32.const 1 i32.add local.set {i} ").repeat(2));
+    }
+    let body = |padding| {
+        wat::parse_str(format!(
+            r#"(module
+                (func $scratch (local i32) loop i32.const 7 local.set 0 end)
+                (func (export "run") (param i32) (result i32) (local i32 i32 i32 i32 i32 i32 i32 i32 i32)
+                    {init} {}
+                    loop
+                        local.get 9 i32.const 3 i32.add local.set 9
+                        call $scratch
+                        local.get 0 i32.const 1 i32.sub local.tee 0 br_if 0
+                    end
+                    local.get 1 local.get 9 i32.add))"#,
+            "nop ".repeat(padding)
+        ))
+    };
+    for padding in [1100, 4100] {
+        let bytes = body(padding)?;
+        for target in [Target::X64Windows, Target::Aarch64Linux, Target::X64Linux] {
+            let expected = target == Target::X64Windows && padding == 1100;
+            assert_eq!(writes_accumulator(&bytes, target, 9)?, expected);
+        }
+        for engine in engines() {
+            let mut i = instantiate(&engine, &bytes);
+            assert_eq!(i.call::<_, i32>("run", 19)?, 59);
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn preserved_float_follows_the_loop() -> Result<()> {
+    // Each cold local has more static references than the accumulator.
+    // Two calls per iteration make a volatile register too expensive.
+    let mut body = String::new();
+    for i in 1..=10 {
+        body.push_str(&format!(
+            "local.get {i} f64.const {i} f64.add local.set {i} "
+        ));
+    }
+    let mut sum = String::from("local.get 11 ");
+    for i in 1..=10 {
+        sum.push_str(&format!("local.get {i} local.get {i} f64.add f64.add "));
+    }
+    let locals = "(local f64)".repeat(11);
+    let bytes = wat::parse_str(format!(
+        r#"(module
+            (func $scratch {locals} loop {body} end)
+            (func (export "run") (param i32) (result f64) {locals}
+                {body}
+                loop
+                    local.get 11 f64.const 2 f64.add local.set 11
+                    call $scratch call $scratch
+                    local.get 0 i32.const 1 i32.sub local.tee 0 br_if 0
+                end
+                {sum}))"#
+    ))?;
+    assert!(writes_accumulator(&bytes, Target::X64Windows, 11)?);
+    assert!(!writes_accumulator(&bytes, Target::Aarch64Linux, 11)?);
+    for engine in engines() {
+        let mut i = instantiate(&engine, &bytes);
+        assert_eq!(i.call::<_, f64>("run", 19)?, 148.0);
+    }
+    Ok(())
+}
+
 #[test]
 fn loop_constants_survive_calls_and_keep_their_bits() -> Result<()> {
     let wasm = wat::parse_str(

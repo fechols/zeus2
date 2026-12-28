@@ -506,26 +506,31 @@ impl Translator<'_> {
                     Some(wasmparser::ValType::I32 | wasmparser::ValType::I64)
                 )
             };
+            let mut integer_count = 0;
             for i in 0..locals.min(256) {
                 if heat[i as usize] >= least && integer(i) {
+                    integer_count += 1;
                     prefer(registers, i, &heat);
                 }
             }
+            let preserved = |i: u32| {
+                heat[i as usize] >= least.max(2)
+                    && match v.get_local_type(i) {
+                        Some(wasmparser::ValType::F32 | wasmparser::ValType::F64) => true,
+                        Some(wasmparser::ValType::V128) => win,
+                        _ => false,
+                    }
+            };
+            let mut float_count = 0;
             if kept != 0 {
                 // The same choice by use, for floats read or written more
                 // than once: a call leaves these registers as they are, so
                 // the function's size and its calls do not count against them.
                 for i in 0..locals.min(256) {
-                    if heat[i as usize] < least.max(2)
-                        || !match v.get_local_type(i) {
-                            Some(wasmparser::ValType::F32 | wasmparser::ValType::F64) => true,
-                            Some(wasmparser::ValType::V128) => win,
-                            _ => false,
-                        }
-                    {
-                        continue;
+                    if preserved(i) {
+                        float_count += 1;
+                        prefer(&mut floats[..kept], i, &heat);
                     }
-                    prefer(&mut floats[..kept], i, &heat);
                 }
             }
             // The registers that a call does not keep, for vectors and
@@ -557,21 +562,29 @@ impl Translator<'_> {
             let spare_int = registers.last() == Some(&u32::MAX);
             let spare_fp = kept > 0 && floats[kept - 1] == u32::MAX;
             let literals = data.len() <= 1024 && (spare_int || spare_fp);
-            if looped && (pressure || want_vectors || literals) {
+            // In medium bodies, require more likely integer candidates
+            // than registers. Keep the existing scan budget for literals.
+            let medium =
+                win && (1025..=4096).contains(&data.len()) && integer_count > registers.len();
+            let scan = pressure || want_vectors || literals;
+            if looped && (scan || medium) {
                 let counts = weigh(&body, arm)?;
                 let uses = &counts.uses;
                 let calls = counts.calls;
                 if spare_int {
                     int_literal = counts.ints.best();
                 }
-                if spare_fp {
+                if spare_fp && scan {
                     fp_literal = counts.fps.best();
                 }
-                if pressure {
-                    registers.fill(u32::MAX);
+                if pressure || medium {
+                    // In a medium body keep the top local from the byte
+                    // counts. Use loop depth to rank the other registers.
+                    let (fixed, ranked) = registers.split_at_mut(usize::from(medium));
+                    ranked.fill(u32::MAX);
                     for i in 0..locals.min(256) {
-                        if uses[i as usize] != 0 && integer(i) {
-                            prefer(registers, i, uses);
+                        if uses[i as usize] != 0 && fixed.first() != Some(&i) && integer(i) {
+                            prefer(ranked, i, uses);
                         }
                     }
                 }
@@ -579,6 +592,16 @@ impl Translator<'_> {
                     for i in 0..locals.min(256) {
                         if uses[i as usize] > 2 * calls && wanted(i) {
                             prefer(&mut vectors[volatile.clone()], i, uses);
+                        }
+                    }
+                }
+                // Windows keeps all ten XMM locals across calls. Reuse the
+                // small-loop counts to choose among them without another scan.
+                if win && float_count > kept && data.len() <= 1024 {
+                    floats.fill(u32::MAX);
+                    for i in 0..locals.min(256) {
+                        if preserved(i) {
+                            prefer(&mut floats[..kept], i, uses);
                         }
                     }
                 }
