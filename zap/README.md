@@ -33,6 +33,8 @@ Functions are validated while lowering to machine instructions. The compiler reu
 
 Windows x64 can keep five integer locals in registers, Linux x64 four and AArch64 eight. On x64, XMM2 through XMM5 hold pending results and XMM6 through XMM15 can hold locals. Windows callees preserve the latter. Linux callers spill them across calls, so the compiler weighs their uses against the cost of those spills. For small functions with loops and more locals than integer registers, the compiler also counts uses by loop depth to choose integer locals.
 
+Zap uses spare preserved registers to keep up to one integer and one floating-point constant across loop iterations. It considers the first four candidates of each kind, weighted by loop depth. Only bodies of at most 1,024 bytes get a new scan for constants alone. AArch64 can also encode repeated bit masks directly and combine a wrapping integer multiply with the following add or subtract. Floating-point multiply and add retain separate rounding.
+
 `memory.copy` and `memory.fill` check the ranges before writing. The helpers use aligned 64-bit atomic loads and stores for whole words and masked atomic updates at partial edges. After aligning the destination, a forward copy selects a loop for the source's byte offset. Two adjacent source words supply a misaligned result, and the second word carries over to the next result. Overlapping copies that move bytes up run backwards.
 
 Workers compile independent groups of functions. One writer copies the previous group into its final memory location in Wasm order while the next group compiles. Output is deterministic across worker counts. `Config::threads` defaults to the physical core count. `working_bytes` defaults to 192 MiB and guides batching and maximum function size. It is a scheduling budget. The input, native image, module metadata, individual large code expansions and runtime memory require additional space.
@@ -59,6 +61,17 @@ cargo test -p zeus-runtime --locked --release
 The code generator keeps values in registers by rules that only its own lowerings can break ([code.rs](src/code.rs) lists them). `Config::canary` checks them while the code runs and traps where one is broken: `ZAP_CANARY=1 cargo test -p zap --release` runs every test under it, and a player built with `--features canary` (`tools/build.py --canary`, never a release) compiles a cartridge under it when `ZEUS_ZAP_CANARY=1`. Checked code is about ten times slower, and nine times larger on x64 and thirty times on AArch64, where a large module then no longer fits the reach of a direct call.
 
 To measure the generated code, `cargo run -p zap --release --example bench` builds the kernels in [bench/kernels](bench/kernels/src/lib.rs) for wasm32 and for the host, times both and compares their checksums. It needs the `wasm32-wasip1-threads` target. The [example](examples/bench.rs) lists the options for compile-only runs, other machines, native code dumps and a count of a module's instructions.
+
+For paired timings, save the player and the `bench` example from each build. Build Chopper 2 with `CHOPPER_FIXED_QUALITY=standard sh zeus2/build.sh` in its repository and save that build's `main.wasm` before building other scenarios. On an idle Windows desktop or Pi 5, run the following from the Zeus root with Python 3.10 or later and `psutil` installed.
+
+```sh
+python3 tools/benchmark-zap.py --out results \
+    --players old/zeus2 new/zeus2 --benches old/bench new/bench \
+    --game chopper2-fixed-standard.zcart --physics chopper2-physics.zcart \
+    --module main.wasm --kernels zap_kernels.wasm --native native
+```
+
+Use an empty output directory. Omit any workload flag to skip it. The runner alternates order over seven pairs of 30-second flights, five physics runs per build, eleven compilation pairs and five kernel pairs. It estimates rank 1 CPU time per fresh picture from OS thread counters over the measured interval. The logs and player reports accompany `summary.json`. Each ratio is the median of new time divided by old time within a pair. The overall time ratio gives equal weight to the 13-kernel geometric mean and windowed play, which combines p95 picture interval and render CPU time with a geometric mean. Lower is faster. Use `--copy` for the fallback display path or `--headless` for 900 fixed steps in a separate run.
 
 Tests exercise native execution, host imports, traps, threads, tables,
 exceptions, SIMD, cancellation and deterministic compilation. The game tests also

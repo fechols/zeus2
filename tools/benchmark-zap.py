@@ -88,12 +88,13 @@ def play(args, case, player, prefix):
     if data["error"] or data["errors"] or data["undeclared_pipelines"]:
         raise RuntimeError(f"invalid run, see {report}")
     if case == "physics":
-        scenes = re.findall(r"Rapier3D \d+ samples, mean (\d+) us", text)
-        if len(scenes) != 3 or "Rapier flight and traffic checks passed" not in text:
+        # Headless output also echoes the JSON report, including its log.
+        scenes = re.findall(r"Rapier3D \d+ samples, mean (\d+) us", data["log"])
+        if len(scenes) != 3 or "Rapier flight and traffic checks passed" not in data["log"]:
             raise RuntimeError(f"physics failed, see {log}")
         return {f"scene{i}_us": int(t) for i, t in enumerate(scenes)}
     mode = re.search(r"fixed quality (standard|reduced) height 720 Bicubic", text)
-    if not mode or "benchmark geometry limit" in text or not data["presented"]:
+    if not mode or "benchmark geometry limit" in text or not data["presented"] or data["startup"]["ranks"] < 2:
         raise RuntimeError(f"expected a fixed, complete scene, see {log}")
     if not window:
         return {k: data[k] for k in ("frame_p50_us", "frame_p95_us", "play_ms",
@@ -130,6 +131,7 @@ def bench(args, case, binary, prefix):
 
 def compare(args, case, binaries, count):
     pairs = []
+    identity = None
     for i in range(args.pairs or count):
         row = {}
         for index in (0, 1) if i % 2 == 0 else (1, 0):
@@ -137,6 +139,13 @@ def compare(args, case, binaries, count):
             prefix = args.out / f"{case}-{i}-{side}"
             run = bench if case in ("compile", "kernels") else play
             row[side] = run(args, case, binaries[index], prefix)
+            if case == "game":
+                data = json.loads(prefix.with_suffix(".json").read_bytes())
+                current = (data["driver"], data["picture"], data["output"], data["refresh_hz"],
+                           data["startup"]["ranks"], bool(data["shared_pictures"]))
+                if identity is not None and identity != current:
+                    raise RuntimeError(f"presentation or rank count changed at {prefix}")
+                identity = current
             print(prefix.name, row[side], flush=True)
         pairs.append(row)
     stats = {}
