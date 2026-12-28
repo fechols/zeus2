@@ -1433,6 +1433,15 @@ impl Translator<'_> {
                     continue;
                 }
             }
+            if matches!(op, MemoryCopy { .. } | MemoryFill { .. }) {
+                let n = self.operand(before - 1, false);
+                let value = self.operand(before - 2, false);
+                let to = self.operand(before - 3, false);
+                self.settle(false);
+                let id = if matches!(op, MemoryCopy { .. }) { 10 } else { 11 };
+                self.c.bulk(BULK + id, [to, value, n]);
+                continue;
+            }
             // A function's one result, if it waits in a register or is a
             // local, goes straight to the slot the caller reads it from.
             let mut placed = false;
@@ -1459,11 +1468,7 @@ impl Translator<'_> {
                 None
             };
             self.settle(
-                condition.is_none()
-                    && !matches!(
-                        op,
-                        Call { .. } | End | Br { .. } | Return | MemoryCopy { .. } | MemoryFill { .. }
-                    ),
+                condition.is_none() && !matches!(op, Call { .. } | End | Br { .. } | Return),
             );
             match op {
                 Nop => {}

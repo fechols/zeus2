@@ -1023,8 +1023,16 @@ impl Code {
         {
             return;
         }
+        let dst = if self.arm() { Self::gpr(reg) as u8 } else { Self::xreg(reg) };
+        self.move_to(dst, src);
+        if self.top == Some(HELD | reg as u32) {
+            self.top = None
+        }
+    }
+    /// Move an integer operand to a physical register.
+    fn move_to(&mut self, dst: u8, src: Arg) {
         if self.arm() {
-            let rd = Self::gpr(reg);
+            let rd = dst as u32;
             match src {
                 Arg::Imm(v) => self.ai(rd, v),
                 Arg::Slot(i) => self.amem(0xf9400000, rd, 19, i * 16, 3),
@@ -1034,33 +1042,30 @@ impl Code {
             }
         } else {
             // (Straight to the register, past rax, from wherever it is.)
-            let d = Self::xr(reg);
+            let d = dst & 7;
             match src {
                 // No flags are live when assigning an integer register.
                 Arg::Imm(0) => {
-                    if Self::rex_b(reg) != 0 {
+                    if dst >= 8 {
                         self.x(&[0x45])
                     }
                     self.x(&[0x31, 0xc0 | d << 3 | d])
                 }
-                Arg::Imm(v) => self.xi(Self::xreg(reg), v),
+                Arg::Imm(v) => self.xi(dst, v),
                 // (One that the result register also holds comes from
                 // there: a move sooner for whatever waits on it.)
                 Arg::Reg(r) if !self.is_top(src) => {
-                    self.x(&[0x48 | Self::rex_r(r) | Self::rex_b(reg), 0x89, 0xc0 | Self::xr(r) << 3 | d])
+                    self.x(&[0x48 | Self::rex_r(r) | (dst >> 3), 0x89, 0xc0 | Self::xr(r) << 3 | d])
                 }
                 Arg::Slot(i) if !self.is_top(src) => {
-                    self.x(&[0x48 | Self::rex_r(reg), 0x8b]);
+                    self.x(&[0x48 | (dst >> 3) << 2, 0x8b]);
                     self.xm(d, 3, i * 16)
                 }
                 _ => {
                     self.load(0, src);
-                    self.x(&[0x48 | Self::rex_b(reg), 0x89, 0xc0 | d])
+                    self.x(&[0x48 | (dst >> 3), 0x89, 0xc0 | d])
                 }
             }
-        }
-        if self.top == Some(HELD | reg as u32) {
-            self.top = None
         }
     }
     pub fn clear_locals(&mut self, from: u32, to: u32, locations: &[u8]) {
@@ -1197,7 +1202,9 @@ impl Code {
             self.xm(6, 3, slot * 16)
         }
     }
-    pub fn helper(&mut self, id: u32, slot: u32, imm: u64, fail: Option<Label>) {
+    fn begin_helper(&mut self, id: u32) {
+        #[cfg(not(test))]
+        let _ = id;
         #[cfg(test)]
         if !matches!(
             id,
@@ -1213,14 +1220,40 @@ impl Code {
         self.spill(true);
         self.near = None;
         self.epoch += 1;
+    }
+    pub fn helper(&mut self, id: u32, slot: u32, imm: u64, fail: Option<Label>) {
+        self.begin_helper(id);
         self.args(slot);
         if self.arm() {
             self.ai(2, imm);
+        } else {
+            self.xi(if self.win() { 8 } else { 2 }, imm);
+        }
+        self.invoke_helper(id, fail)
+    }
+    /// memory.copy and memory.fill take three i32s and return no values.
+    /// Only the last argument register (x3 or r9) can hold a live temporary.
+    /// Writing it last keeps every source available until it is consumed.
+    pub fn bulk(&mut self, id: u32, args: [Arg; 3]) {
+        self.begin_helper(id);
+        let regs = if self.arm() { [1, 2, 3] } else if self.win() { [2, 8, 9] } else { [6, 2, 1] };
+        for (dst, arg) in regs.into_iter().zip(args) {
+            self.move_to(dst, arg);
+        }
+        self.top = None;
+        if self.arm() {
+            self.w(0xaa1403e0); // mov x0,x20
+        } else {
+            self.x(&[0x48, 0x89, if self.win() { 0xe9 } else { 0xef }]);
+        }
+        self.invoke_helper(id, Some(self.exit))
+    }
+    fn invoke_helper(&mut self, id: u32, fail: Option<Label>) {
+        if self.arm() {
             self.w(0xf9400289);
             self.amem(0xf9400000, 9, 9, id * 8, 3);
             self.w(0xd63f0120)
         } else {
-            self.xi(if self.win() { 8 } else { 2 }, imm);
             self.x(&[0x48, 0x8b, 0x45, 0, 0xff]);
             self.xm(2, 0, id * 8)
         }

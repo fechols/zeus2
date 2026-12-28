@@ -483,7 +483,13 @@ pub struct Instance<T> {
 }
 
 type Entry = unsafe extern "C" fn(*mut Vm, *mut u128) -> u32;
-pub(crate) type Helper = unsafe extern "C" fn(*mut Vm, *mut u128, u64) -> u32;
+/// One address per slot. The emitter chooses the signature by helper ID.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub(crate) union Helper {
+    pub call: unsafe extern "C" fn(*mut Vm, *mut u128, u64) -> u32,
+    pub bulk: unsafe extern "C" fn(*mut Vm, u32, u32, u32) -> u32,
+}
 // Both native emitters rely on fixed offsets through the segment flags.
 #[repr(C)]
 pub(crate) struct Vm {
