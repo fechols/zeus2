@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Fixed writes of no bytes at an address that is not a multiple of 8, which cleared up to 7 bytes of the game's memory. An empty data segment was enough.
 - Added the SVG Vector Graphics Co-Processor. A game draws SVG artwork compiled by `zeus-cart vector`, SVG it writes while it plays and immediate lines and paths, with optional phosphor glow and trails, into its own WebGPU encoder. See [Vector graphics](sdk/README.md#vector-graphics), `<zeus_vector.h>`, `zeus::vector` and the Ionwake example.
 - The packed player grows by 252,416 bytes on Windows x64 and 222,980 bytes on the Pi 5, about 3.9%. The compiler is `usvg`, `tiny-skia-path` and `lyon_tessellation`. Its shaders are SPIR-V built ahead of time, so the player still has no shader compiler.
 

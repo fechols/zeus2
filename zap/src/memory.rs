@@ -588,7 +588,7 @@ impl SharedMemory {
             u64::from_le_bytes(bytes)
         };
         unsafe {
-            if a & 7 != 0 {
+            if a & 7 != 0 && !data.is_empty() {
                 let n = (8 - (a & 7)).min(data.len());
                 w.put(a, n, part(&data[..n]));
                 a += n;
@@ -989,6 +989,32 @@ mod sparse_tests {
         for (addr, n) in [(65533, 4), (u64::MAX, 1), (1, usize::MAX)] {
             assert!(memory.snapshot(addr, n).is_err());
         }
+    }
+
+    #[test]
+    fn writes_of_nothing_change_nothing() {
+        let original: [u8; 64] = std::array::from_fn(|i| i as u8 + 1);
+        let mut now = [0; 64];
+        let memory = SharedMemory::new(1, 1).unwrap();
+        let other = SharedMemory::new(1, 1).unwrap();
+        memory.write(0, &original).unwrap();
+        for at in 0..16usize {
+            memory.write(at as u64, &[]).unwrap();
+            memory.fill(at, 0, 0).unwrap();
+            memory.copy(at, 40, 0).unwrap();
+            other.transfer(0, &memory, at, 0).unwrap();
+            memory.read(0, &mut now).unwrap();
+            assert_eq!(now, original, "at {at}");
+        }
+        // An empty data segment is such a write.
+        let wasm = wat::parse_str(
+            r#"(module (memory 1) (data (i32.const 0) "abcdefgh") (data (i32.const 3) ""))"#,
+        )
+        .unwrap();
+        let module = crate::Engine::new(Default::default()).unwrap().compile(&wasm).unwrap();
+        let instance = crate::Linker::new().instantiate(&module, ()).unwrap();
+        instance.memory().read(0, &mut now[..8]).unwrap();
+        assert_eq!(&now[..8], b"abcdefgh");
     }
 
     #[test]
