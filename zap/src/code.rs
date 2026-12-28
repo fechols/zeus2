@@ -500,6 +500,13 @@ impl Code {
         }
         let zeros = (0..4).filter(|i| part(v, *i) == 0).count();
         let ones = (0..4).filter(|i| part(v, *i) == 65535).count();
+        if zeros.max(ones) < 3 && reg != 31 {
+            let wide = v > u32::MAX as u64;
+            if let Some(imm) = Self::arm_mask(v, wide) {
+                self.w(0x320003e0 | ((wide as u32) << 31) | imm | reg); // orr rd,zr,#imm
+                return;
+            }
+        }
         let inverted = ones > zeros;
         let fill = if inverted { !v } else { v };
         let mut first = true;
@@ -1510,11 +1517,20 @@ impl Code {
             None
         }
     }
-    // A run of ones rotated within the operand, including masks that
-    // wrap around bit zero. All zeros and all ones have no encoding.
+    // A rotated run of ones in a power-of-two element replicated across
+    // the operand. Find the smallest such element before encoding N:immr:imms.
     fn arm_mask(v: u64, wide: bool) -> Option<u32> {
-        let bits = if wide { 64 } else { 32 };
-        let mask = if wide { v } else { v as u32 as u64 };
+        let mut bits = if wide { 64 } else { 32 };
+        let mut mask = if wide { v } else { v as u32 as u64 };
+        while bits > 2 {
+            let half = bits / 2;
+            let low = mask & ((1u64 << half) - 1);
+            if low != mask >> half {
+                break;
+            }
+            mask = low;
+            bits = half;
+        }
         let ones = mask.count_ones();
         if ones == 0 || ones == bits {
             return None;
@@ -1526,12 +1542,9 @@ impl Code {
         } & (bits - 1);
         let rot = start.wrapping_neg() & (bits - 1);
         let run = u64::MAX >> (64 - ones);
-        let check = if wide {
-            run.rotate_right(rot)
-        } else {
-            (run as u32).rotate_right(rot) as u64
-        };
-        (mask == check).then_some(((wide as u32) << 22) | (rot << 16) | ((ones - 1) << 10))
+        let check = ((run << start) | (run >> rot)) & (u64::MAX >> (64 - bits));
+        let imms = ((2 * bits).wrapping_neg() & 63) | (ones - 1);
+        (mask == check).then_some((((bits == 64) as u32) << 22) | (rot << 16) | (imms << 10))
     }
     /// AArch64 can consume a shifted register as the second source of a
     /// logical operation, add or subtract. A following local.set can also supply its destination.
@@ -2954,4 +2967,35 @@ impl Code {
             self.vload(dst, Arg::Fp(0))
         }
     }
+}
+
+#[test]
+fn arm_logical_immediates() {
+    // Construct all legal encodings independently, by walking the bits.
+    for width in [32u32, 64] {
+        let wide = width == 64;
+        for size in [2, 4, 8, 16, 32, 64].into_iter().filter(|&s| s <= width) {
+            for ones in 1..size {
+                for rotate in 0..size {
+                    let mut mask = 0u64;
+                    for bit in 0..width {
+                        if (bit + rotate) % size < ones {
+                            mask |= 1 << bit;
+                        }
+                    }
+                    let encoded = Code::arm_mask(mask, wide).unwrap();
+                    let scale = (encoded >> 22) << 6 | (!(encoded >> 10) & 63);
+                    assert_eq!(1 << scale.ilog2(), size);
+                    assert_eq!(((encoded >> 10) & (size - 1)) + 1, ones);
+                    assert_eq!((encoded >> 16) & 63, rotate);
+                }
+            }
+        }
+        for invalid in [0, u64::MAX, 0x55, 0x8101, 0x33331333] {
+            assert!(Code::arm_mask(invalid, wide).is_none());
+        }
+    }
+    let mut c = Code::new(Target::Aarch64Linux);
+    c.ai(10, 0x8080_8080_8080_8080);
+    assert_eq!(c.bytes.len(), 4);
 }
