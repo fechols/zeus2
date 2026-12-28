@@ -601,6 +601,46 @@ fn bulk_alignment_overlap_and_sentinels() -> Result<()> {
 }
 
 #[test]
+fn float_selection_bits() -> Result<()> {
+    let bytes = wat::parse_str(
+        r#"(module
+            (func (export "eq") (param f64 f64 f64 f64) (result i64)
+                local.get 2 local.get 3 local.get 0 local.get 1 f64.eq select
+                i64.reinterpret_f64)
+            (func (export "ne") (param f32 f32 f32) (result i32)
+                f32.const -0.0 local.get 2 local.get 0 local.get 1 f32.ne select
+                i32.reinterpret_f32)
+            (func (export "mask") (param f64 f64 i32) (result i64)
+                local.get 0 local.get 0 f64.add local.get 1 local.get 2 select
+                i64.reinterpret_f64)
+            (func (export "alias") (param f32 f32) (result i32)
+                loop
+                    local.get 0 local.get 1 local.get 0 local.get 1 f32.ne select local.set 1
+                    local.get 1 i32.reinterpret_f32 return
+                end unreachable))"#,
+    )?;
+    let nan = f64::from_bits(0x7ff8_0000_0000_0123);
+    let single = f32::from_bits(0x7fc0_1234);
+    for e in engines() {
+        let mut i = instantiate(&e, &bytes);
+        for (x, y) in [(0.0, -0.0), (3.0, 4.0), (nan, nan), (1.0, nan), (nan, 1.0)] {
+            let expected = if x == y { nan } else { -0.0 };
+            assert_eq!(i.call::<_, u64>("eq", (x, y, nan, -0.0f64))?, expected.to_bits());
+            let (x, y) = (x as f32, y as f32);
+            let expected = if x != y { -0.0 } else { single };
+            assert_eq!(i.call::<_, u32>("ne", (x, y, single))?, expected.to_bits());
+            let expected = if x != y { x } else { y };
+            assert_eq!(i.call::<_, u32>("alias", (x, y))?, expected.to_bits());
+        }
+        for cond in [0u32, 1, 2, 1 << 31, u32::MAX] {
+            let expected = if cond == 0 { nan } else { 6.0 };
+            assert_eq!(i.call::<_, u64>("mask", (3.0f64, nan, cond))?, expected.to_bits());
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn loop_instruction_selection() -> Result<()> {
     let bytes = wat::parse_str(
         r#"(module (func (param i32 i32 f32) (result i32 f32)

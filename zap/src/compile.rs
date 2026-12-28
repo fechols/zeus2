@@ -1026,10 +1026,9 @@ impl Translator<'_> {
                     let cond = self.operand(before - 1, false);
                     let b = self.operand(before - 2, false);
                     let a = self.operand(before - 3, false);
-                    // On AArch64 a float stays in the vector registers.
-                    // (The validator is past the `select`: the top of
-                    // its stack is the result.)
-                    if arm
+                    // AArch64 has FCSEL. On x64 use memory operands for
+                    // the comparison and conditional move out of the frame.
+                    if (arm || matches!((a, b, cond), (Arg::Fp(_), Arg::Slot(_), Arg::Slot(_))))
                         && matches!(
                             v.get_operand_type(0),
                             Some(Some(wasmparser::ValType::F32 | wasmparser::ValType::F64))
@@ -1066,7 +1065,7 @@ impl Translator<'_> {
                     fused = true;
                     continue;
                 }
-                _ if matches!(code,0x92..=0x95|0xa0..=0xa3|0x5d..=0x60|0x63..=0x66) => {
+                _ if matches!(code,0x92..=0x95|0xa0..=0xa3|0x5b..=0x66) => {
                     let b = self.operand(before - 1, false);
                     let a = self.operand(before - 2, false);
                     if code < 0x67
