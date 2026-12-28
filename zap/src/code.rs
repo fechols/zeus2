@@ -2927,8 +2927,32 @@ impl Code {
             return;
         }
         if !wide {
-            self.x(&[0x89, 0xc0])
+            // For p = 2^(32+k), k = floor(log2 d), round p/d up if the
+            // error in d*m is at most 2^k. Then n*m overshoots n*p/d
+            // by less than p/d, too little to cross a quotient boundary.
+            // Otherwise round down and use (n+1)*m. Its error is
+            // (p - (n+1)*(p % d))/d, also in [0,p/d). The full product
+            // fits in 64 bits even when n+1 is 2^32.
+            let k = d.ilog2();
+            let power = 1u64 << (32 + k);
+            let down = d - power % d > 1 << k;
+            let m = power / d + u64::from(!down);
+            self.xi(1, m);
+            // Zero-extend into edx for a remainder, keeping eax intact.
+            let q = if rem { 2 } else { 0 };
+            self.x(&[0x89, 0xc0 | q, 0x48, 15, 0xaf, 0xc1 | (q << 3)]);
+            if down {
+                self.x(&[0x48, 0x01, 0xc8 | q]) // add q,rcx
+            }
+            self.x(&[0x48, 0xc1, 0xe8 | q, 32 + k as u8]);
+            if rem {
+                self.x(&[0x69, 0xd2]); // imul edx,edx,d
+                self.w(d as u32);
+                self.x(&[0x29, 0xd0]) // sub eax,edx
+            }
+            return;
         }
+        // The 64-bit reciprocal may need one extra bit.
         let shift = d.ilog2();
         let power = 1u128 << (64 + shift);
         let m = power / d as u128;

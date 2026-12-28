@@ -197,6 +197,45 @@ fn compilation_progress_determinism_and_validation() -> Result<()> {
 }
 
 #[test]
+fn unsigned_word_constant_division() -> Result<()> {
+    let mut divisors = vec![1, 2, 3, 7, 12, 31, 5461, 30704, 0x8000_0001, u32::MAX];
+    for k in 2..32 {
+        divisors.extend([(1 << k) - 1, 1 << k, (1 << k) + 1]);
+    }
+    divisors.sort_unstable();
+    divisors.dedup();
+    let mut wat = String::from("(module");
+    for d in &divisors {
+        wat += &format!(
+            r#"(func (export "{d}") (param i32) (result i32 i32)
+                loop
+                    local.get 0 i32.const {d} i32.div_u
+                    local.get 0 i32.const {d} i32.rem_u local.tee 0 return
+                end unreachable)"#
+        );
+    }
+    wat += r#"(func (export "zero") (param i32) (result i32)
+                local.get 0 i32.const 0 i32.div_u))"#;
+    let mut i = instance(&wat)?;
+    assert!(i.call::<_, u32>("zero", 42u32).is_err());
+    let mut seed = 1234u32;
+    for d in divisors {
+        let name = d.to_string();
+        let last = u32::MAX / d * d;
+        for n in [0, 1, d - 1, d, d.wrapping_add(1), last - 1, last, u32::MAX]
+            .into_iter()
+            .chain((0..32).map(|_| {
+                seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                seed
+            }))
+        {
+            assert_eq!(i.call::<_, (u32, u32)>(&name, n)?, (n / d, n % d), "{n} / {d}");
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn constant_divisors_and_frame_aliases() -> Result<()> {
     let ds = [
         1,
