@@ -324,7 +324,7 @@ Later on December 27, 2026, working tree on top of `54c8285`. A Pi 5 profile of 
 
 #### Chopper 2 with its geometry kept on the GPU
 
-Chopper 2 itself was then changed (in its own repository) to keep geometry in GPU buffers and to light the terrain in a vertex shader, which removes most of those copies at the source. CPU time of the render thread's rank over the same 1,500 headless fixed-step frames on the Pi 5, loading included, three interleaved runs:
+Chopper 2 itself was then changed (in its own repository) to keep geometry in GPU buffers and to light the terrain in a vertex shader, which removes most of those copies at the source. CPU time of the render thread's rank over the same 1,500 headless fixed-step frames on the Pi 5, loading included, three interleaved runs (the last row from a later series, in which the two rows above it read 8.2 to 8.6 s and 8.1 to 8.4 s):
 
 | Player | Cartridge | Rank 1 CPU time |
 | --- | --- | ---: |
@@ -332,6 +332,11 @@ Chopper 2 itself was then changed (in its own repository) to keep geometry in GP
 | This tree | as committed | 10.0 to 10.9 s |
 | This tree | terrain, sea, scenery, casters and cockpit kept on the GPU | 8.3 to 9.4 s |
 | This tree | the same, and the terrain lit on the GPU | 8.1 to 8.3 s |
+| This tree | the same, and scenery, units and the cockpit lit on the GPU (`0ad8314`) | 7.2 to 7.5 s |
+| This tree | the same, and scenery drawn as instances with the trees bent on the GPU | 7.1 to 7.5 s |
+| This tree | the same, and island life lit on the GPU, its far tree crowns kept there | 7.4 s |
+
+The last two rows are within the scatter of the row above them (7.2 to 7.5 s, and 7.2 to 8.1 s in the later series they were measured in). Counters in the render thread say why: the far crowns were about 7,300 of 19,000 vertices built each frame, and building them was cheap. About 410 draws and 50 shadow casts a frame remain, and the player, the GPU driver and libc together are a third of the thread: the number of draws is the next thing to reduce.
 
 - **Windows, 900 headless frames:** frame time at the median went from 6.1 to 6.3 ms to 5.4 to 5.8 ms.
 - **The picture:** identical with kept geometry. With the terrain lit on the GPU, 8.6% of the integration picture's pixels differ, nearly all by 1 to 5 levels of 255; the aircraft samples are identical.
