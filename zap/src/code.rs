@@ -1204,9 +1204,10 @@ impl Code {
             self.xm(6, 3, slot * 16)
         }
     }
-    fn begin_helper(&mut self, id: u32) {
-        #[cfg(not(test))]
-        let _ = id;
+    fn begin_helper(&mut self, id: u32, bulk: bool) {
+        // Helper table entries have two signatures. Only copy and fill
+        // accept three integer arguments after the VM pointer.
+        debug_assert_eq!(bulk, matches!(id, crate::helpers::MEMORY_COPY | crate::helpers::MEMORY_FILL));
         #[cfg(test)]
         if !matches!(
             id,
@@ -1224,7 +1225,7 @@ impl Code {
         self.epoch += 1;
     }
     pub fn helper(&mut self, id: u32, slot: u32, imm: u64, fail: Option<Label>) {
-        self.begin_helper(id);
+        self.begin_helper(id, false);
         self.args(slot);
         if self.arm() {
             self.ai(2, imm);
@@ -1237,7 +1238,7 @@ impl Code {
     /// Only the last argument register (x3 or r9) can hold a live temporary.
     /// Writing it last keeps every source available until it is consumed.
     pub fn bulk(&mut self, id: u32, args: [Arg; 3]) {
-        self.begin_helper(id);
+        self.begin_helper(id, true);
         let regs = if self.arm() {
             [1, 2, 3] // x1, x2, x3
         } else if self.win() {

@@ -19,6 +19,8 @@ pub(crate) const RETHROW: u32 = 4;
 pub(crate) const CATCH: u32 = 5;
 pub(crate) const ATOMIC: u32 = 6;
 pub(crate) const BULK: u32 = 1; // bulk opcodes 8..17 occupy slots 9..18
+pub(crate) const MEMORY_COPY: u32 = BULK + 10;
+pub(crate) const MEMORY_FILL: u32 = BULK + 11;
 pub(crate) const ENTER: u32 = 19;
 pub(crate) const STEP: u32 = 20;
 pub(crate) const LEAVE: u32 = 21;
@@ -47,8 +49,8 @@ pub(crate) static HELPERS: [Helper; COUNT] = {
     );
     install!(t, builtin, ATOMIC, 0, 1, 2);
     install!(t, builtin, BULK, 8, 12, 14, 15, 17);
-    t[(BULK + 10) as usize] = Helper { bulk: bulk::<true> };
-    t[(BULK + 11) as usize] = Helper { bulk: bulk::<false> };
+    t[MEMORY_COPY as usize] = Helper { bulk: bulk::<true> };
+    t[MEMORY_FILL as usize] = Helper { bulk: bulk::<false> };
     t
 };
 
@@ -66,7 +68,7 @@ fn caught(vm: &mut Vm, f: impl FnOnce(&mut Vm) -> Result<u32>) -> u32 {
 }
 unsafe extern "C" fn bulk<const COPY: bool>(vm: *mut Vm, to: u32, value: u32, n: u32) -> u32 {
     caught(unsafe { &mut *vm }, |vm| {
-        let memory = &unsafe { &*vm.state }.memory;
+        let memory = unsafe { &(*vm.state).memory };
         if COPY {
             memory.copy(to as usize, value as usize, n as usize)?;
         } else {

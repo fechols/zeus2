@@ -755,8 +755,8 @@ impl Translator<'_> {
                 self.c.service = match op {
                     MemoryGrow { .. } => Some(GROW),
                     MemoryInit { .. } => Some(BULK + 8),
-                    MemoryCopy { .. } => Some(BULK + 10),
-                    MemoryFill { .. } => Some(BULK + 11),
+                    MemoryCopy { .. } => Some(MEMORY_COPY),
+                    MemoryFill { .. } => Some(MEMORY_FILL),
                     TableInit { .. } => Some(BULK + 12),
                     TableCopy { .. } => Some(BULK + 14),
                     TableGrow { .. } => Some(BULK + 15),
@@ -1438,8 +1438,8 @@ impl Translator<'_> {
                 let value = self.operand(before - 2, false);
                 let to = self.operand(before - 3, false);
                 self.settle(false);
-                let id = if matches!(op, MemoryCopy { .. }) { 10 } else { 11 };
-                self.c.bulk(BULK + id, [to, value, n]);
+                let id = if matches!(op, MemoryCopy { .. }) { MEMORY_COPY } else { MEMORY_FILL };
+                self.c.bulk(id, [to, value, n]);
                 continue;
             }
             // A function's one result, if it waits in a register or is a
