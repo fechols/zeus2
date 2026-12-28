@@ -3,6 +3,8 @@
 # Run in a POSIX shell with GNU find (Git Bash on Windows).
 #   sdk/dev.sh mygame [extra sources or compiler flags ...]
 # ZEUS_BIN overrides the packaged tools or the source tree's target/release.
+# The SDK download keeps each platform's zeus-cart in ../bin/PLATFORM; the
+# player is then the zeus2 beside it or else the one on PATH.
 set -eu
 here=$(cd "${0%/*}" && pwd)
 project=${1:?usage: sdk/dev.sh PROJECT [compiler arguments ...]}
@@ -13,10 +15,20 @@ if [ -z "${ZEUS_BIN:-}" ] && [ -z "${CARGO_TARGET_DIR:-}" ] &&
     [ -x "$here/../zeus-cart" ] && [ -x "$here/../zeus2" ]; then
     bin=$here/..
 fi
+case $(uname -s)-$(uname -m) in
+    Linux-aarch64|Linux-arm64) platform=pi5-arm64 ;;
+    Linux-*) platform=linux-x64 ;;
+    *) platform=windows-x64 ;;
+esac
+if [ -z "${ZEUS_BIN:-}" ] && [ -z "${CARGO_TARGET_DIR:-}" ] && [ -x "$here/../bin/$platform/zeus-cart" ]; then
+    bin=$here/../bin/$platform
+fi
 out=$project/.zeus
-for tool in zeus-cart zeus2; do
-    [ -x "$bin/$tool" ] || { echo "Missing $bin/$tool. Build the player and zeus-cart as described in README.md." >&2; exit 1; }
-done
+[ -x "$bin/zeus-cart" ] || { echo "Missing $bin/zeus-cart. Build the player and zeus-cart as described in README.md." >&2; exit 1; }
+player=$bin/zeus2
+if [ ! -x "$player" ]; then
+    player=$(command -v zeus2) || { echo "Missing $bin/zeus2. Put the Zeus 2 player there or on PATH." >&2; exit 1; }
+fi
 [ -f "$project/game/manifest.json" ] || { echo "Missing $project/game/manifest.json" >&2; exit 1; }
 if [ -f "$project/Cargo.toml" ]; then exec "$bin/zeus-cart" dev "$project" -- "$@"; fi
 for main in "$project"/main.c "$project"/main.cpp "$project"/main.cc "$project"/main.cxx; do
@@ -46,7 +58,7 @@ until build "$@"; do
     until changed; do :; done
 done
 echo "Watching $project. Close the player to finish."
-"$bin/zeus2" "$out/game.zcart" --watch --data "$out/data" --dev-saves &
+"$player" "$out/game.zcart" --watch --data "$out/data" --dev-saves &
 player=$!
 trap 'kill "$player" 2>/dev/null || true' EXIT
 trap 'exit 130' INT TERM

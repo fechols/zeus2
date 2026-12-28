@@ -13,12 +13,19 @@ const MAIN: &str = include_str!("starter.c");
 fn new(dir: &Path, lang: &str) -> Result<()> {
     anyhow::ensure!(matches!(lang, "c" | "cpp" | "rust"), "{USAGE}");
     let sdk = if lang == "rust" {
-        let root = std::env::current_exe()?.parent().unwrap().join("sdk/rust");
+        // Beside the packer, or two folders up in the SDK download, where
+        // each platform's packer has a folder of its own under bin/.
+        let exe = std::env::current_exe()?;
+        let folder = exe.parent().unwrap();
         let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("../sdk/rust");
+        let root = [folder.join("sdk/rust"), folder.join("../../sdk/rust")]
+            .into_iter()
+            .find(|p| p.is_dir())
+            .unwrap_or(source);
         Some(
             std::env::var_os("ZEUS_SDK")
                 .map(|p| Path::new(&p).join("rust"))
-                .unwrap_or_else(|| if root.is_dir() { root } else { source })
+                .unwrap_or(root)
                 .canonicalize()?,
         )
     } else {
@@ -189,8 +196,11 @@ fn dev(dir: &Path, options: &[&str]) -> Result<()> {
             .collect::<Vec<_>>()
     };
     rebuild()?;
-    let bin = std::env::current_exe()?.with_file_name(format!("zeus2{}", std::env::consts::EXE_SUFFIX));
-    let mut player = Command::new(bin)
+    // The player beside the packer, or else the one on PATH: the SDK
+    // download has no player in it.
+    let name = format!("zeus2{}", std::env::consts::EXE_SUFFIX);
+    let bin = std::env::current_exe()?.with_file_name(&name);
+    let mut player = Command::new(if bin.is_file() { bin } else { name.into() })
         .arg(&cart)
         .args(["--watch", "--dev-saves", "--data"])
         .arg(out.join("data"))

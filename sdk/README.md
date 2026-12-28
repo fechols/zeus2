@@ -7,7 +7,7 @@ Zeus 2 packs a wasm32 program, SPIR-V 1.6 shaders and game data in one `.zcart` 
 - For a Rust game, install Rust with Cargo and run `rustup target add wasm32-wasip1-threads`. The packaged SDK includes the bindings and support archive. A source checkout builds that archive with Python and WASI SDK 35.
 - For C17 or C++23, use [wasi-sdk 35](https://github.com/WebAssembly/wasi-sdk/releases), at `$WASI_SDK` (by default `~/opt/wasi-sdk-35.0-x86_64-windows` or `~/opt/wasi-sdk-35.0-x86_64-linux`).
 - `glslc` and `spirv-val` from the Vulkan SDK to rebuild shader binaries. The starter and examples build without them.
-- `zeus-cart` and `zeus2`, built as the main README says.
+- `zeus-cart` and `zeus2`. The SDK download has the packer for each platform in `bin/windows-x64`, `bin/linux-x64` and `bin/pi5-arm64`, next to this `sdk` folder. Put that folder on your `PATH`. The player is a separate download: put `zeus2` on your `PATH` too, or copy it beside `zeus-cart`. In a source checkout, build both as the main README says.
 
 The C and C++ scripts use a POSIX shell such as Git Bash on Windows. The Rust workflow runs directly from a terminal.
 
@@ -40,7 +40,7 @@ Rust exposes the full C ABI in `zeus::sys`, owning GPU and media types in `zeus:
 
 `sdk/dev.sh` builds and packs the project, starts it with `--watch --dev-saves` and rebuilds whenever you save a file in the project or the SDK. A build that fails leaves the previous cartridge running. It looks for `main.c`, `main.cpp`, `main.cc` or `main.cxx`, passes any further arguments to the compiler (`sh sdk/dev.sh mygame mygame/world.c -g`) and keeps its cartridge and data in `mygame/.zeus`. It needs GNU `find`, which Git Bash includes.
 
-Keep `zeus2` and `zeus-cart` together beside the packaged `sdk` folder. In a source checkout the script uses `target/release`. Set `ZEUS_BIN` to choose the folder explicitly. It takes precedence over `$CARGO_TARGET_DIR/release` and both default locations.
+In the SDK download the script uses the `zeus-cart` in `bin/` for your platform, and the `zeus2` beside it or else the one on your `PATH`. `zeus2` and `zeus-cart` together beside the `sdk` folder work as well. In a source checkout the script uses `target/release`. Set `ZEUS_BIN` to choose the folder explicitly. It takes precedence over `$CARGO_TARGET_DIR/release` and the default locations.
 
 The same steps by hand:
 

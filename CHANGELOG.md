@@ -1,10 +1,15 @@
 # Changes
 
-## Unreleased
+## 0.1.0
+
+December 28, 2026. The first release: an offline console for Windows, Linux and Raspberry Pi 5 that plays version 3 `.zcart` cartridges (WASM32, SPIR-V 1.6, WebGPU, Web Audio), each in a process of its own.
+
+Downloads: a packed player for Windows x64, Linux x64 and Raspberry Pi 5, the SDK with `zeus-cart` for all three, and the player's source.
+
+### Display, async work and isolation
 
 - Games can choose a render height, opt into wider pictures up to 32:9 and switch among integer, point, bilinear, bicubic and FSR1 scaling. Spin and Stress respond to live aspect changes. The new FXAA example filters the scene before drawing its HUD.
 - The display settings and pause menu can simulate narrower or wider monitors. `--display-size WIDTHxHEIGHT` overrides the aspect for one run, including headless tests. Both fullscreen modes keep ultrawide desktops at their current resolution.
-
 - Added opt-in asynchronous GPU uploads, surface configuration and Web Audio preparation. The standard WebGPU functions and existing cartridge imports stay available.
 - C++23 and Rust can await animation timestamps, decoded video frames, decoder capacity and audio source completion. Games can reset rumble and listen for sensor, pointer lock and audio state events.
 - Suspending an audio context before it first renders notifies its state listeners. The context starts and stops then, but reads as suspended before and after, so the change went unreported.
@@ -23,10 +28,6 @@
 - Rebuild games against the new async ABI. C uses `WebPromise`, C++23 adds owning handles and coroutine futures, and Rust uses `Future` and `Arc`. WebGPU keeps `WGPUFuture` and requires async pipeline creation.
 - Asset, storage, compression, audio and video work can overlap gameplay. Checkpoints commit in order and the console drains final saves during shutdown.
 - Windowed games use display-synchronized FIFO. Display refresh replaces No limit. Headless runs drain asynchronous GPU copies in order.
-
-## 0.1.0
-
-The first release: an offline console for Windows, Linux and Raspberry Pi 5 that plays version 3 `.zcart` cartridges (WASM32, SPIR-V 1.6, WebGPU, Web Audio), each in a process of its own.
 
 What changed since the last development build:
 
