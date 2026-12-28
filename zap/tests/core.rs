@@ -197,6 +197,45 @@ fn compilation_progress_determinism_and_validation() -> Result<()> {
 }
 
 #[test]
+fn unsigned_word_constant_division() -> Result<()> {
+    let mut divisors = vec![1, 2, 3, 7, 12, 31, 5461, 30704, 0x8000_0001, u32::MAX];
+    for k in 2..32 {
+        divisors.extend([(1 << k) - 1, 1 << k, (1 << k) + 1]);
+    }
+    divisors.sort_unstable();
+    divisors.dedup();
+    let mut wat = String::from("(module");
+    for d in &divisors {
+        wat += &format!(
+            r#"(func (export "{d}") (param i32) (result i32 i32)
+                loop
+                    local.get 0 i32.const {d} i32.div_u
+                    local.get 0 i32.const {d} i32.rem_u local.tee 0 return
+                end unreachable)"#
+        );
+    }
+    wat += r#"(func (export "zero") (param i32) (result i32)
+                local.get 0 i32.const 0 i32.div_u))"#;
+    let mut i = instance(&wat)?;
+    assert!(i.call::<_, u32>("zero", 42u32).is_err());
+    let mut seed = 1234u32;
+    for d in divisors {
+        let name = d.to_string();
+        let last = u32::MAX / d * d;
+        for n in [0, 1, d - 1, d, d.wrapping_add(1), last - 1, last, u32::MAX]
+            .into_iter()
+            .chain((0..32).map(|_| {
+                seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                seed
+            }))
+        {
+            assert_eq!(i.call::<_, (u32, u32)>(&name, n)?, (n / d, n % d), "{n} / {d}");
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn constant_divisors_and_frame_aliases() -> Result<()> {
     let ds = [
         1,
@@ -266,6 +305,34 @@ fn constant_divisors_and_frame_aliases() -> Result<()> {
         i.call::<_, u128>("shuffle", (1u128, 2u128))?,
         0x00000001000000010000000200000001
     );
+    Ok(())
+}
+
+#[test]
+fn bulk_arguments_and_values_live_across_calls() -> Result<()> {
+    let mut i = instance(
+        r#"(module (memory 1 1 shared)
+          (func (export "run") (param i32 i32 i32) (result i32 i32)
+            local.get 2 i32.const 11 i32.add
+            local.get 1 i32.const 8 i32.add
+            local.get 2 i32.const 1 i32.add
+            i32.const 96 memory.fill
+            local.get 0 i32.const 4 i32.add
+            local.get 1 i32.const 8 i32.add
+            local.get 2 i32.const 255 i32.and
+            memory.copy
+            local.get 0 i32.const 4 i32.add i32.load8_u))"#,
+    )?;
+    let mem = i.memory().clone();
+    let mut got = [0; 128];
+    for (to, from) in [(0, 256), (260, 256), (252, 256), (3, 12)] {
+        mem.write(0, &[0; 512])?;
+        assert_eq!(i.call::<_, (u32, u32)>("run", (to, from, 0x14cu32))?, (343, 0x4d));
+        mem.read(to as u64 + 4, &mut got)?;
+        assert_eq!(&got[..76], &[0x4d; 76]);
+    }
+    assert!(i.call::<_, (u32, u32)>("run", (65532, 256, 76)).is_err());
+    assert!(i.call::<_, (u32, u32)>("run", (0, 65528, 76)).is_err());
     Ok(())
 }
 
@@ -1390,7 +1457,8 @@ fn a_branch_over_a_megabyte_of_code() -> Result<()> {
     }
     let mut i = instance(&wat)?;
     assert_eq!(i.call::<_, i32>("far", (7, 1))?, 7);
-    assert_eq!(i.call::<_, i32>("far", (7, 0))?, 7i32.wrapping_add(many * 0x12345));
+    let expected = 0x12345_i32.wrapping_mul(many).wrapping_add(7);
+    assert_eq!(i.call::<_, i32>("far", (7, 0))?, expected);
     Ok(())
 }
 

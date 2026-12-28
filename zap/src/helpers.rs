@@ -19,6 +19,8 @@ pub(crate) const RETHROW: u32 = 4;
 pub(crate) const CATCH: u32 = 5;
 pub(crate) const ATOMIC: u32 = 6;
 pub(crate) const BULK: u32 = 1; // bulk opcodes 8..17 occupy slots 9..18
+pub(crate) const MEMORY_COPY: u32 = BULK + 10;
+pub(crate) const MEMORY_FILL: u32 = BULK + 11;
 pub(crate) const ENTER: u32 = 19;
 pub(crate) const STEP: u32 = 20;
 pub(crate) const LEAVE: u32 = 21;
@@ -29,7 +31,7 @@ unsafe extern "C" fn invalid(_: *mut Vm, _: *mut u128, _: u64) -> u32 {
     ERROR
 }
 macro_rules! install {
-    ($t:ident,$f:ident,$base:expr, $($i:expr),+)=>{$($t[($base+$i) as usize]=$f::<{$base+$i}>;)+};
+    ($t:ident,$f:ident,$base:expr, $($i:expr),+)=>{$($t[($base+$i) as usize]=Helper { call: $f::<{$base+$i}> };)+};
 }
 unsafe extern "C" fn trace(vm: *mut Vm, status: *mut u128, index: u64) -> u32 {
     // This helper's second ABI slot carries an integer status, never a pointer.
@@ -40,13 +42,15 @@ unsafe extern "C" fn trace(vm: *mut Vm, status: *mut u128, index: u64) -> u32 {
     status as usize as u32
 }
 pub(crate) static HELPERS: [Helper; COUNT] = {
-    let mut t = [invalid as Helper; COUNT];
-    t[TRACE as usize] = trace;
+    let mut t = [Helper { call: invalid }; COUNT];
+    t[TRACE as usize] = Helper { call: trace };
     install!(
         t, builtin, 0, GROW, HOST, ZERO, THROW, RETHROW, CATCH, ENTER, STEP, LEAVE, TICK
     );
     install!(t, builtin, ATOMIC, 0, 1, 2);
-    install!(t, builtin, BULK, 8, 10, 11, 12, 14, 15, 17);
+    install!(t, builtin, BULK, 8, 12, 14, 15, 17);
+    t[MEMORY_COPY as usize] = Helper { bulk: bulk::<true> };
+    t[MEMORY_FILL as usize] = Helper { bulk: bulk::<false> };
     t
 };
 
@@ -54,9 +58,27 @@ fn report(vm: &mut Vm, e: anyhow::Error) -> u32 {
     unsafe { (*vm.state).error = Some(e) };
     ERROR
 }
+#[inline]
+fn caught(vm: &mut Vm, f: impl FnOnce(&mut Vm) -> Result<u32>) -> u32 {
+    match catch_unwind(AssertUnwindSafe(|| f(vm))) {
+        Ok(Ok(status)) => status,
+        Ok(Err(e)) => report(vm, e),
+        Err(_) => report(vm, anyhow::anyhow!("host callback panicked")),
+    }
+}
+unsafe extern "C" fn bulk<const COPY: bool>(vm: *mut Vm, to: u32, value: u32, n: u32) -> u32 {
+    caught(unsafe { &mut *vm }, |vm| {
+        let memory = unsafe { &(*vm.state).memory };
+        if COPY {
+            memory.copy(to as usize, value as usize, n as usize)?;
+        } else {
+            memory.fill(to as usize, value as u8, n as usize)?;
+        }
+        Ok(OK)
+    })
+}
 unsafe extern "C" fn builtin<const ID: u32>(vm: *mut Vm, p: *mut u128, imm: u64) -> u32 {
-    let vm = unsafe { &mut *vm };
-    let result = catch_unwind(AssertUnwindSafe(|| -> Result<u32> {
+    caught(unsafe { &mut *vm }, |vm| {
         if (ENTER..=TICK).contains(&ID) {
             use crate::Event;
             if ID == TICK && imm != 0 {
@@ -127,17 +149,6 @@ unsafe extern "C" fn builtin<const ID: u32>(vm: *mut Vm, p: *mut u128, imm: u64)
         }
         let st = unsafe { &mut *vm.state };
         let m = &st.module.0.meta;
-        // Keep the two memory loops out of the table/segment dispatcher.
-        // Both have exactly three i32 operands and no result slots.
-        if ID == BULK + 10 || ID == BULK + 11 {
-            let [to, value, n] = unsafe { *p.cast::<[u128; 3]>() }.map(|v| v as u32 as usize);
-            if ID == BULK + 10 {
-                st.memory.copy(to, value, n)?;
-            } else {
-                st.memory.fill(to, value as u8, n)?;
-            }
-            return Ok(OK);
-        }
         match ID {
             ZERO => unsafe { p.write_bytes(0, imm as usize) },
             THROW => {
@@ -188,12 +199,7 @@ unsafe extern "C" fn builtin<const ID: u32>(vm: *mut Vm, p: *mut u128, imm: u64)
             _ => misc(ID, st, unsafe { &mut *p.cast::<[u128; 3]>() }, imm)?,
         }
         Ok(OK)
-    }));
-    match result {
-        Ok(Ok(status)) => status,
-        Ok(Err(e)) => report(vm, e),
-        Err(_) => report(vm, anyhow::anyhow!("host callback panicked")),
-    }
+    })
 }
 
 fn range(start: usize, len: usize, limit: usize) -> Result<std::ops::Range<usize>> {

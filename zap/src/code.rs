@@ -26,7 +26,9 @@
 //!
 //! - A lowering writes the registers of the first row and the register it
 //!   was given for its result. It may read an operand from any other, and
-//!   only `Code::call` and `Code::helper` write those of the second row.
+//!   only `Code::call`, `Code::helper` and `Code::bulk` write the second row.
+//!   `Code::bulk` also writes the last argument into r9 on Windows or
+//!   x3 on AArch64 after consuming all the other pending values.
 //! - On x64 a sequence that needs one of xmm2 to xmm5 puts `scratch`
 //!   around its use, which saves whatever is there. Its operands are read
 //!   into xmm0 and xmm1 first.
@@ -587,12 +589,14 @@ impl Code {
     }
     /// The same in its VEX form, which writes `reg` and reads `first` and
     /// `rm`. `pp` stands for the prefix: 1 for 66, 2 for F3, 3 for F2.
+    /// Opcodes starting at 0x100 and 0x200 use the 0F 38 and 0F 3A maps.
     fn vex(&mut self, pp: u8, op: u32, reg: u8, first: u8, rm: Arg) {
         let high = matches!(rm, Arg::Fp(r) if r >= 8);
         let last = ((!first & 15) << 3) | pp;
         let r = ((reg < 8) as u8) << 7;
         if high || op > 0xff {
-            self.x(&[0xc4, r | 0x40 | (!high as u8) << 5 | if op > 0xff { 2 } else { 1 }, last, op as u8])
+            let map = 1 + (op >> 8) as u8;
+            self.x(&[0xc4, r | 0x40 | (!high as u8) << 5 | map, last, op as u8])
         } else {
             self.x(&[0xc5, r | last, op as u8])
         }
@@ -1021,8 +1025,16 @@ impl Code {
         {
             return;
         }
+        let dst = if self.arm() { Self::gpr(reg) as u8 } else { Self::xreg(reg) };
+        self.move_to(dst, src);
+        if self.top == Some(HELD | reg as u32) {
+            self.top = None
+        }
+    }
+    /// Move an integer operand to a physical register.
+    fn move_to(&mut self, dst: u8, src: Arg) {
         if self.arm() {
-            let rd = Self::gpr(reg);
+            let rd = dst as u32;
             match src {
                 Arg::Imm(v) => self.ai(rd, v),
                 Arg::Slot(i) => self.amem(0xf9400000, rd, 19, i * 16, 3),
@@ -1032,33 +1044,30 @@ impl Code {
             }
         } else {
             // (Straight to the register, past rax, from wherever it is.)
-            let d = Self::xr(reg);
+            let d = dst & 7;
             match src {
                 // No flags are live when assigning an integer register.
                 Arg::Imm(0) => {
-                    if Self::rex_b(reg) != 0 {
+                    if dst >= 8 {
                         self.x(&[0x45])
                     }
                     self.x(&[0x31, 0xc0 | d << 3 | d])
                 }
-                Arg::Imm(v) => self.xi(Self::xreg(reg), v),
+                Arg::Imm(v) => self.xi(dst, v),
                 // (One that the result register also holds comes from
                 // there: a move sooner for whatever waits on it.)
                 Arg::Reg(r) if !self.is_top(src) => {
-                    self.x(&[0x48 | Self::rex_r(r) | Self::rex_b(reg), 0x89, 0xc0 | Self::xr(r) << 3 | d])
+                    self.x(&[0x48 | Self::rex_r(r) | (dst >> 3), 0x89, 0xc0 | Self::xr(r) << 3 | d])
                 }
                 Arg::Slot(i) if !self.is_top(src) => {
-                    self.x(&[0x48 | Self::rex_r(reg), 0x8b]);
+                    self.x(&[0x48 | (dst >> 3) << 2, 0x8b]);
                     self.xm(d, 3, i * 16)
                 }
                 _ => {
                     self.load(0, src);
-                    self.x(&[0x48 | Self::rex_b(reg), 0x89, 0xc0 | d])
+                    self.x(&[0x48 | (dst >> 3), 0x89, 0xc0 | d])
                 }
             }
-        }
-        if self.top == Some(HELD | reg as u32) {
-            self.top = None
         }
     }
     pub fn clear_locals(&mut self, from: u32, to: u32, locations: &[u8]) {
@@ -1195,7 +1204,10 @@ impl Code {
             self.xm(6, 3, slot * 16)
         }
     }
-    pub fn helper(&mut self, id: u32, slot: u32, imm: u64, fail: Option<Label>) {
+    fn begin_helper(&mut self, id: u32, bulk: bool) {
+        // Helper table entries have two signatures. Only copy and fill
+        // accept three integer arguments after the VM pointer.
+        debug_assert_eq!(bulk, matches!(id, crate::helpers::MEMORY_COPY | crate::helpers::MEMORY_FILL));
         #[cfg(test)]
         if !matches!(
             id,
@@ -1211,14 +1223,46 @@ impl Code {
         self.spill(true);
         self.near = None;
         self.epoch += 1;
+    }
+    pub fn helper(&mut self, id: u32, slot: u32, imm: u64, fail: Option<Label>) {
+        self.begin_helper(id, false);
         self.args(slot);
         if self.arm() {
             self.ai(2, imm);
+        } else {
+            self.xi(if self.win() { 8 } else { 2 }, imm);
+        }
+        self.invoke_helper(id, fail)
+    }
+    /// memory.copy and memory.fill take three i32s and return no values.
+    /// Only the last argument register (x3 or r9) can hold a live temporary.
+    /// Writing it last keeps every source available until it is consumed.
+    pub fn bulk(&mut self, id: u32, args: [Arg; 3]) {
+        self.begin_helper(id, true);
+        let regs = if self.arm() {
+            [1, 2, 3] // x1, x2, x3
+        } else if self.win() {
+            [2, 8, 9] // rdx, r8, r9
+        } else {
+            [6, 2, 1] // rsi, rdx, rcx
+        };
+        for (dst, arg) in regs.into_iter().zip(args) {
+            self.move_to(dst, arg);
+        }
+        self.top = None;
+        if self.arm() {
+            self.w(0xaa1403e0); // mov x0,x20
+        } else {
+            self.x(&[0x48, 0x89, if self.win() { 0xe9 } else { 0xef }]);
+        }
+        self.invoke_helper(id, Some(self.exit))
+    }
+    fn invoke_helper(&mut self, id: u32, fail: Option<Label>) {
+        if self.arm() {
             self.w(0xf9400289);
             self.amem(0xf9400000, 9, 9, id * 8, 3);
             self.w(0xd63f0120)
         } else {
-            self.xi(if self.win() { 8 } else { 2 }, imm);
             self.x(&[0x48, 0x8b, 0x45, 0, 0xff]);
             self.xm(2, 0, id * 8)
         }
@@ -2749,6 +2793,9 @@ impl Code {
     pub fn fp_compare(&mut self, slot: u32, op: u8, a: Arg, b: Arg) {
         let double = op >= 0x61;
         let k = op - if double { 0x61 } else { 0x5b };
+        if k < 2 {
+            return self.numeric(op, a, b, slot);
+        }
         let (x, y) = if k == 2 || k == 4 { (b, a) } else { (a, b) };
         self.fload(0, x);
         self.fload(1, y);
@@ -2798,10 +2845,17 @@ impl Code {
         }
         self.store(s)
     }
-    /// A float `select` on an integer condition, to register `dst`, on
-    /// AArch64: the floats stay where floats are. (On x64 the integer
-    /// form with its `cmov` is the faster one, measured.)
+    /// A float `select` on an integer condition, to register `dst`.
     pub fn fp_pick(&mut self, yes: Arg, no: Arg, cond: Arg, dst: u8) {
+        if !self.arm() {
+            let (Arg::Slot(c), Arg::Slot(n)) = (cond, no) else { unreachable!() };
+            self.load(0, yes);
+            self.x(&[0x83]);
+            self.xm(7, 3, c * 16);
+            self.x(&[0, 0x48, 15, 0x44]); // cmp dword [cond],0; cmovz rax,[no]
+            self.xm(0, 3, n * 16);
+            return self.vload(dst, Arg::Top);
+        }
         // (Not `arm_src`: its register 31 for a zero is the stack
         // pointer to a compare with a constant.)
         let c = match cond {
@@ -2882,8 +2936,32 @@ impl Code {
             return;
         }
         if !wide {
-            self.x(&[0x89, 0xc0])
+            // For p = 2^(32+k), k = floor(log2 d), round p/d up if the
+            // error in d*m is at most 2^k. Then n*m overshoots n*p/d
+            // by less than p/d, too little to cross a quotient boundary.
+            // Otherwise round down and use (n+1)*m. Its error is
+            // (p - (n+1)*(p % d))/d, also in [0,p/d). The full product
+            // fits in 64 bits even when n+1 is 2^32.
+            let k = d.ilog2();
+            let power = 1u64 << (32 + k);
+            let down = d - power % d > 1 << k;
+            let m = power / d + u64::from(!down);
+            self.xi(1, m);
+            // Zero-extend into edx for a remainder, keeping eax intact.
+            let q = if rem { 2 } else { 0 };
+            self.x(&[0x89, 0xc0 | q, 0x48, 15, 0xaf, 0xc1 | (q << 3)]);
+            if down {
+                self.x(&[0x48, 0x01, 0xc8 | q]) // add q,rcx
+            }
+            self.x(&[0x48, 0xc1, 0xe8 | q, 32 + k as u8]);
+            if rem {
+                self.x(&[0x69, 0xd2]); // imul edx,edx,d
+                self.w(d as u32);
+                self.x(&[0x29, 0xd0]) // sub eax,edx
+            }
+            return;
         }
+        // The 64-bit reciprocal may need one extra bit.
         let shift = d.ilog2();
         let power = 1u128 << (64 + shift);
         let m = power / d as u128;
@@ -2913,8 +2991,13 @@ impl Code {
 }
 
 impl Code {
-    // Use a mask (SSE2) or FCSEL (AArch64) for comparison immediately
-    // consumed by select. Ordered comparisons leave NaNs on the false arm.
+    // VBLENDVPS/PD selects the second source where xmm0 has a sign bit.
+    fn blend(&mut self, double: bool, dst: u8, first: u8, second: Arg) {
+        self.vex(1, if double { 0x24b } else { 0x24a }, dst, first, second);
+        self.x(&[0]);
+    }
+
+    // An unordered comparison selects the true arm only for ne.
     pub fn fp_select(&mut self, op: u8, a: Arg, b: Arg, yes: Arg, no: Arg, dst: u8) {
         let double = op >= 0x61;
         let k = op - if double { 0x61 } else { 0x5b };
@@ -2925,7 +3008,7 @@ impl Code {
             self.w(0x1e202000 | (rn << 5) | (rm << 16) | ((double as u32) << 22));
             let rn = self.scalar_src(yes, 0);
             let rm = self.scalar_src(no, 1);
-            let cc = if k >= 4 { 9 } else { 4 };
+            let cc = [0, 1, 4, 4, 9, 9][k as usize];
             self.w(0x1e200c00
                 | (rn << 5)
                 | (rm << 16)
@@ -2950,17 +3033,15 @@ impl Code {
             // opposite.)
             let blend = self.cpu.sse41 && !matches!(no, Arg::Imm(0));
             let over = blend && matches!(yes, Arg::Imm(_));
-            self.fload(0, x);
-            self.fload(1, y);
-            self.x(&[
-                if double { 0xf2 } else { 0xf3 },
-                15,
-                0xc2,
-                0xc1,
-                if k >= 4 { 2 } else { 1 } | if over { 4 } else { 0 },
-            ]);
+            let predicate = [0, 4, 1, 1, 2, 2][k as usize];
+            self.fp_binary(double, 0xc2, x, y, 0);
+            self.x(&[predicate ^ if over { 4 } else { 0 }]);
             if blend {
                 let (under, top) = if over { (yes, no) } else { (no, yes) };
+                if self.cpu.avx {
+                    let first = self.scalar_src(under, 1);
+                    return self.blend(double, dst, first as u8, top);
+                }
                 self.fload(1, under);
                 self.xmm_op(0x66, if double { 0x115 } else { 0x114 }, 1, top); // blendvps xmm1,top
                 return self.vload(dst, Arg::Fp(1));

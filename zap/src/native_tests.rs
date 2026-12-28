@@ -601,6 +601,85 @@ fn bulk_alignment_overlap_and_sentinels() -> Result<()> {
 }
 
 #[test]
+fn float_selection_bits() -> Result<()> {
+    let bytes = wat::parse_str(
+        r#"(module
+            (func (export "eq") (param f64 f64 f64 f64) (result i64)
+                local.get 2 local.get 3 local.get 0 local.get 1 f64.eq select
+                i64.reinterpret_f64)
+            (func (export "ne") (param f32 f32 f32) (result i32)
+                f32.const -0.0 local.get 2 local.get 0 local.get 1 f32.ne select
+                i32.reinterpret_f32)
+            (func (export "mask") (param f64 f64 i32) (result i64)
+                local.get 0 local.get 0 f64.add local.get 1 local.get 2 select
+                i64.reinterpret_f64)
+            (func (export "alias") (param f32 f32) (result i32)
+                loop
+                    local.get 0 local.get 1 local.get 0 local.get 1 f32.ne select local.set 1
+                    local.get 1 i32.reinterpret_f32 return
+                end unreachable))"#,
+    )?;
+    let nan = f64::from_bits(0x7ff8_0000_0000_0123);
+    let single = f32::from_bits(0x7fc0_1234);
+    for e in engines() {
+        let mut i = instantiate(&e, &bytes);
+        for (x, y) in [(0.0, -0.0), (3.0, 4.0), (nan, nan), (1.0, nan), (nan, 1.0)] {
+            let expected = if x == y { nan } else { -0.0 };
+            assert_eq!(i.call::<_, u64>("eq", (x, y, nan, -0.0f64))?, expected.to_bits());
+            let (x, y) = (x as f32, y as f32);
+            let expected = if x != y { -0.0 } else { single };
+            assert_eq!(i.call::<_, u32>("ne", (x, y, single))?, expected.to_bits());
+            let expected = if x != y { x } else { y };
+            assert_eq!(i.call::<_, u32>("alias", (x, y))?, expected.to_bits());
+        }
+        for cond in [0u32, 1, 2, 1 << 31, u32::MAX] {
+            let expected = if cond == 0 { nan } else { 6.0 };
+            assert_eq!(i.call::<_, u64>("mask", (3.0f64, nan, cond))?, expected.to_bits());
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn scalar_and_bulk_instruction_selection() -> Result<()> {
+    let wasm = wat::parse_str(
+        r#"(module (memory 1 2 shared)
+            (func (param i32 i32)
+                local.get 0 local.get 1 i32.const 96 memory.copy
+                local.get 0 i32.const 0 i32.const 160 memory.fill)
+            (func (param f32 f32 f32 f32) (result f32)
+                local.get 0 local.get 1 local.get 2 local.get 3 f32.ne select)
+            (func (param i32) (result i32)
+                local.get 0 i32.const 7 i32.div_u))"#,
+    )?;
+    // Compile only. These checks cover all three ABIs on every test host.
+    for target in [Target::Aarch64Linux, Target::X64Windows, Target::X64Linux] {
+        let mut e = Engine::new(Config { target, threads: 1, ..Default::default() })?;
+        e.cpu = Cpu { avx: true, sse41: true, ..Cpu::default() };
+        let module = e.compile(&wasm)?;
+        let code = module.native_code();
+        if target == Target::Aarch64Linux {
+            let words = code.as_chunks::<4>().0.iter().copied().map(u32::from_le_bytes);
+            for len in [96, 160] {
+                assert!(words.clone().any(|w| w == 0xd280_0003 | (len << 5))); // mov x3,#len
+            }
+            assert!(words.clone().any(|w| w & 0xffe0_fc00 == 0x1e20_1c00)); // fcsel ...,ne
+            assert!(words.clone().any(|w| w & 0xffe0_fc00 == 0x1ac0_0800)); // udiv
+        } else {
+            for len in [96, 160] {
+                // mov r9d,#len on Windows and mov ecx,#len on Linux.
+                let mov = [0x41, 0xb9, len, 0, 0, 0];
+                let ins = &mov[usize::from(target == Target::X64Linux)..];
+                assert!(code.windows(ins.len()).any(|w| w == ins));
+            }
+            assert!(code.windows(4).any(|w| w[0] == 0xc4 && w[1] & 31 == 3 && w[3] == 0x4a));
+            assert!(code.windows(4).any(|w| w == [0x48, 15, 0xaf, 0xc1])); // imul rax,rcx
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn loop_instruction_selection() -> Result<()> {
     let bytes = wat::parse_str(
         r#"(module (func (param i32 i32 f32) (result i32 f32)
@@ -627,6 +706,97 @@ fn loop_instruction_selection() -> Result<()> {
             let bits = 0.2f32.to_le_bytes();
             assert_eq!(code.windows(4).filter(|w| *w == bits).count(), 1);
         }
+    }
+    Ok(())
+}
+
+// In the two loops below the accumulator is set just before call 0.
+// A result produced in the local's register leaves local.set no code to emit.
+fn writes_accumulator(bytes: &[u8], target: Target, local: u8) -> Result<bool> {
+    let set = bytes
+        .windows(4)
+        .position(|w| w == [0x21, local, 0x10, 0])
+        .unwrap() as u32;
+    let e = Engine::build(Config {
+        target,
+        address_map: true,
+        threads: 1,
+        ..Default::default()
+    })?;
+    let m = e.compile(bytes)?;
+    let mut sites = m.address_map().unwrap();
+    let (start, _) = sites.find(|&(_, pc)| pc == Some(set)).unwrap();
+    Ok(sites.next() == Some((start, Some(set + 2))))
+}
+
+#[test]
+fn integer_registers_in_medium_loops() -> Result<()> {
+    // Eight locals get more static references than the loop accumulator.
+    let mut init = String::new();
+    for i in 1..=8 {
+        init.push_str(&format!("local.get {i} i32.const 1 i32.add local.set {i} ").repeat(2));
+    }
+    let body = |padding| {
+        wat::parse_str(format!(
+            r#"(module
+                (func $scratch (local i32) loop i32.const 7 local.set 0 end)
+                (func (export "run") (param i32) (result i32) (local i32 i32 i32 i32 i32 i32 i32 i32 i32)
+                    {init} {}
+                    loop
+                        local.get 9 i32.const 3 i32.add local.set 9
+                        call $scratch
+                        local.get 0 i32.const 1 i32.sub local.tee 0 br_if 0
+                    end
+                    local.get 1 local.get 9 i32.add))"#,
+            "nop ".repeat(padding)
+        ))
+    };
+    for padding in [1100, 4100] {
+        let bytes = body(padding)?;
+        for target in [Target::X64Windows, Target::Aarch64Linux, Target::X64Linux] {
+            let expected = target == Target::X64Windows && padding == 1100;
+            assert_eq!(writes_accumulator(&bytes, target, 9)?, expected);
+        }
+        for engine in engines() {
+            let mut i = instantiate(&engine, &bytes);
+            assert_eq!(i.call::<_, i32>("run", 19)?, 59);
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn preserved_float_follows_the_loop() -> Result<()> {
+    // Each cold local has more static references than the accumulator.
+    // Two calls per iteration make a volatile register too expensive.
+    let mut body = String::new();
+    for i in 1..=10 {
+        body.push_str(&format!(
+            "local.get {i} f64.const {i} f64.add local.set {i} "
+        ));
+    }
+    let mut sum = String::from("local.get 11 ");
+    for i in 1..=10 {
+        sum.push_str(&format!("local.get {i} local.get {i} f64.add f64.add "));
+    }
+    let locals = "(local f64)".repeat(11);
+    let bytes = wat::parse_str(format!(
+        r#"(module
+            (func $scratch {locals} loop {body} end)
+            (func (export "run") (param i32) (result f64) {locals}
+                {body}
+                loop
+                    local.get 11 f64.const 2 f64.add local.set 11
+                    call $scratch call $scratch
+                    local.get 0 i32.const 1 i32.sub local.tee 0 br_if 0
+                end
+                {sum}))"#
+    ))?;
+    assert!(writes_accumulator(&bytes, Target::X64Windows, 11)?);
+    assert!(!writes_accumulator(&bytes, Target::Aarch64Linux, 11)?);
+    for engine in engines() {
+        let mut i = instantiate(&engine, &bytes);
+        assert_eq!(i.call::<_, f64>("run", 19)?, 148.0);
     }
     Ok(())
 }
