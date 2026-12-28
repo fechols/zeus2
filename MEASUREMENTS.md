@@ -593,6 +593,56 @@ On the Pi, two interrupted adaptive attempts were discarded. Both 79-second runs
 * On the Pi, using a reciprocal multiply for unsigned 32-bit constants slowed `hash` by 1.43% across five pairs. The Pi retains `UDIV`. The x64 code uses a 64-bit product for nonzero divisors other than powers of two. The tests include the largest numerator, divisors on both sides of powers of two, the last exact multiple and a zero-divisor trap.
 * On the Pi, the register calls moved the start of `aabb` from byte 1,872 to 1,852. Its 5,856 bytes were identical. In five pairs its median rose from 334.5 to 366.3 ms while `blocks` fell from 209.6 to 199.4 ms. Aligning loop headers to 16 or 32 bytes and aligning large function entries to 64 bytes each recovered some of the loss in `aabb`. None improved the full suite over the baseline in two-pair trials. The 32-byte loop alignment also slowed `calls` by 6.2%. Zap adds no alignment padding for these cases.
 
+### Loop weights for integer and preserved floating-point locals
+
+December 28, 2026. Windows x64 now uses loop depth to rank preserved floating-point locals in small functions and integer locals in medium functions. On the Ryzen 9 5900XT the combined time fell in both comparisons, and compilation stayed within the 5% budget. The Pi 5 keeps its previous allocation policy. Its kernel gains did not translate into a repeatable improvement with the game weighted equally. Linux x64 also keeps its previous policy.
+
+In the table, “both” means both allocation changes and “integers” means only the integer change. The baseline was `7a91d5d`. Each set used the same fixed Standard Chopper 2 cartridge from `7c46a74`, with seven windowed flight pairs (16 seconds on Windows, 30 on the Pi), five pairs of all 13 kernels and eleven pairs compiling the game with `--interruptible`. The first set also ran five physics pairs. Builds alternated within each set. The second set started with the candidate. Runs overlapping detected build or player activity were retried.
+
+The table shows paired time changes. Lower is better. As in `tools/benchmark-zap.py`, the game score takes the geometric mean of the median ratios for p95 picture interval and rank 1 CPU time per fresh picture. The suite score takes the median ratio of the kernel geometric means. The combined score takes the geometric mean of game and suite.
+
+| Target and trial | p95 interval | CPU per picture | Game | Kernels | Combined | Compile |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Windows, both, set 1 | −1.25% | −1.10% | −1.17% | −0.65% | −0.91% | +1.51% |
+| Windows, both, set 2 | −0.18% | −1.91% | −1.05% | +0.02% | −0.51% | +1.75% |
+| Pi, both, set 1 | −0.41% | +0.13% | −0.14% | −0.27% | −0.20% | +1.65% |
+| Pi, both, set 2 | +0.03% | +1.36% | +0.69% | −0.26% | +0.22% | +1.89% |
+| Pi, integers, set 1 | 0.00% | +1.80% | +0.90% | −0.28% | +0.31% | +0.45% |
+| Pi, integers, set 2 | −0.07% | −1.32% | −0.69% | −0.29% | −0.49% | +1.20% |
+
+On Windows, render-thread cycles per fresh picture fell 2.58% and 1.23%. Substituting cycles for CPU time gives combined changes of −1.28% and −0.34%. Both builds stayed near 60 FPS with no audio underruns. The baseline missed one host input tick. The candidate missed none. The Windows kernel result alone was mixed. Even kernels with identical instructions and offsets varied across runs.
+
+The Windows game image shrank from 16,167,624 to 16,164,534 bytes. With the target selection in place, two more 11-pair Windows checks measured +3.94% and +4.08% compilation time. The second check had median times of 41.3 and 43.0 ms. These small runtime improvements use most of the compile-time allowance.
+
+#### Allocation and frame accesses
+
+* In small loops on Windows, Zap reused existing counts when more than ten locals competed for the preserved XMM registers. The limit was 1,024 Wasm bytes per body. This trial by itself left the kernel image unchanged and added 63 bytes to the Windows game image.
+* For bodies of 1,025 to 4,096 bytes with a likely loop and more integer candidates than registers, Zap kept the leading local from the byte counts. It ranked the rest by loop depth using at most one operator scan. The leading local can hold a base address used throughout an unrolled section.
+* Carrying operands across the fallthrough of a `br_if` with no target arguments saved 8 to 10 bytes in small examples. It left the entire game, physics and kernel images byte-for-byte identical on both machines. Zap keeps the original branch lowering.
+
+Direct frame references in the `vec` point loop fell from 24 to 20 on Windows and from five to zero on the Pi. The loop went from 125 to 123 instructions on Windows and 109 to 104 on the Pi. Across the entire game, static frame references increased from 640,624 to 651,593 on Windows and from 541,292 to 551,256 in the Pi integer trial. These counts include direct RBX-relative memory operands on Windows and immediate scalar and vector loads and stores based on X19 on the Pi. Each instruction counts once regardless of loop iterations.
+
+On the Pi, five additional pairs measured −4.51% for `vec` and +1.32% for `interp`. The new `vec` started eight bytes later and took 663 ms. Moving the original code by eight bytes left it near 694 ms. The game still ran near 54 FPS at fixed detail with occasional audio underruns and missed input ticks in both builds.
+
+#### Layout diagnostic
+
+Two sweeps moved the kernel code as a unit by 0, 4, 8, 16, 32, 48, 56 and 60 bytes, plus 21 bytes on Windows and 20 on the Pi to recover the old `aabb` position. The second sweep reversed the order. The instructions and relative function addresses matched the unshifted module at every offset.
+
+* In the forward Windows sweep, +16 bytes took `aabb` from 127.55 to 121.77 ms and `interp` from 98.77 to 90.88 ms. The suite mean rose from 74.60 to 75.86 ms. At +21 bytes `interp` took 155.69 ms. The unshifted mean rose to 80.95 ms in the noisier reverse sweep.
+* On the Pi the two-sweep averages for `aabb` ranged from 334.43 to 404.39 ms. The suite ranged from 177.33 to 180.38 ms against 178.43 ms unshifted. At +20 bytes the full benchmark process averaged 35.19 billion cycles and 187.7 million branch misses against 35.47 billion cycles and 203.6 million misses unshifted. The range of retired instruction counts across offsets was under 0.001%. Moving 16 bytes added over 18 ms to `interp`.
+
+No common placement rule emerged. Zap adds no padding for these cases.
+
+#### Checks
+
+The final Windows instructions and function offsets matched the timed candidate for the game, physics and kernel modules. AArch64 and Linux x64 matched the baseline. On the Pi the final 11-pair compile check measured +0.22% with medians of 133.2 and 133.3 ms.
+
+Both machines matched native checksums for all 13 kernels and the four canary checks on `mix`, `hash`, `saxpy` and `calls`. The combined trial matched the output, first image and final image hashes in the integration, fixed-detail and stress replays. The three physics scene medians were 13 / 12 / 27 µs before and 11 / 10 / 26 µs after on Windows.
+
+On the Pi the rejected integer-only trial produced a different final image on the adaptive integration replay. The two runs of the baseline also differed in their final image. All four runs agreed on the output hash, first image and four aircraft samples.
+
+Release tests passed normally and with `ZAP_CANARY=1` and `ZAP_FUZZ_CASES=160` on Windows x64, Linux x64 and the Pi. Windows passed the unwind test, Clippy with warnings denied, all 28 runtime tests and the library and core tests with debug assertions. The far-branch test now uses wrapping multiplication in its expected value, matching the repeated Wasm i32 additions.
+
 ## Async GPU and Web Audio preparation
 
 December 27, 2026. Local builds based on `ae13021`. The same two cartridges ran on Windows x64 with an RTX 5080, Ubuntu 22.04 under WSL with Mesa llvmpipe, and a physical 2 GB Raspberry Pi 5 with V3D 7.1 and Wayland. The packed players measured 6,581,760, 6,210,664 and 5,619,536 bytes respectively. WSL used `ZEUS_SOFTWARE_GPU=1` and dummy SDL audio. Software Vulkan timings do not predict native Linux GPU performance.
