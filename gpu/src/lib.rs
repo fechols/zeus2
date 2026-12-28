@@ -118,7 +118,9 @@ pub mod zeus {
     /// (encoder, texture, words, bytes): a batch drawn into the texture
     /// with the encoder, which has no pass open. Returns 1.
     pub const VECTOR_ENCODE: u32 = 0x100E;
-    /// (texture format): the pipelines for it made now. Returns 1.
+    /// (texture format, flags): the pipelines for it made now. Flag 8 is a
+    /// style's `ALIASED`, and 0x100 asks for the sprite pipelines too.
+    /// Returns 1.
     pub const VECTOR_PREPARE: u32 = 0x100F;
     /// The most bytes in a batch.
     pub const VECTOR_BATCH: usize = 1024 * 1024;
@@ -127,6 +129,11 @@ pub mod zeus {
     pub const VECTOR_OVERRIDE: u32 = 2;
     pub const VECTOR_PATH: u32 = 3;
     pub const VECTOR_LINE: u32 = 4;
+    /// (texture, flags, count), then eleven words a sprite: the transform
+    /// of the unit square, a rectangle of the texture in 0 to 1, and a
+    /// tint. Flags: 1 nearest, 2 repeat, 4 premultiplied, and a blend mode
+    /// in 0x30 (normal, add, multiply, screen).
+    pub const VECTOR_SPRITES: u32 = 5;
 
     /// An event record: the future it answers (64 bits; 0 for an error),
     /// its kind and status (32 bits each), the device (64 bits), an error's

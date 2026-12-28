@@ -16,3 +16,13 @@ one layer phosphor.frag -DLAYER
 one decay phosphor.frag -DDECAY
 one display phosphor.frag
 one linear_display phosphor.frag -DLINEAR
+one sprite.vert sprite.vert
+# Sprite pixels: bit 0 an sRGB texture, bit 1 an sRGB target, bit 2 a
+# premultiplied texture.
+for n in 0 1 2 3 4 5 6 7; do
+    flags=
+    [ $((n & 1)) -ne 0 ] && flags="$flags -DENCODE"
+    [ $((n & 2)) -ne 0 ] && flags="$flags -DDECODE"
+    [ $((n & 4)) -ne 0 ] && flags="$flags -DPREMULTIPLIED"
+    one sprite$n sprite.frag $flags
+done

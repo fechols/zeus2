@@ -88,8 +88,26 @@ struct Paint {
     clipped: RenderPipeline,
     push: RenderPipeline,
     pop: RenderPipeline,
-    compose: RenderPipeline,
     layer: RenderPipeline,
+}
+
+/// What a sprite pipeline is made for.
+#[derive(PartialEq, Eq, Hash, Clone, Copy)]
+pub(super) struct SpriteKey {
+    format: F,
+    samples: u32,
+    clip: bool,
+    /// 0 normal, 1 add, 2 multiply, 3 screen.
+    blend: u32,
+    /// The pixel shader: 1 an sRGB texture, 2 an sRGB target, 4 premultiplied.
+    pixel: usize,
+}
+impl SpriteKey {
+    /// `flags` are a sprite list's: 4 premultiplied, and the blend mode in 0x30.
+    pub(super) fn new(format: F, samples: u32, clip: bool, flags: u32, texture_srgb: bool) -> Self {
+        let pixel = usize::from(texture_srgb) | usize::from(srgb(format)) << 1 | (flags & 4) as usize;
+        Self { format, samples, clip, blend: flags >> 4 & 3, pixel }
+    }
 }
 
 pub(super) struct Pipelines {
@@ -103,7 +121,15 @@ pub(super) struct Pipelines {
     glow: wgpu::BindGroupLayout,
     sampler: wgpu::Sampler,
     decay: Option<RenderPipeline>,
-    paint: HashMap<F, Paint>,
+    paint: HashMap<(F, u32), Paint>,
+    compose: HashMap<F, RenderPipeline>,
+    /// A sprite's texture and sampler.
+    image: wgpu::BindGroupLayout,
+    sprites: wgpu::PipelineLayout,
+    sprite_vertex: wgpu::ShaderModule,
+    /// By a sprite list's flags: 1 nearest, 2 repeat.
+    samplers: [wgpu::Sampler; 4],
+    sprite: HashMap<SpriteKey, RenderPipeline>,
 }
 
 fn stencil(pass_op: wgpu::StencilOperation) -> wgpu::DepthStencilState {
@@ -119,7 +145,7 @@ fn stencil(pass_op: wgpu::StencilOperation) -> wgpu::DepthStencilState {
 
 impl Pipelines {
     /// A pipeline that draws one triangle over the whole target.
-    fn fullscreen(&self, d: &Device, entry: &'static str, fragment: &[u8], format: F, cache: Option<&PipelineCache>) -> RenderPipeline {
+    fn fullscreen(&self, d: &Device, entry: &'static str, fragment: &[u8], format: F, samples: u32, cache: Option<&PipelineCache>) -> RenderPipeline {
         let layer = entry == "layer";
         let layout = d.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some(entry),
@@ -141,7 +167,7 @@ impl Pipelines {
             },
             primitive: Default::default(),
             depth_stencil: layer.then(|| stencil(wgpu::StencilOperation::Keep)),
-            multisample: wgpu::MultisampleState { count: if layer { 4 } else { 1 }, ..Default::default() },
+            multisample: wgpu::MultisampleState { count: samples, ..Default::default() },
             fragment: Some(wgpu::FragmentState {
                 module: &module(d, entry, fragment),
                 entry_point: Some("main"),
@@ -207,7 +233,37 @@ impl Pipelines {
             mag_filter: wgpu::FilterMode::Linear,
             ..Default::default()
         });
+        let sampler_binding = wgpu::BindGroupLayoutEntry {
+            binding: 1,
+            visibility: wgpu::ShaderStages::FRAGMENT,
+            ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+            count: None,
+        };
+        let image = d.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor { label: Some("sprite"), entries: &[texture(0), sampler_binding] });
+        let sprites = d.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("sprites"),
+            bind_group_layouts: &[Some(&image)],
+            immediate_size: 0,
+        });
+        let samplers = std::array::from_fn(|i| {
+            let filter = if i & 1 != 0 { wgpu::FilterMode::Nearest } else { wgpu::FilterMode::Linear };
+            let address = if i & 2 != 0 { wgpu::AddressMode::Repeat } else { wgpu::AddressMode::ClampToEdge };
+            d.create_sampler(&wgpu::SamplerDescriptor {
+                address_mode_u: address,
+                address_mode_v: address,
+                min_filter: filter,
+                mag_filter: filter,
+                mipmap_filter: if i & 1 != 0 { wgpu::MipmapFilterMode::Nearest } else { wgpu::MipmapFilterMode::Linear },
+                ..Default::default()
+            })
+        });
         let mut p = Self {
+            compose: HashMap::new(),
+            image,
+            sprites,
+            sprite_vertex: module(d, "sprite", spv!("sprite.vert")),
+            samplers,
+            sprite: HashMap::new(),
             stops,
             layout,
             vertex: module(d, "SVG artwork", spv!("vector.vert")),
@@ -218,11 +274,70 @@ impl Pipelines {
             decay: None,
             paint: HashMap::new(),
         };
-        p.decay = Some(p.fullscreen(d, "decay", spv!("decay"), F::Rgba8Unorm, cache));
+        p.decay = Some(p.fullscreen(d, "decay", spv!("decay"), F::Rgba8Unorm, 1, cache));
         p
     }
-    pub(super) fn prepare(&mut self, d: &Device, format: F, cache: Option<&PipelineCache>) {
-        if self.paint.contains_key(&format) {
+    /// The pipeline for sprites of one kind, made when first met.
+    pub(super) fn sprite(&mut self, d: &Device, key: SpriteKey, cache: Option<&PipelineCache>) {
+        if self.sprite.contains_key(&key) {
+            return;
+        }
+        use wgpu::{BlendComponent as C, BlendFactor as B};
+        let over = C { src_factor: B::One, dst_factor: B::OneMinusSrcAlpha, operation: wgpu::BlendOperation::Add };
+        let color = match key.blend {
+            1 => C { dst_factor: B::One, ..over },
+            2 => C { src_factor: B::Dst, ..over },
+            3 => C { dst_factor: B::OneMinusSrc, ..over },
+            _ => over,
+        };
+        let alpha = if key.blend == 1 { color } else { over };
+        const PIXELS: [&[u8]; 8] = [
+            spv!("sprite0"), spv!("sprite1"), spv!("sprite2"), spv!("sprite3"),
+            spv!("sprite4"), spv!("sprite5"), spv!("sprite6"), spv!("sprite7"),
+        ];
+        let made = d.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("sprites"),
+            layout: Some(&self.sprites),
+            vertex: wgpu::VertexState {
+                module: &self.sprite_vertex,
+                entry_point: Some("main"),
+                compilation_options: Default::default(),
+                // The instances are where a drawing's are, in the second buffer.
+                buffers: &[
+                    None,
+                    Some(wgpu::VertexBufferLayout {
+                        array_stride: size_of::<Instance>() as u64,
+                        step_mode: wgpu::VertexStepMode::Instance,
+                        attributes: &wgpu::vertex_attr_array![5=>Float32x4,6=>Float32x2,7=>Float32x4,8=>Float32x4],
+                    }),
+                ],
+            },
+            primitive: wgpu::PrimitiveState { topology: wgpu::PrimitiveTopology::TriangleStrip, ..Default::default() },
+            depth_stencil: key.clip.then(|| stencil(wgpu::StencilOperation::Keep)),
+            multisample: wgpu::MultisampleState { count: key.samples, ..Default::default() },
+            fragment: Some(wgpu::FragmentState {
+                module: &module(d, "sprite pixel", PIXELS[key.pixel]),
+                entry_point: Some("main"),
+                compilation_options: Default::default(),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format: key.format,
+                    blend: Some(wgpu::BlendState { color, alpha }),
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+            }),
+            multiview_mask: None,
+            cache,
+        });
+        self.sprite.insert(key, made);
+    }
+
+    pub(super) fn prepare(&mut self, d: &Device, format: F, samples: u32, cache: Option<&PipelineCache>) {
+        if !self.compose.contains_key(&format) {
+            let display = if srgb(format) { spv!("linear_display") } else { spv!("display") };
+            let made = self.fullscreen(d, "display", display, format, 1, cache);
+            self.compose.insert(format, made);
+        }
+        if self.paint.contains_key(&(format, samples)) {
             return;
         }
         let pixel = module(d, "SVG paint", if srgb(format) { spv!("linear_pixel") } else { spv!("pixel") });
@@ -251,7 +366,7 @@ impl Pipelines {
                 },
                 primitive: Default::default(),
                 depth_stencil,
-                multisample: wgpu::MultisampleState { count: 4, ..Default::default() },
+                multisample: wgpu::MultisampleState { count: samples, ..Default::default() },
                 fragment: Some(wgpu::FragmentState {
                     module: &pixel,
                     entry_point: Some("main"),
@@ -266,18 +381,15 @@ impl Pipelines {
                 cache,
             })
         };
-        let display = if srgb(format) { spv!("linear_display") } else { spv!("display") };
-        let compose = self.fullscreen(d, "display", display, format, cache);
-        let layer = self.fullscreen(d, "layer", spv!("layer"), format, cache);
+        let layer = self.fullscreen(d, "layer", spv!("layer"), format, samples, cache);
         self.paint.insert(
-            format,
+            (format, samples),
             Paint {
                 layer,
                 normal: build(None),
                 clipped: build(Some(wgpu::StencilOperation::Keep)),
                 push: build(Some(wgpu::StencilOperation::IncrementClamp)),
                 pop: build(Some(wgpu::StencilOperation::DecrementClamp)),
-                compose,
             },
         );
     }
@@ -288,6 +400,8 @@ struct Key {
     w: u32,
     h: u32,
     format: F,
+    /// Four, or one for a batch that asked for no antialiasing.
+    samples: u32,
     clip: bool,
     composite: bool,
     history: bool,
@@ -297,7 +411,9 @@ impl Key {
     fn bytes(&self) -> u64 {
         let pixels = self.w as u64 * self.h as u64;
         // Stencil8 may use four bytes per sample on the Vulkan backend.
-        (16 + u64::from(self.clip) * 16 + (u64::from(self.composite) + self.layers as u64) * 4) * pixels
+        let samples = self.samples as u64;
+        (u64::from(samples > 1) * 4 * samples + u64::from(self.clip) * 4 * samples + (u64::from(self.composite) + self.layers as u64) * 4)
+            * pixels
             + if self.history { 8 * self.w.div_ceil(2) as u64 * self.h.div_ceil(2) as u64 } else { 0 }
     }
     fn create(self, d: &Device) -> Targets {
@@ -318,9 +434,9 @@ impl Key {
         };
         Targets {
             key: self,
-            msaa: view("SVG antialias", self.format, 4, 1),
+            msaa: (self.samples > 1).then(|| view("SVG antialias", self.format, self.samples, 1)),
             layers: (0..self.layers).map(|_| view("SVG group", self.format, 1, 1)).collect(),
-            stencil: self.clip.then(|| view("SVG clipping", F::Stencil8, 4, 1)),
+            stencil: self.clip.then(|| view("SVG clipping", F::Stencil8, self.samples, 1)),
             sharp: self.composite.then(|| view("SVG native resolve", F::Rgba8Unorm, 1, 1)),
             history: self.history.then(|| std::array::from_fn(|_| view("SVG phosphor", F::Rgba8Unorm, 1, 2))),
             current: 0,
@@ -332,7 +448,7 @@ impl Key {
 pub(super) struct Targets {
     layers: Vec<TextureView>,
     key: Key,
-    msaa: TextureView,
+    msaa: Option<TextureView>,
     stencil: Option<TextureView>,
     sharp: Option<TextureView>,
     history: Option<[TextureView; 2]>,
@@ -356,12 +472,15 @@ fn clear(style: &Style, format: F) -> wgpu::Color {
 
 impl Engine {
     pub(super) fn render_vectors(&mut self, enc: u64, dst: &Texture, s: &Style, frame: Frame) -> R<()> {
-        let composite = s.effects() || s.load();
+        // Without antialiasing a batch is drawn over the target as it is.
+        let composite = s.effects() || (s.load() && !s.aliased());
         let format = if composite { F::Rgba8Unorm } else { dst.format() };
+        let samples = if s.aliased() { 1 } else { 4 };
         let key = Key {
             w: dst.width(),
             h: dst.height(),
             format,
+            samples,
             clip: frame.clip,
             composite,
             history: s.effects(),
@@ -370,14 +489,21 @@ impl Engine {
         let device = self.device.clone();
         let cache = self.pipeline_cache.clone();
         let p = self.vector_pipelines();
-        p.prepare(&device, format, cache.as_ref());
-        p.prepare(&device, dst.format(), cache.as_ref());
+        p.prepare(&device, format, samples, cache.as_ref());
+        p.prepare(&device, dst.format(), samples, cache.as_ref());
+        for draw in frame.layers.iter().flatten().chain(&frame.draws) {
+            if let Some((source, flags)) = draw.sprite {
+                let key = SpriteKey::new(format, samples, frame.clip, flags, frame.sources[source as usize].srgb);
+                p.sprite(&device, key, cache.as_ref());
+            }
+        }
         if self.vectors.targets.as_ref().is_none_or(|t| t.key != key) {
             let amount = key.bytes();
             self.hold(amount)?;
             let before = self.reported_so_far();
             let next = key.create(&device);
-            if self.made(amount, before) == 0 {
+            // A batch without antialiasing, clipping or glow has no targets of its own.
+            if self.made(amount, before) != amount {
                 return Err("could not allocate SVG targets".into());
             }
             if let Some(old) = self.vectors.targets.replace(next) {
@@ -401,7 +527,21 @@ impl Engine {
         let t = state.targets.as_mut().unwrap();
         let target = dst.create_view(&wgpu::TextureViewDescriptor { mip_level_count: Some(1), ..Default::default() });
         let output = t.sharp.as_ref().unwrap_or(&target);
-        let paint = &gpu.paint[&t.key.format];
+        let paint = &gpu.paint[&(t.key.format, t.key.samples)];
+        let images = frame
+            .sources
+            .iter()
+            .map(|source| {
+                self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                    label: Some("sprite"),
+                    layout: &gpu.image,
+                    entries: &[
+                        wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(&source.view) },
+                        wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::Sampler(&gpu.samplers[source.sampler]) },
+                    ],
+                })
+            })
+            .collect::<Vec<_>>();
         let dynamic =
             (!frame.dynamic.indices.is_empty()).then(|| Geometry::new(&self.device, &frame.dynamic, gpu)).transpose()?;
         let decay = if t.initialized && s.flags & 4 == 0 { s.decay } else { 0. };
@@ -430,10 +570,16 @@ impl Engine {
         let layers = frame.layers.iter().zip(&t.layers).rev().map(|(draws, v)| (draws, v, Some("SVG group"), true));
         let main = (&frame.draws, output, Some("SVG artwork"), t.sharp.is_some());
         for (draws, output, label, transparent) in layers.chain(std::iter::once(main)) {
+            // The game's picture stays under a batch that asked for it.
+            let keep = !transparent && s.load();
             if let Some(r) = &mut self.passes {
                 r.begin(label);
-                r.attachment("c0".into(), 0u64, &t.msaa, None, 2, 2, false);
-                r.attachment("r0".into(), 0u64, output, None, 2, 1, true);
+                if let Some(msaa) = &t.msaa {
+                    r.attachment("c0".into(), 0u64, msaa, None, 2, 2, false);
+                    r.attachment("r0".into(), 0u64, output, None, 2, 1, true);
+                } else {
+                    r.attachment("c0".into(), 0u64, output, None, if keep { 1 } else { 2 }, 1, false);
+                }
                 if let Some(v) = &t.stencil {
                     r.attachment("s".into(), 0u64, v, None, 2, 2, false);
                 }
@@ -447,16 +593,16 @@ impl Engine {
                 let mut pass = self.encoder(enc)?.begin_render_pass(&wgpu::RenderPassDescriptor {
                     label,
                     color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                        view: &t.msaa,
+                        view: t.msaa.as_ref().unwrap_or(output),
                         depth_slice: None,
-                        resolve_target: Some(output),
+                        resolve_target: t.msaa.is_some().then_some(output),
                         ops: wgpu::Operations {
-                            load: wgpu::LoadOp::Clear(if transparent {
-                                wgpu::Color::TRANSPARENT
+                            load: if keep {
+                                wgpu::LoadOp::Load
                             } else {
-                                clear(s, dst.format())
-                            }),
-                            store: wgpu::StoreOp::Discard,
+                                wgpu::LoadOp::Clear(if transparent { wgpu::Color::TRANSPARENT } else { clear(s, dst.format()) })
+                            },
+                            store: if t.msaa.is_some() { wgpu::StoreOp::Discard } else { wgpu::StoreOp::Store },
                         },
                     })],
                     depth_stencil_attachment: t.stencil.as_ref().map(|view| wgpu::RenderPassDepthStencilAttachment {
@@ -473,6 +619,14 @@ impl Engine {
                 for draw in draws {
                     if frame.clip {
                         pass.set_stencil_reference(stencil);
+                    }
+                    if let Some((source, flags)) = draw.sprite {
+                        let source = source as usize;
+                        let key = SpriteKey::new(t.key.format, t.key.samples, frame.clip, flags, frame.sources[source].srgb);
+                        pass.set_pipeline(&gpu.sprite[&key]);
+                        pass.set_bind_group(0, &images[source], &[]);
+                        pass.draw(0..4, draw.instances.clone());
+                        continue;
                     }
                     let pipeline = match draw.op {
                         Op::Layer => {
@@ -553,7 +707,7 @@ impl Engine {
             } else {
                 sharp
             };
-            full("SVG composite", &gpu.paint[&dst.format()].compose, history, &target, s.load())?;
+            full("SVG composite", &gpu.compose[&dst.format()], history, &target, s.load())?;
         }
         Ok(())
     }

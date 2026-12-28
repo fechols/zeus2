@@ -29,16 +29,22 @@ impl Engine {
         self.vectors.gpu.get_or_insert_with(|| Pipelines::new(&self.device, self.pipeline_cache.as_ref()))
     }
 
-    pub(super) fn vector_prepare(&mut self, format: u32) -> R<u64> {
+    pub(super) fn vector_prepare(&mut self, format: u32, flags: u64) -> R<u64> {
         let fmt = conv::format(format)?;
-        if !render::supported(fmt) {
+        if !render::supported(fmt) || flags & !0x108 != 0 {
             return Err("expected RGBA8 or BGRA8".into());
         }
+        let samples = if flags & 8 != 0 { 1 } else { 4 };
         let device = self.device.clone();
         let cache = self.pipeline_cache.clone();
         let p = self.vector_pipelines();
-        p.prepare(&device, fmt, cache.as_ref());
-        p.prepare(&device, F::Rgba8Unorm, cache.as_ref());
+        p.prepare(&device, fmt, samples, cache.as_ref());
+        p.prepare(&device, F::Rgba8Unorm, samples, cache.as_ref());
+        if flags & 0x100 != 0 {
+            for srgb in [false, true] {
+                p.sprite(&device, render::SpriteKey::new(fmt, samples, false, 0, srgb), cache.as_ref());
+            }
+        }
         Ok(1)
     }
 
@@ -143,7 +149,7 @@ impl Engine {
         let bytes = g.bytes(ptr, len as usize)?;
         let mut words = Words(&bytes);
         let style = Style::decode(&mut words)?;
-        let frame = Frame::decode(self, &mut words, &style)?;
+        let frame = Frame::decode(self, &mut words, &style, target)?;
         self.render_vectors(enc, &dst, &style, frame)?;
         Ok(1)
     }
@@ -198,7 +204,7 @@ impl Style {
     fn decode(b: &mut Words) -> R<Self> {
         let clear = b.word()?;
         let flags = b.word()?;
-        if flags & !0x37 != 0 {
+        if flags & !0x3f != 0 {
             return Err("unknown vector flags".into());
         }
         let seed = b.word()?;
@@ -227,6 +233,10 @@ impl Style {
     }
     fn load(&self) -> bool {
         self.flags & 2 != 0
+    }
+    /// One sample a pixel, drawn straight into the target.
+    fn aliased(&self) -> bool {
+        self.flags & 8 != 0
     }
     fn instance(&self) -> Instance {
         let random = |n: u32| {
@@ -266,6 +276,15 @@ struct Draw {
     indices: Range<u32>,
     instances: Range<u32>,
     op: Op,
+    /// Sprites in place of triangles: their texture in the frame, and flags.
+    sprite: Option<(u32, u32)>,
+}
+
+/// A texture of the game's that sprites of this batch show.
+struct Source {
+    view: wgpu::TextureView,
+    sampler: usize,
+    srgb: bool,
 }
 
 #[derive(Default)]
@@ -276,6 +295,8 @@ struct Frame {
     dynamic: Mesh,
     clip: bool,
     work: u64,
+    sources: Vec<Source>,
+    known: HashMap<(u32, u32), u32>,
 }
 
 impl Frame {
@@ -292,6 +313,7 @@ impl Frame {
         if op == Op::Paint
             && let Some(last) = self.draws.last_mut()
             && last.op == op
+            && last.sprite.is_none()
         {
             if last.scene.is_none() && scene.is_none() && last.indices.end == indices.start {
                 last.indices.end = indices.end;
@@ -307,11 +329,72 @@ impl Frame {
             }
         }
         self.instances.push(inst);
-        self.draws.push(Draw { scene, indices, instances: i..i + 1, op });
+        self.draws.push(Draw { scene, indices, instances: i..i + 1, op, sprite: None });
         Ok(())
     }
 
-    fn decode(e: &mut Engine, b: &mut Words, style: &Style) -> R<Self> {
+    /// The game's texture as sprites read it, once a batch.
+    fn source(&mut self, e: &mut Engine, h: u32, flags: u32, target: u64) -> R<u32> {
+        if let Some(i) = self.known.get(&(h, flags & 3)) {
+            return Ok(*i);
+        }
+        let t = e.texture(h)?;
+        let format = t.format();
+        if u64::from(h) == target
+            || t.dimension() != wgpu::TextureDimension::D2
+            || t.depth_or_array_layers() != 1
+            || t.sample_count() != 1
+            || !t.usage().contains(U::TEXTURE_BINDING)
+            || format.sample_type(None, Some(e.device.features())) != Some(wgpu::TextureSampleType::Float { filterable: true })
+        {
+            return Err("sprites need a single-sample 2D colour texture that can be bound and filtered, other than the target".into());
+        }
+        let i = self.sources.len() as u32;
+        self.sources.push(Source {
+            view: t.create_view(&Default::default()),
+            sampler: (flags & 3) as usize,
+            srgb: format != format.remove_srgb_suffix(),
+        });
+        self.known.insert((h, flags & 3), i);
+        Ok(i)
+    }
+
+    fn sprites(&mut self, source: u32, flags: u32, list: &[u8], root: &Instance) -> R<()> {
+        let (all, _) = list.as_chunks::<44>();
+        let start = self.instances.len();
+        self.work += all.len() as u64 * 6;
+        if self.work > 24_000_000 || start + all.len() > 65536 {
+            return Err("too much vector work".into());
+        }
+        if all.is_empty() {
+            return Ok(());
+        }
+        for s in all {
+            let v: [f32; 10] = std::array::from_fn(|i| f32::from_le_bytes(s[i * 4..i * 4 + 4].try_into().unwrap()));
+            // Not a number fails this too.
+            if !v.iter().all(|x| x.abs() <= 1e6) {
+                return Err("invalid sprite".into());
+            }
+            self.instances.push(Instance {
+                basis: [v[0], v[1], v[2], v[3]],
+                offset: [v[4] + root.offset[0], v[5] + root.offset[1]],
+                tint: [s[43], s[42], s[41], s[40]].map(|c| c as f32 / 255.),
+                settings: [v[6], v[7], v[8], v[9]],
+            });
+        }
+        let (start, end) = (start as u32, self.instances.len() as u32);
+        let sprite = Some((source, flags & 0x34));
+        if let Some(last) = self.draws.last_mut()
+            && last.sprite == sprite
+        {
+            last.instances.end = end;
+        } else {
+            self.draws.push(Draw { scene: None, indices: 0..0, instances: start..end, op: Op::Paint, sprite });
+        }
+        Ok(())
+    }
+
+    fn decode(e: &mut Engine, b: &mut Words, style: &Style, target: u64) -> R<Self> {
         let mut f = Self::default();
         let root = style.instance();
         let mut overrides = HashMap::new();
@@ -399,6 +482,17 @@ impl Frame {
                         f.dynamic.path(&words, rgba, width, even)?;
                     }
                     f.push(None, start..f.dynamic.indices.len() as u32, root, Op::Paint)?;
+                }
+                spec::VECTOR_SPRITES => {
+                    let h = b.word()?;
+                    let flags = b.word()?;
+                    let count = b.word()? as usize;
+                    if flags & !0x37 != 0 || count > 65536 {
+                        return Err("invalid sprite list".into());
+                    }
+                    let list = b.take(count * 11)?;
+                    let source = f.source(e, h, flags, target)?;
+                    f.sprites(source, flags, list, &root)?;
                 }
                 _ => return Err("unknown vector command".into()),
             }
