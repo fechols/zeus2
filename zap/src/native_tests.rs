@@ -617,7 +617,7 @@ fn loop_instruction_selection() -> Result<()> {
         let module = Engine::new(Config { target, threads: 1, ..Default::default() })?.compile(&bytes)?;
         let code = module.native_code();
         if target == Target::Aarch64Linux {
-            let words = code.chunks_exact(4).map(|w| u32::from_le_bytes(w.try_into().unwrap()));
+            let words = code.as_chunks::<4>().0.iter().copied().map(u32::from_le_bytes);
             // AND immediate and MADD with a real accumulator. Ignore register allocation.
             assert!(words.clone().any(|w| w & !0x3ff == 0x1201_c000));
             assert!(words.clone().any(|w| w & 0xffe0_8000 == 0x1b00_0000 && w >> 10 & 31 != 31));

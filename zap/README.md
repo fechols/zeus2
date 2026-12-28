@@ -71,7 +71,9 @@ python3 tools/benchmark-zap.py --out results \
     --module main.wasm --kernels zap_kernels.wasm --native native
 ```
 
-Use an empty output directory. Omit any workload flag to skip it. The runner alternates order over seven pairs of 30-second flights, five physics runs per build, eleven compilation pairs and five kernel pairs. It estimates rank 1 CPU time per fresh picture from OS thread counters over the measured interval. The logs and player reports accompany `summary.json`. Each ratio is the median of new time divided by old time within a pair. The overall time ratio gives equal weight to the 13-kernel geometric mean and windowed play, which combines p95 picture interval and render CPU time with a geometric mean. Lower is faster. Use `--copy` for the fallback display path or `--headless` for 900 fixed steps in a separate run.
+Use an empty output directory. Omit any workload flag to skip it. The runner alternates order over seven pairs of 30-second flights, five physics runs per build, eleven compilation pairs and five kernel pairs. It estimates rank 1 CPU time per fresh picture from OS thread counters over the measured interval. Windows also reports thread cycles per picture as a cross-check. The logs and player reports accompany `summary.json`.
+
+Each ratio is the median of new time divided by old time within a pair. The overall time ratio gives equal weight to the 13-kernel geometric mean and windowed play, which combines p95 picture interval and render CPU time with a geometric mean. Lower is faster. Use `--copy` for the fallback display path or `--headless` for 900 fixed steps in a separate run.
 
 Tests exercise native execution, host imports, traps, threads, tables,
 exceptions, SIMD, cancellation and deterministic compilation. The game tests also

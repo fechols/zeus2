@@ -15,9 +15,9 @@ import tempfile
 import time
 
 
-def thread_name(tid):
+def thread_info(tid, cycles=False):
     if os.name != "nt":
-        return Path(f"/proc/{tid}/comm").read_text().strip()
+        return None if cycles else Path(f"/proc/{tid}/comm").read_text().strip()
     import ctypes as c
     kernel = c.windll.kernel32
     kernel.OpenThread.restype = c.c_void_p
@@ -25,6 +25,11 @@ def thread_name(tid):
     if not handle:
         return None
     try:
+        if cycles:
+            count = c.c_uint64()
+            if kernel.QueryThreadCycleTime(c.c_void_p(handle), c.byref(count)):
+                return count.value
+            return None
         name = c.c_wchar_p()
         if kernel.GetThreadDescription(c.c_void_p(handle), c.byref(name)) >= 0:
             try:
@@ -48,10 +53,12 @@ def sample_rank(job, timeout):
         try:
             for child in [worker] if worker else parent.children():
                 for t in child.threads():
-                    if tid is None and thread_name(t.id) == "rank 1":
+                    if tid is None and thread_info(t.id) == "rank 1":
                         worker, tid = child, t.id
                     if t.id == tid:
-                        samples.append((time.monotonic(), t.user_time + t.system_time))
+                        cycles = thread_info(t.id, cycles=True)
+                        if os.name != "nt" or cycles is not None:
+                            samples.append((time.monotonic(), t.user_time + t.system_time, cycles))
                         break
         except (psutil.NoSuchProcess, FileNotFoundError, ProcessLookupError):
             pass
@@ -85,7 +92,7 @@ def play(args, case, player, prefix):
                     job.kill()
     data = json.loads(report.read_bytes())
     text = log.read_text(encoding="utf8", errors="replace")
-    if data["error"] or data["errors"] or data["undeclared_pipelines"]:
+    if data["exit_status"] or data["error"] or data["errors"] or data["undeclared_pipelines"]:
         raise RuntimeError(f"invalid run, see {report}")
     if case == "physics":
         # Headless output also echoes the JSON report, including its log.
@@ -97,20 +104,25 @@ def play(args, case, player, prefix):
     if not mode or "benchmark geometry limit" in text or not data["presented"] or data["startup"]["ranks"] < 2:
         raise RuntimeError(f"expected a fixed, complete scene, see {log}")
     if not window:
+        if data["end_reason"] != "frames":
+            raise RuntimeError(f"incomplete headless run, see {report}")
         return {k: data[k] for k in ("frame_p50_us", "frame_p95_us", "play_ms",
                                      "display_read_p50_us", "render_p50_us", "presented")}
     if data["end_reason"] != "seconds" or data["seconds"] <= 0 or not samples:
         raise RuntimeError(f"no measured flight or rank 1 samples, see {log}")
     # Work backwards from the last observation before the worker exited.
     # Normalize the sampled CPU rate by fresh frames per second.
-    last, cpu = samples[-1]
-    start, initial = min(samples, key=lambda s: abs(s[0] - (last - data["seconds"])))
+    last, cpu, cycles = samples[-1]
+    start, initial, first_cycles = min(samples, key=lambda s: abs(s[0] - (last - data["seconds"])))
     if last - start < 0.95 * data["seconds"] or cpu <= initial:
         raise RuntimeError(f"incomplete render-thread samples, see {log}")
     metrics = {k: data[k] for k in ("interval_p50_us", "interval_p95_us", "interval_p99_us",
                "fps", "render_p50_us", "readback_p50_us", "upload_p50_us", "present_p50_us",
                "presented", "audio_underruns", "input_missed")}
-    metrics["cpu_us_per_picture"] = 1e6 * (cpu - initial) / (last - start) / data["fps"]
+    pictures = (last - start) * data["fps"]
+    metrics["cpu_us_per_picture"] = 1e6 * (cpu - initial) / pictures
+    if cycles is not None:
+        metrics["cycles_per_picture"] = (cycles - first_cycles) / pictures
     return metrics
 
 
