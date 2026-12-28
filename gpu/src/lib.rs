@@ -667,6 +667,18 @@ impl Engine {
         self.passes = Some(passes::Report::new(every));
     }
 
+    pub fn set_scaling(&mut self, scaling: u8) {
+        self.surface.scaling = scaling;
+    }
+
+    pub fn max_picture_width(&self) -> u32 {
+        self.device.limits().max_texture_dimension_2d.min(share::MAX_WIDTH)
+    }
+
+    pub(crate) fn valid_surface_size(&self, width: u32, height: u32) -> bool {
+        share::valid_size(width, height) && width.max(height) <= self.max_picture_width()
+    }
+
     /// Poll for the next completed picture. Keep every accepted presentation.
     pub fn picture(&mut self, ack: u64) -> R<Option<Completed>> {
         self.reap_cancelled();

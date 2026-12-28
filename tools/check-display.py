@@ -105,6 +105,57 @@ def check_resize_shutdown(player, cart, root):
         print(mode, "resize cancelled and pagehide save committed", flush=True)
 
 
+def check_scaling(player, cart, root, require_shared):
+    """Exercise each real presenter, including EASU beyond 2x, live and simulated widths."""
+    files = read_cart(cart)
+    original = json.loads(files["manifest.json"])
+    for mode, height, sharp, display, window, width in (
+        ("integer", 180, 0, "1920x1080", "1280x540", 320),
+        ("point", 360, 0, "5120x1440", "1280x720", 1280),
+        ("bilinear", 360, 0, None, "1280x540", 853),
+        ("bicubic", 360, 0, "3440x1440", "1280x720", 860),
+        ("fsr1", 360, 0, None, "960x540", 640),
+        ("fsr1", 180, 0.5, None, "1280x540", 427),
+    ):
+        meta = dict(original, renderHeight=height, scaling=mode, fsrSharpness=sharp)
+        files["manifest.json"] = json.dumps(meta).encode()
+        game = root / "scaled.zcart"
+        write_cart(game, files)
+        for path, flags in (("default", []), ("copy", ["--copy"])):
+            data = root / f"{mode}-{height}-{path}"
+            data.mkdir()
+            if display:
+                flags += ["--display-size", display]
+            script = f"wait:900 resize:{window} wait:1300 shot:scaled wait:9000"
+            result = subprocess.run([player, game, "--data", data, "--dev-saves", *flags,
+                                     "--seconds", "3", "--shell-script", script, "--report", data / "report"],
+                                    capture_output=True, timeout=45)
+            log = result.stdout + result.stderr
+            if result.returncode or b"VUID-" in log or b"SYNC-HAZARD-" in log:
+                raise RuntimeError(log.decode(errors="replace"))
+            r = json.loads((data / "report").read_bytes())
+            assert not r["errors"] and not r["scaling_fallbacks"], r
+            assert r["scaling"] == r["effective_scaling"] == mode, r
+            assert r["picture"] == [width, height], r
+            assert list(png_size(data / "shots/scaled.png")) == r["output"], r
+            if path == "copy" or require_shared:
+                assert bool(r["shared_pictures"]) == (path == "default"), r
+            print(path, mode, r["picture"], "to", r["output"], round(r["fps"], 2), "FPS", flush=True)
+
+    # Select 3440x1440 in a paused game. Resume to exercise the resize
+    # event, then reopen on the same data to check that the choice stuck.
+    data = root / "saved-aspect"
+    data.mkdir()
+    for script in ("wait:1400 pause wait:350 up up right right right right pause wait:9000", "wait:9000"):
+        result = subprocess.run([player, cart, "--data", data, "--dev-saves", "--seconds", "4",
+                                 "--shell-script", script, "--report", data / "report"],
+                                capture_output=True, timeout=45)
+        r = json.loads((data / "report").read_bytes())
+        assert not result.returncode and not r["errors"], result.stderr
+        assert r["display_size"] == [3440, 1440] and r["picture"] == [1720, 720], r
+    print("Live aspect change and saved preference passed", flush=True)
+
+
 if __name__ == "__main__":
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("player", type=Path)
@@ -114,6 +165,7 @@ if __name__ == "__main__":
     with tempfile.TemporaryDirectory() as tmp:
         root = Path(tmp)
         player, game = args.player.resolve(), args.spin.resolve()
+        check_scaling(player, game, root, args.require_shared)
         resize = game.with_name("resize.zcart")
         if resize.exists():
             check_resize_shutdown(player, resize, root)

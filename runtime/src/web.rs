@@ -20,8 +20,7 @@ pub(crate) fn import(ns: &str, name: &str) -> Option<Host> {
         ("web", "close") => close,
         ("web", "hidden") => hidden,
         ("web", "language") => language,
-        // `window.innerWidth` and `innerHeight`: the picture the player chose.
-        ("web", "inner") => |c, a| Ok(if a[0] == 0 { c.data.launch.width } else { c.data.launch.height } as u64),
+        ("web", "inner") => |c, a| Ok(if a[0] == 0 { c.data.input.state.lock().unwrap().width } else { c.data.launch.height } as u64),
         ("web.v2", "prepare") => prepare,
         ("web.v2", "operation") => super::jobs::operation,
         ("web", "gamepads") => gamepads,
@@ -38,6 +37,14 @@ pub(crate) fn import(ns: &str, name: &str) -> Option<Host> {
         ("web.v2", "demux") => demux,
         ("zeus", "attract") => |c, _| Ok(c.data.preview.load(Acquire) as u64),
         ("zeus", "loading") => loading,
+        ("zeus", "scaling") => |c, a| {
+            let code = a[0] as u32;
+            if code != 0 && zeus_cart::Scaling::from_code(code).is_none() {
+                return Ok(0);
+            }
+            c.data.gpu.lock().unwrap().set_scaling(code as u8);
+            Ok(1)
+        },
         ("zeus", "rank") => |c, _| Ok(c.data.rank as u64),
         ("zeus", "ranks") => |c, _| Ok(c.data.team.as_ref().map_or(1, |t| t.bus.memories.len() as u64)),
         ("zeus", "frame_rank") => |c, a| Ok(c.data.team.as_ref().filter(|_| !c.data.helper)

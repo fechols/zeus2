@@ -168,6 +168,16 @@ unsafe extern "C" {
 unsafe extern "C" {
     pub fn windowInnerHeight() -> i32;
 }
+pub const ZEUS_SCALE_DEFAULT: ZeusScaling = 0;
+pub const ZEUS_SCALE_INTEGER: ZeusScaling = 1;
+pub const ZEUS_SCALE_POINT: ZeusScaling = 2;
+pub const ZEUS_SCALE_BILINEAR: ZeusScaling = 3;
+pub const ZEUS_SCALE_BICUBIC: ZeusScaling = 4;
+pub const ZEUS_SCALE_FSR1: ZeusScaling = 5;
+pub type ZeusScaling = ::core::ffi::c_uint;
+unsafe extern "C" {
+    pub fn zeusSetScaling(mode: ZeusScaling) -> bool;
+}
 unsafe extern "C" {
     pub fn navigatorLanguage(to: *mut ::core::ffi::c_char, room: usize) -> usize;
 }
@@ -453,7 +463,8 @@ pub const EVENT_SENSORREADING: EventType = 17;
 pub const EVENT_SENSORERROR: EventType = 18;
 pub const EVENT_POINTERLOCKCHANGE: EventType = 19;
 pub const EVENT_POINTERLOCKERROR: EventType = 20;
-pub const EVENT_TYPES: EventType = 21;
+pub const EVENT_RESIZE: EventType = 21;
+pub const EVENT_TYPES: EventType = 22;
 pub type EventType = ::core::ffi::c_uint;
 pub const MODIFIER_SHIFT: _bindgen_ty_3 = 1;
 pub const MODIFIER_CTRL: _bindgen_ty_3 = 2;

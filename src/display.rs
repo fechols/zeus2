@@ -1,6 +1,5 @@
-//! The physical display mode while the console is full screen: the
-//! console's own 1920x1080 picture is what the display scans out, and the
-//! desktop's mode comes back when the console leaves full screen or ends.
+//! Ultrawide desktops stay at their own size. On other displays the
+//! original fullscreen mode is restored when the console leaves.
 
 use anyhow::{Context, Result, bail};
 use sdl3::video::Window;
@@ -10,6 +9,24 @@ use std::process::Command;
 /// The console's picture.
 const SIZE: (u32, u32) = (1920, 1080);
 const RANDR: &str = "wlr-randr";
+
+pub fn wide((w, h): (u32, u32)) -> bool {
+    h > 0 && u64::from(w) * 9 > u64::from(h) * 16
+}
+
+#[test]
+fn desktop_aspect() {
+    for size in [(0, 0), (1080, 1920), (1920, 1080), (3840, 2160)] {
+        assert!(!wide(size));
+    }
+    for size in [(2560, 1080), (3440, 1440), (3840, 1600), (5120, 1440)] {
+        assert!(wide(size));
+    }
+}
+
+pub fn desktop_wide(window: &Window) -> bool {
+    window.get_display().and_then(|d| d.get_mode()).is_ok_and(|m| wide((m.w.max(0) as u32, m.h.max(0) as u32)))
+}
 
 #[derive(Deserialize)]
 struct Output {
@@ -90,6 +107,10 @@ pub fn enter(video: &sdl3::VideoSubsystem, window: &mut Window) -> Result<Option
     if driver == "wayland" || driver == "x11" && std::env::var_os("WAYLAND_DISPLAY").is_some() {
         let out = output()?;
         let mode = *out.modes.iter().find(|m| m.current).context("no current mode")?;
+        if wide((mode.width, mode.height)) {
+            window.set_display_mode(None)?;
+            return Ok(None);
+        }
         let near = |m: &&Mode| (m.refresh - 60.).abs();
         let Some(&ours) = out.modes.iter().filter(|m| (m.width, m.height) == SIZE).min_by(|a, b| near(a).total_cmp(&near(b))) else {
             return Ok(None);

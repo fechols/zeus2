@@ -83,7 +83,7 @@ zeus-cart pack game -o hello.zcart
 zeus2 hello.zcart
 ```
 
-Try `spin` (a triangle), `texture`, [video](examples/video) (AV1 playback), `input`, `save` (progress kept between runs), `tone` (sound), `orbit` (3D sound, for headphones), `compress`, `stress` (shadows and a pipeline list) and [Flight](examples/flight) (120 Hz controls and a Turbo renderer) in `sdk/examples`.
+Try `spin` (a triangle), [FXAA](examples/fxaa) (scene antialiasing before the HUD and all five scalers), `texture`, [video](examples/video) (AV1 playback), `input`, `save` (progress kept between runs), `tone` (sound), `orbit` (3D sound, for headphones), `compress`, `stress` (shadows and a pipeline list) and [Flight](examples/flight) (120 Hz controls and a Turbo renderer) in `sdk/examples`.
 
 ## Shelf previews and Spectate
 
@@ -373,12 +373,66 @@ Port libraries that expect open files by passing a buffer or using their memory-
 | `entry` | The program. It exports `main` |
 | `turbo` | Optional boolean, defaults to false. Set to true for private ranks |
 | `buffering` | Optional. Defaults to `"triple"`. Use `"double"` to request lower display latency |
+| `renderHeight` | Optional integer from 1 through 2160. Defaults to the console preset height |
+| `maxAspectRatio` | Optional string of the form `"width:height"`, from `"16:9"` (default) through `"32:9"` |
+| `scaling` | Optional `"integer"`, `"point"`, `"bilinear"` (default), `"bicubic"` or `"fsr1"` |
+| `fsrSharpness` | Optional sharpening gain from 0 through 1, default 0.5. Zero skips the sharpening pass |
 | `shaders` | Every `.spv` file in the game: all are built before play |
 | `pipelines` | A pipeline list (below) |
 | `textures` | Each `.ktx2` file and its kind: `{"picture.ktx2": {"kind": "rgba", "srgb": true}}` |
 | `cover` | One of the textures, up to 1024 by 1024, for the shelf |
 
 A key the console does not know is an error, and so is a program, a shader or a `.ktx2` texture in the folder that the manifest does not name. Other files are the game's data, for `fetchArrayBuffer`.
+
+### Picture size and scaling
+
+A pixel art game can fix the height at 360 lines, allow widths up to the shape it has tested and let Zeus enlarge the picture with nearest-neighbour sampling.
+
+```json
+{
+  "version": 3, "id": "org.example.pixels", "title": "Pixels", "age": 0,
+  "entry": "main.wasm",
+  "renderHeight": 360,
+  "maxAspectRatio": "43:18",
+  "scaling": "point"
+}
+```
+
+Read `windowInnerWidth()` and `windowInnerHeight()` when configuring the surface. Rust has `zeus::picture_size()`. These are game pixels. A cartridge can still choose its own surface dimensions. Zeus displays the entire submitted picture at its actual aspect.
+
+The width follows the drawable aspect, clamped between 16:9 and the game's limit, rounded to a whole pixel within that limit. At 360p the example gets 640 × 360 on a 16:9 display and 860 × 360 on both 3440 × 1440 and 5120 × 1440 displays. It gets side bars on the latter. A game tested through 32:9 can use 1280 × 360 there. Use an exact ratio such as `"43:18"` for 3440 × 1440. The label “21:9” covers several different monitor shapes.
+
+When a new width has held steady for 150 ms, Zeus sends `EVENT_RESIZE`. Read the dimensions again, request `webSurfaceConfigureAsync` and continue drawing at the old size until the request succeeds. Then update the projection, size-dependent textures and HUD layout. See [Spin](examples/spin/main.c), its [surface helper](examples/surface.h) and [Stress](examples/stress/main.c) for a depth buffer example. Rust's `gpu::Screen` configures the initial size and offers `screen.resize().await` for later changes. Pointer and virtual keyboard coordinates follow the picture currently on screen.
+
+The surface limits are 7680 pixels wide, 4096 high and 16,777,216 pixels total, subject to the GPU's texture limit and available memory. A 7680 × 2160 picture fits the pixel budget. Existing v3 games default to the console height, 16:9 and bilinear filtering. Older packers and players reject the new keys and imports.
+
+| Setting | Presentation |
+| --- | --- |
+| `integer` | Largest whole-number magnification that fits, centered with nearest sampling. A smaller window shrinks the picture to fit with nearest sampling |
+| `point` | Nearest sampling at the full fitted size, including fractional scales |
+| `bilinear` | Linear interpolation at the full fitted size |
+| `bicubic` | Catmull-Rom reconstruction for enlargement |
+| `fsr1` | AMD FidelityFX Super Resolution 1, with edge-adaptive spatial upsampling (EASU) followed by optional contrast-adaptive sharpening (RCAS) |
+
+Zeus uses SDL's Vulkan renderer for all five options. The console supplies the bicubic and [FSR1 shaders](../src/shell/shaders). Games ship no upscaling shaders. At 1:1 the picture goes straight to the display. When shrinking, bicubic and FSR1 use bilinear sampling. If a required filter resource cannot be created, Zeus falls back to bilinear and counts the affected frames in `scaling_fallbacks`.
+
+FSR1 goes directly to the fitted size, including 360p to 1080p in one 3× reconstruction. [AMD documents up to 2× per dimension](https://gpuopen.com/fidelityfx-superresolution/). Check quality and frame time at larger ratios. The cost depends on the number of output pixels, especially with sharpening enabled.
+
+To offer a filter control in your game, call `zeusSetScaling(ZEUS_SCALE_BICUBIC)`, `zeus::set_scaling(ZEUS_SCALE_BICUBIC)` in C++ or `zeus::set_scaling(zeus::Scaling::Bicubic)` in Rust. The choice applies to subsequent surface presents. Already submitted frames keep their filter. `ZEUS_SCALE_DEFAULT` or `Scaling::Default` restores the cartridge setting. An invalid mode returns false and leaves the current setting alone. Filter selection belongs to the game.
+
+The scaler sees the finished game picture, including its HUD. For scene-only antialiasing, draw the world into a texture, run FXAA from that texture into the surface, then load the surface in a final HUD pass. The [FXAA example](examples/fxaa) shows the order and gives players both controls. Console overlays are drawn afterward at display resolution.
+
+#### Testing another monitor shape
+
+Use **Aspect ratio** in Settings or the pause menu to switch shapes on a running game. Automatic follows the real drawable. A selected shape fits inside it with black bars. A narrower game cap can add bars inside that simulated display. A command-line override takes precedence for one run and leaves the saved choice intact.
+
+```sh
+zeus2 spin.zcart --display-size 5120x1440
+zeus2 spin.zcart --fullscreen --display-size 1920x1080
+zeus2 spin.zcart --headless --display-size 3440x1440 --frames 60 --screenshot wide.png --report wide.json
+```
+
+The simulation changes the available aspect. It does not change the physical monitor mode or emulate another GPU's performance. A headless screenshot contains the original game pixels before presentation. The report gives `display_size`, the actual submitted `picture` and requested `scaling`. Windowed and fullscreen reports also include the real `output`, `effective_scaling` and `scaling_fallbacks`.
 
 ### Display buffering
 

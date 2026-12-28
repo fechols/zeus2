@@ -1,1 +1,1 @@
-{"version":3,"id":"org.zeus.spin","title":"Spin","age":0,"entry":"main.wasm","pipelines":"pipelines.bin","shaders":["tri.vert.spv","tri.frag.spv"]}
+{"version":3,"id":"org.zeus.spin","title":"Spin","age":0,"renderHeight":720,"maxAspectRatio":"32:9","entry":"main.wasm","pipelines":"pipelines.bin","shaders":["tri.vert.spv","tri.frag.spv"]}

@@ -39,11 +39,8 @@ impl Captures {
             writing: 0,
         })
     }
-    pub fn request(&mut self, ui: &Ui, path: PathBuf, source: Option<&Image>) -> Result<()> {
+    pub fn request(&mut self, ui: &Ui, path: PathBuf) -> Result<()> {
         ensure!(self.pending.len() + self.writing < 4, "screenshot queue full");
-        if let Some(image) = source {
-            return self.write(path, image.clone());
-        }
         if self.vulkan {
             let (w, h) = ui.canvas.output_size()?;
             let area = SDL_Rect {

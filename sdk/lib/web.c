@@ -34,6 +34,8 @@ void windowClose(void) { if (!__web_defer_close()) web_close(); }
 bool documentHidden(void) { return web_hidden(); }
 int32_t windowInnerWidth(void) { return web_inner(0); }
 int32_t windowInnerHeight(void) { return web_inner(1); }
+__attribute__((import_module("zeus"), import_name("scaling"))) int zeus_scaling(int mode);
+bool zeusSetScaling(ZeusScaling mode) { return zeus_scaling(mode) != 0; }
 void consoleLog(const char *text) { web_log(text, strlen(text)); }
 size_t navigatorLanguage(char *to, size_t room) {
     size_t n = web_language(to, room ? room - 1 : 0);

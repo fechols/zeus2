@@ -28,7 +28,10 @@ def indexed():
         entries[path] = int(mode, 8) & 0o777
     for path in ("vendor/spirv-tools/LICENSE", "vendor/spirv-headers/LICENSE",
                  "video/Cargo.toml", "COPYING-AGPL-3.0.txt", "tools/package-source.py",
-                 "tools/sdl-ready.cmake", "tools/rust-sdk.py", "runtime/src/jobs.rs",
+                 "tools/sdl-ready.cmake", "tools/sdl-scale.h", "vendor/ffx-fsr/license.txt",
+                 "vendor/ffx-fsr/ffx_a.h", "vendor/ffx-fsr/ffx_fsr1.h", "tools/build-scaling.py",
+                 "src/shell/shaders/bicubic.spv", "src/shell/shaders/easu.spv", "src/shell/shaders/rcas.spv",
+                 "sdk/examples/fxaa/game/pipelines.bin", "tools/rust-sdk.py", "runtime/src/jobs.rs",
                  "src/shell/capture.rs", "gpu/src/pipelines.rs", "sdk/lib/promise.c",
                  "sdk/include/webpromise.h", "sdk/include/zeus.hpp", "sdk/rust/Cargo.toml",
                  "sdk/rust/sys/bindings.rs", "sdk/rust/sys/turbo.c"):

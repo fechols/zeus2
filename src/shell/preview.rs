@@ -153,7 +153,7 @@ impl Preview {
                 self.retire(sound);
                 return Ok(false);
             }
-            if ui.game().is_none() {
+            if ui.game(p.scaling, p.session.manifest.fsr_sharpness).is_none() {
                 return Ok(false);
             }
             if p.shown.is_none() {

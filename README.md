@@ -32,7 +32,8 @@ Zeus 2 is a **retro game console for Windows, Linux and Raspberry Pi 5**. Each g
 
 - Hardware-accelerated **2D and 3D graphics** with programmable shaders for lighting, shadows and visual effects
 - Compressed textures and GPU compute shaders
-- 360p, 540p, 720p, 1080p, 1440p and 2160p resolution settings
+- 360p through 2160p presets, game-defined render heights and ultrawide support up to 32:9
+- Integer, point, bilinear, bicubic and AMD FSR1 scaling for games
 - Display refresh or a 30, 60 or 120 FPS cap, with ordered presentation
 - Windowed, borderless, fullscreen and fullscreen windowed modes with a live frame-time display
 
@@ -116,7 +117,11 @@ Press Play to take over the running game, even during startup. Moving to another
 
 The hints at the bottom of the shelf name the buttons of the controller last used (Xbox, PlayStation or Nintendo), or the keys. A game without cover art gets a pixel-art cartridge based on its ID. It keeps the same design across updates and language changes.
 
-**Fullscreen** switches the display to 1920 × 1080 where it has that mode. **Fullscreen windowed** keeps the desktop's resolution and scales the game to fit, with black bars where the shapes differ. Choose it on ultrawide, 1440p and 4K displays. F11 and Alt+Enter return to whichever of the two you used last.
+**Fullscreen** keeps an ultrawide desktop at its current resolution and refresh rate. On other displays it requests 1920 × 1080 when available. **Fullscreen windowed** always keeps the desktop resolution. F11 and Alt+Enter return to whichever of the two you used last.
+
+**Aspect ratio** in Settings and the pause menu lets you try a different display shape. Automatic follows the window or fullscreen display. Choose 16:9 on an ultrawide monitor, or try 21:9, 32:9, 2560 × 1080, 3440 × 1440 or 3840 × 1600 on a 16:9 screen. The setting is saved. Zeus centers the simulated display, fits the game inside it and fills unused space with black. Menus use the real window. Existing games keep their 16:9 recommendation until they opt into wider play.
+
+For a temporary override, run `zeus2 spin.zcart --display-size 3440x1440`. The numbers specify the simulated aspect in any window, fullscreen or headless run. See the [SDK display guide](sdk/README.md#picture-size-and-scaling) for game-specific limits and filters. Try [FXAA](sdk/examples/fxaa) to compare all five filters with F or the top face button.
 
 To exit, press Back on the first shelf tab or choose **Close Zeus**. Select **Close Zeus** in the confirmation dialog to exit. Back cancels. Closing the window from the operating system still exits directly.
 
@@ -187,6 +192,8 @@ python tools/build.py --cart --out target/release
 ```
 
 If an incremental build cannot link a `Zeus_SDL` function, rebuild the cached SDL library. For example, on Windows run `cargo clean -p sdl3-sys --target-dir target/dist-s --target x86_64-pc-windows-msvc --release` for the default release build or `cargo clean -p sdl3-sys --profile checks` for the tests, then repeat the build.
+
+The Vulkan presentation shaders are checked in as source and SPIR-V. After editing them, run `python tools/build-scaling.py` with `glslc` and `spirv-val` on your path. The FSR1 passes use AMD's [FidelityFX FSR 1.0.2](https://github.com/GPUOpen-Effects/FidelityFX-FSR/releases/tag/v1.0.2) headers under `vendor/ffx-fsr`.
 
 The first build produces the `zeus2` player. The second produces `zeus-cart`, the separate developer tool for packing and validating games. Both use **`-Os`** by default.
 

@@ -124,16 +124,25 @@ static WGPUBuffer buffer(WGPUBufferUsage usage, const void *data, size_t size) {
     }
     return b;
 }
-/* The picture's size is the surface's: 16 by 9, `lines` high. */
-static int pending_lines;
+/* The keys change the height, the window determines the aspect. */
+static int width, pending_width, pending_lines;
+static int picture_width(int height) {
+    int h = windowInnerHeight();
+    return (height * windowInnerWidth() + h / 2) / h;
+}
+static void resized(const Event *e) {
+    (void)e;
+    if (!wanted_lines) wanted_lines = pending_lines ? pending_lines : lines;
+}
 static void configured(WebPromise p, void *user) {
     (void)user;
     bool initial = !depth_view;
     if (!webPromiseGetError(p)) {
         lines = pending_lines;
+        width = pending_width;
         if (depth_view) wgpuTextureViewRelease(depth_view);
-        depth_view = depth(lines * 16 / 9, lines);
-        printf("stress: %d cubes at %d by %d\n", loads[level - 1], lines * 16 / 9, lines);
+        depth_view = depth(width, lines);
+        printf("stress: %d cubes at %d by %d\n", loads[level - 1], width, lines);
     } else {
         fprintf(stderr, "resize refused (%d), keeping the current size\n", webPromiseGetError(p));
     }
@@ -144,7 +153,7 @@ static void configure(int height) {
     WGPUSurfaceConfiguration config = WGPU_SURFACE_CONFIGURATION_INIT;
     config.device = device;
     config.format = WGPUTextureFormat_RGBA8UnormSrgb;
-    config.width = (uint32_t)height * 16 / 9;
+    config.width = pending_width = picture_width(height);
     config.height = (uint32_t)height;
     if (!depth_view) compiling++;
     pending_lines = height;
@@ -234,7 +243,7 @@ static void frame(double ms) {
             if (pads[p].connected && pads[p].buttons[b].pressed) wanted_level = b + 1;
     if (wanted_level) level = wanted_level;
     if (!pending_lines && wanted_lines) {
-        if (wanted_lines != lines) configure(wanted_lines);
+        if (wanted_lines != lines || picture_width(wanted_lines) != width) configure(wanted_lines);
         wanted_lines = 0;
     }
     const int count = loads[level - 1], side = (int)ceilf(sqrtf((float)count));
@@ -256,7 +265,7 @@ static void frame(double ms) {
     const float eye[3] = { reach * 1.1f * sinf(t * 0.1f), reach * 0.7f, reach * 1.1f * cosf(t * 0.1f) };
     const float sun[3] = { 0.37f, 0.84f, 0.4f }, far_ = reach * 4, f = 1 / tanf(0.4f), r = reach * 1.5f;
     const float above[3] = { sun[0] * reach * 2, sun[1] * reach * 2, sun[2] * reach * 2 };
-    const float lens[16] = { f * 9 / 16, 0, 0, 0, 0, f, 0, 0, 0, 0, far_ / (1 - far_), -1, 0, 0, far_ / (1 - far_), 0 };
+    const float lens[16] = { f * lines / width, 0, 0, 0, 0, f, 0, 0, 0, 0, far_ / (1 - far_), -1, 0, 0, far_ / (1 - far_), 0 };
     const float flat[16] = { 1 / r, 0, 0, 0, 0, 1 / r, 0, 0, 0, 0, -1 / far_, 0, 0, 0, 0, 1 };
     float uniform[36] = { [32] = sun[0], sun[1], sun[2], 0 }, view[16];
     look(view, eye);
@@ -314,6 +323,7 @@ static void request_device(void) {
 }
 static int setup(void) {
     size_t size;
+    lines = windowInnerHeight();
     char *config = take_asset("config.txt", &size);
     if (config && size < 32) {
         char text[32] = { 0 };
@@ -328,6 +338,7 @@ static int setup(void) {
     queue = wgpuDeviceGetQueue(device);
     WGPUSurfaceDescriptor surface_desc = WGPU_SURFACE_DESCRIPTOR_INIT;
     surface = wgpuInstanceCreateSurface(instance, &surface_desc);
+    addEventListener(EVENT_RESIZE, resized);
     configure(lines);
     shadow_view = depth(SHADOW, SHADOW);
 

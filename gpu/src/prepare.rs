@@ -137,13 +137,7 @@ impl Engine {
         let device = self.device(c.device).map_err(|_| ABORTED)?;
         let format = conv::format(c.format).map_err(|_| INVALID)?;
         let size = (c.width, c.height);
-        let max = self
-            .device
-            .limits()
-            .max_texture_dimension_2d
-            .min(share::LARGEST);
-        if !(1..=max).contains(&c.width)
-            || !(1..=max).contains(&c.height)
+        if !self.valid_surface_size(c.width, c.height)
             || format.remove_srgb_suffix() != wgpu::TextureFormat::Rgba8Unorm
             || c.view_format_count > 16
         {

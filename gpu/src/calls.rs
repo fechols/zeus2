@@ -162,6 +162,9 @@ impl Calls for Engine {
                 self.surface(a(0)?)?;
                 let config: abi::SurfaceConfiguration = g.get(a(1)?)?;
                 self.device(config.device)?;
+                if !self.valid_surface_size(config.width, config.height) {
+                    return Err("invalid presentation dimensions".into());
+                }
                 let format = conv::format(config.format)?;
                 if format.remove_srgb_suffix() != wgpu::TextureFormat::Rgba8Unorm {
                     return Err(format!("the surface's pictures are RGBA8, not {format:?}"));
@@ -182,9 +185,7 @@ impl Calls for Engine {
                 // nothing wgpu would: only a size the console opens and the
                 // picture's own two formats go that way. Anything else is
                 // copied, where wgpu validates it.
-                let sharable = (1..=crate::share::LARGEST).contains(&config.width)
-                    && (1..=crate::share::LARGEST).contains(&config.height)
-                    && view_formats.iter().all(|f| f.remove_srgb_suffix() == wgpu::TextureFormat::Rgba8Unorm);
+                let sharable = view_formats.iter().all(|f| f.remove_srgb_suffix() == wgpu::TextureFormat::Rgba8Unorm);
                 let shared = self.surface.allocate.is_some()
                     && sharable
                     && format == wgpu::TextureFormat::Rgba8Unorm

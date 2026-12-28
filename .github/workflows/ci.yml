@@ -41,7 +41,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           # Cargo cannot see changes to the SDL toolchain's included CMake file.
-          prefix-key: zeus-${{ hashFiles('tools/sdl*.cmake') }}
+          prefix-key: zeus-${{ hashFiles('tools/sdl*.cmake', 'tools/sdl*.h') }}
       - run: cargo test --locked --profile checks --workspace --features zeus-cart/tool
       - name: Install WASI SDK 35
         shell: bash

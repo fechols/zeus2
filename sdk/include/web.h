@@ -38,11 +38,18 @@ bool zeusIsAttractMode(void);
  * calls it gets a bar that follows the time its loading took before. */
 void zeusLoadingProgress(float fraction);
 bool documentHidden(void);                       /* document.hidden */
-/* window.innerWidth and innerHeight: the size of picture the player has
- * chosen in the console's settings, which is the one to configure a
- * surface with. A picture of another size is scaled to the screen. */
+/* Suggested surface dimensions in game pixels. renderHeight overrides the
+ * console preset. With maxAspectRatio, re-read these on EVENT_RESIZE.
+ * Presenting at a different size is allowed. */
 int32_t windowInnerWidth(void);
 int32_t windowInnerHeight(void);
+/* Select how Zeus displays subsequent pictures. The setting persists
+ * until changed or the game exits. Invalid modes leave it unchanged. */
+typedef enum ZeusScaling {
+    ZEUS_SCALE_DEFAULT, ZEUS_SCALE_INTEGER, ZEUS_SCALE_POINT,
+    ZEUS_SCALE_BILINEAR, ZEUS_SCALE_BICUBIC, ZEUS_SCALE_FSR1
+} ZeusScaling;
+bool zeusSetScaling(ZeusScaling mode);
 size_t navigatorLanguage(char *to, size_t room); /* navigator.language */
 void consoleLog(const char *text);               /* console.log() */
 
@@ -151,6 +158,7 @@ typedef enum EventType {
     EVENT_PAGEHIDE,         /* the game is being closed: save now, there is a moment for it */
     EVENT_SENSORACTIVATE, EVENT_SENSORREADING, EVENT_SENSORERROR,
     EVENT_POINTERLOCKCHANGE, EVENT_POINTERLOCKERROR,
+    EVENT_RESIZE, /* the recommended game picture dimensions changed */
     EVENT_TYPES
 } EventType;
 enum { MODIFIER_SHIFT = 1, MODIFIER_CTRL = 2, MODIFIER_ALT = 4, MODIFIER_META = 8 };

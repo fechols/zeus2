@@ -14,6 +14,8 @@ const COPIES: usize = 3;
 
 #[derive(Default)]
 pub struct Completed {
+    /// Snapshot at present time, before the progress thread sees this image.
+    pub scaling: u8,
     pub sequence: u64,
     pub generation: u64,
     pub index: Option<u32>,
@@ -36,6 +38,7 @@ struct Lease {
     _ring: Arc<Vec<wgpu::Texture>>,
 }
 pub(crate) struct Surface {
+    pub scaling: u8,
     pub allocate: Option<share::Allocate>,
     pub texture: Option<wgpu::Texture>,
     ring: Arc<Vec<wgpu::Texture>>,
@@ -106,6 +109,7 @@ impl Surface {
             })
             .map_err(|e| e.to_string())?;
         Ok(Self {
+            scaling: 0,
             work,
             complete,
             stop,
@@ -204,6 +208,7 @@ impl Surface {
         let started = std::time::Instant::now();
         let mut encoder = device.create_command_encoder(&Default::default());
         let mut image = Completed {
+            scaling: self.scaling,
             sequence: self.next + 1,
             ..Default::default()
         };

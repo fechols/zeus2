@@ -480,7 +480,7 @@ impl ShaderModule {
         })
     }
 }
-/// Minimal surface for a game that draws at the chosen console resolution.
+/// Minimal surface for the game's requested picture size.
 pub struct Screen {
     pub surface: Surface,
     pub queue: Queue,
@@ -493,20 +493,22 @@ impl Screen {
         let device = adapter.device().await?;
         let queue = device.queue()?;
         let surface = instance.surface()?;
+        let screen = Self { surface, queue, device };
+        screen.resize().await?;
+        Ok(screen)
+    }
+    /// Reconfigure on EVENT_RESIZE. Rebuild any matching targets after success.
+    pub async fn resize(&self) -> Result<()> {
+        let (width, height) = super::picture_size();
         let config = WGPUSurfaceConfiguration {
             format: WGPUTextureFormat_RGBA8Unorm,
             usage: WGPUTextureUsage_RenderAttachment,
-            width: unsafe { windowInnerWidth() } as u32,
-            height: unsafe { windowInnerHeight() } as u32,
+            width,
+            height,
             presentMode: WGPUPresentMode_Fifo,
             ..Default::default()
         };
-        surface.configure_async(&device, config, &[]).await?;
-        Ok(Self {
-            surface,
-            queue,
-            device,
-        })
+        self.surface.configure_async(&self.device, config, &[]).await
     }
     pub fn clear(&self, [r, g, b, a]: [f64; 4]) -> Result<()> {
         unsafe {

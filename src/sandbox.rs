@@ -803,7 +803,7 @@ impl Session {
         self.surfaces.take();
         let _ = self.sample(ipc::InputTick::default());
         let quit =
-            self.send(&Frame { sequence: 0, quit: true, pump: false, released: 0, locked: false, device_results: Vec::new(), elapsed: 0. });
+            self.send(&Frame { width: 0, sequence: 0, quit: true, pump: false, released: 0, locked: false, device_results: Vec::new(), elapsed: 0. });
         let status = self.guest_exit.clone();
         // Prefer the worker's actual failure to a subsequent broken pipe.
         let result = self.wait_for_exit().and(quit.context("sending the final save event"));

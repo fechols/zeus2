@@ -298,7 +298,7 @@ impl Menu {
         }
         let c = &mut s.console;
         self.nav.av(ui, t, c);
-        self.nav.choice(ui, &t["resolution"], &RESOLUTIONS.map(|(w, h)| format!("{w} × {h}")), &mut c.resolution);
+        self.nav.choice(ui, &t["resolution"], &RESOLUTIONS.map(|(_, h)| format!("{h}p")), &mut c.resolution);
         self.nav.section(ui, &t["accessSection"]);
         c.scale = self.nav.number(ui, &t["uiScale"], c.scale.into(), 175, 25).max(75) as u16;
         self.nav.toggle(ui, &t["contrast"], &mut c.contrast);
@@ -972,7 +972,7 @@ mod tests {
             let t = &strings[locale];
             let local = draw::load_font(locale);
             for scale in [75, 100, 125, 150, 175] {
-                for (w, h) in [(960., 540.), (1280., 720.), (1024., 768.), (1920., 1080.)] {
+                for (w, h) in [(960., 540.), (1280., 720.), (1024., 768.), (1920., 1080.), (3440., 1440.), (5120., 1440.)] {
                     let u = scale as f32 / 100. * f32::min(w / 1280., h / 720.);
                     let (w, h) = (w / u, h / u);
                     let width = |s: &str, size: f32| s.chars().map(|c| {

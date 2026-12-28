@@ -183,10 +183,49 @@ bool Zeus_SDLCollect(SDL_Renderer *renderer, void *ticket, unsigned char *rgba)
     return ok;
 }
 ")
+    # Extend the game texture draw only. Keep the three extra modules lazy,
+    # share the RGB vertex shader, and let SDL own the pipeline cache.
+    foreach(anchor "VULKAN_Image mainImage;" "fragmentShaderModules[NUM_SHADERS]"
+            "rendererData->vertexShaderModules[shader] :" "VULKAN_Shader shader = SelectShader(shader_constants, yuv);"
+            "VULKAN_SetupShaderConstants(renderer, cmd, texture, &constants);"
+            "static bool VULKAN_RunCommandQueue(" "VULKAN_SetCopyState(renderer, cmd, NULL, &stateCache);"
+            "VkFormat format = rendererData->surfaceFormat.format;")
+        string(FIND "${before}" "${anchor}" found)
+        if(found LESS 0)
+            message(FATAL_ERROR "Review Zeus scaling against SDL: missing ${anchor}")
+        endif()
+    endforeach()
+    string(REPLACE "VULKAN_Image mainImage;" "VULKAN_Image mainImage;
+    void *zeusTarget;
+    int zeusShader, zeusWidth, zeusHeight;
+    float zeusSharpness;" before "${before}")
+    string(REPLACE "ShaderModules[NUM_SHADERS]" "ShaderModules[NUM_SHADERS + 3]" before "${before}")
+    string(REPLACE "i < NUM_SHADERS; i++) {
+        if (rendererData->vertexShaderModules" "i < NUM_SHADERS + 3; i++) {
+        if (rendererData->vertexShaderModules" before "${before}")
+    string(REPLACE "rendererData->vertexShaderModules[shader] :" "rendererData->vertexShaderModules[shader >= NUM_SHADERS ? SHADER_RGB : shader] :" before "${before}")
+    string(REPLACE "VkFormat format = rendererData->surfaceFormat.format;"
+        "VkFormat format = rendererData->textureRenderTarget ? rendererData->textureRenderTarget->mainImage.format : rendererData->surfaceFormat.format;" before "${before}")
+    string(REPLACE "VULKAN_Shader shader = SelectShader(shader_constants, yuv);"
+        "VULKAN_Shader shader = shader_constants && shader_constants->texture_type < 0 ?
+        (VULKAN_Shader)(int)(-shader_constants->texture_type) : SelectShader(shader_constants, yuv);" before "${before}")
+    string(REPLACE "VULKAN_SetupShaderConstants(renderer, cmd, texture, &constants);"
+        "VULKAN_SetupShaderConstants(renderer, cmd, texture, &constants);
+    if (textureData->zeusShader) {
+        constants.texture_type = (float)-textureData->zeusShader;
+        constants.texel_width = (float)textureData->zeusWidth;
+        constants.texel_height = (float)textureData->zeusHeight;
+        constants.texture_width = textureData->zeusSharpness;
+    }" before "${before}")
+    string(REPLACE "static bool VULKAN_RunCommandQueue(" "#include \"sdl-scale.h\"\nstatic bool VULKAN_RunCommandQueue(" before "${before}")
+    string(REPLACE "VULKAN_SetCopyState(renderer, cmd, NULL, &stateCache);"
+        "if (!Zeus_DrawTexture(renderer, cmd, &stateCache, start, count)) return false;
+                    cmd = finalcmd;
+                    break;" before "${before}")
     set(copy "${CMAKE_CURRENT_BINARY_DIR}/SDL_render_vulkan_zeus.c")
     file(WRITE "${copy}" "// Modified for Zeus 2 input scheduling.\n${before}${poll}${after}")
     set_source_files_properties("${source}" PROPERTIES HEADER_FILE_ONLY TRUE)
-    set_source_files_properties("${copy}" PROPERTIES INCLUDE_DIRECTORIES "${dir}")
+    set_source_files_properties("${copy}" PROPERTIES INCLUDE_DIRECTORIES "${dir};${CMAKE_CURRENT_FUNCTION_LIST_DIR}")
     target_sources(SDL3-static PRIVATE "${copy}")
 endfunction()
 cmake_language(DEFER CALL zeus_sdl_ready)

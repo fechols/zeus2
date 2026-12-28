@@ -34,8 +34,7 @@ pub struct Surface {
 }
 impl Surface {
     pub fn valid(self) -> bool {
-        let sizes = 1..=zeus_gpu::share::LARGEST;
-        sizes.contains(&self.width) && sizes.contains(&self.height)
+        zeus_gpu::share::valid_size(self.width, self.height)
     }
 }
 
@@ -56,6 +55,8 @@ pub struct Picture {
 }
 #[derive(Serialize, Deserialize)]
 pub struct Frame {
+    /// Preferred picture width for this animation turn, or zero to keep it.
+    pub width: u32,
     /// A completion turn, with no guest animation or clock advance.
     pub pump: bool,
     /// Last shared image no longer in use by the presenter.
@@ -108,6 +109,7 @@ pub const SENSORREADING: u32 = 17;
 pub const SENSORERROR: u32 = 18;
 pub const POINTERLOCKCHANGE: u32 = 19;
 pub const POINTERLOCKERROR: u32 = 20;
+pub const RESIZE: u32 = 21;
 /// How long a game has to save once it is told that it is closing, in milliseconds.
 pub const QUIT_GRACE_MS: u64 = 2000;
 /// `sizeof(SensorReading)` in `web.h`, and how many `SensorType`s there are.
@@ -165,6 +167,8 @@ pub struct Output {
     pub keyboard: u32,
     /// The sensors started: a bit for each `SensorType`.
     pub sensors: u8,
+    /// Override captured when this picture was submitted. Zero uses the manifest.
+    pub scaling: u8,
     pub width: u32,
     pub height: u32,
     pub render_us: u64,
@@ -287,9 +291,11 @@ pub enum Expected {
 impl Output {
     fn image_bytes(&self) -> Result<usize> {
         ensure!(
-            self.width.max(self.height) <= zeus_gpu::share::LARGEST && (self.width == 0) == (self.height == 0),
+            (self.width, self.height) == (0, 0) || zeus_gpu::share::valid_size(self.width, self.height),
             "invalid frame dimensions"
         );
+        ensure!(self.scaling == 0 || self.picture_sequence != 0 && zeus_cart::Scaling::from_code(self.scaling.into()).is_some(),
+            "invalid picture scaling");
         ensure!(
             self.pending_pictures <= zeus_gpu::share::SLOTS as u32
                 && self.driver.as_ref().is_none_or(|d| d.len() <= 4096 && !d.chars().any(char::is_control))
@@ -358,6 +364,8 @@ mod tests {
             assert!(DeviceOutput::receive(&packet[..]).is_err());
         }
         reject(Output { sensors: 4, ..Default::default() });
+        reject(Output { scaling: 2, ..Default::default() });
+        reject(Output { picture_sequence: 1, picture: Some(Picture { generation: 1, slot: 0 }), scaling: 6, ..Default::default() });
         reject(Output { driver: Some("gpu\nname".into()), ..Default::default() });
         reject(Output { ready: Some(Startup::default()), ..Default::default() });
         for (generation, slot) in [(0, 0), (1, zeus_gpu::share::SLOTS as u32)] {
@@ -392,6 +400,7 @@ mod tests {
     fn bounded_frames() {
         let mut f = Output {
             picture_sequence: 1,
+            scaling: 5,
             width: 2,
             height: 1,
             rgba: vec![41; 8],
@@ -399,7 +408,9 @@ mod tests {
         };
         let mut bytes = vec![];
         f.send(&mut bytes).unwrap();
-        assert_eq!(Output::receive(&bytes[..], Expected::Headless).unwrap().rgba, f.rgba);
+        let received = Output::receive(&bytes[..], Expected::Headless).unwrap();
+        assert_eq!(received.rgba, f.rgba);
+        assert_eq!(received.scaling, f.scaling);
         bytes.pop();
         assert!(Output::receive(&bytes[..], Expected::Headless).is_err());
         f.width = u32::MAX;

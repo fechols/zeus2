@@ -84,7 +84,7 @@ def exercise(player, carts, root):
                     check(r["fixed_step_ms"] == float(flags[flags.index("--fixed-step") + 1]), log)
         return r, log
 
-    for game in ("hello", "save", "input", "compress", "tone", "orbit", "spin", "texture", "video", "stress"):
+    for game in ("hello", "save", "input", "compress", "tone", "orbit", "spin", "fxaa", "texture", "video", "stress"):
         assets = read_cart(carts / (game + ".zcart"))
         meta = json.loads(assets["manifest.json"])
         check(meta["version"] == 3, f"{game} needs a v3 manifest")
@@ -101,7 +101,7 @@ def exercise(player, carts, root):
             flags += ["--fixed-step", "16.666667"]
         r, log = run(game, *flags)
         check(r["undeclared_pipelines"] == 0, log)
-        if game in ("spin", "stress", "texture", "video"):
+        if game in ("spin", "fxaa", "stress", "texture", "video"):
             image = r["first_image_sha256"]
             check(image and r["presented"] > 1 and r["image_sha256"], log)
             if game != "texture":
@@ -110,6 +110,8 @@ def exercise(player, carts, root):
             check(r["audio_frames"] > 0 and 0 < r["audio_peak"] <= 1, log)
         if game == "input":
             check("effect: pad 0" in log and "pointerdown touch" in log and "pointerdown pen" in log, log)
+            for point in ("100,25", "320,180", "160,115"):
+                check(f"at {point} moved 0,0" in log, log)
         if game == "compress":
             check("compression: all well" in log, log)
         if game == "save":
@@ -121,6 +123,31 @@ def exercise(player, carts, root):
         if game == "hello":
             check("frame 1 at 0.0 ms" in log and r["end_reason"] == "game_exit", log)
         print(f"{game} passed", flush=True)
+
+    for monitor, width in (("1024x768", 1280), ("3440x1440", 1720), ("5120x1440", 2560)):
+        r, log = run("spin", "--display-size", monitor)
+        check(r["picture"] == [width, 720] and r["scaling"] == "bilinear", log)
+    # An existing cartridge gets 16:9 until it opts in. A narrower game cap
+    # and a fixed game height take priority over the simulated display.
+    files = read_cart(carts / "spin.zcart")
+    meta = json.loads(files["manifest.json"])
+    del meta["maxAspectRatio"], meta["renderHeight"]
+    shaped = root / "shaped.zcart"
+    for extra, expected in (({}, [1280, 720]), ({"maxAspectRatio": "43:18", "renderHeight": 360}, [860, 360])):
+        files["manifest.json"] = json.dumps({**meta, **extra}).encode()
+        write_cart(shaped, files)
+        r, log = run(shaped, "--display-size", "5120x1440", "--dev-saves")
+        check(r["picture"] == expected, log)
+
+    # Compare the same tick with and without FXAA. Cycle point -> bilinear
+    # -> bicubic -> FSR1 using the game's own controls.
+    images = set()
+    for buttons, scaling in (("2:", "point"), ("2:a,5:", "point"), ("2:a+y,5:,8:a+y,11:,14:y,16:", "fsr1")):
+        r, log = run("fxaa", "--fixed-step", "16", "--display-size", "3440x1440", "--input", buttons)
+        check(r["picture"] == [860, 360] and r["scaling"] == scaling, log)
+        images.add(r["image_sha256"])
+    check(len(images) == 3, "The FXAA comparison did not change")
+    print("Display simulation, game caps and FXAA controls passed", flush=True)
 
     # Replay the same half-second deflection. The physics consumes 121
     # ticks by t=1s, even when a single rank draws only every fourth tick.

@@ -1,0 +1,1 @@
+{"version":3,"id":"org.zeus.fxaa","title":"FXAA","age":0,"renderHeight":360,"maxAspectRatio":"32:9","scaling":"point","entry":"main.wasm","pipelines":"pipelines.bin","shaders":["quad.vert.spv","scene.frag.spv","resolve.frag.spv","hud.frag.spv"]}

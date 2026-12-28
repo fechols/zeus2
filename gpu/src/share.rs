@@ -17,8 +17,25 @@ pub(crate) const HANDED: wgpu::TextureUses = wgpu::TextureUses::RESOURCE;
 pub(crate) const USAGE: wgpu::TextureUsages =
     wgpu::TextureUsages::COPY_SRC.union(wgpu::TextureUsages::COPY_DST).union(wgpu::TextureUsages::TEXTURE_BINDING).union(wgpu::TextureUsages::RENDER_ATTACHMENT);
 
-/// Maximum width and height of a presentation image.
-pub const LARGEST: u32 = 4096;
+/// Accommodate 32:9 at 2160p without increasing the old 4096² RGBA budget.
+pub const MAX_WIDTH: u32 = 7680;
+pub const MAX_HEIGHT: u32 = 4096;
+
+pub fn valid_size(width: u32, height: u32) -> bool {
+    (1..=MAX_WIDTH).contains(&width)
+        && (1..=MAX_HEIGHT).contains(&height)
+        && u64::from(width) * u64::from(height) <= 4096 * 4096
+}
+
+#[test]
+fn picture_budget() {
+    for (w, h) in [(4096, 4096), (5120, 1440), (7680, 2160), (1, 1)] {
+        assert!(valid_size(w, h));
+    }
+    for (w, h) in [(0, 1), (1, 0), (1, 4097), (7681, 1), (7680, 2185), (u32::MAX, u32::MAX)] {
+        assert!(!valid_size(w, h));
+    }
+}
 
 pub const SLOTS: usize = 4;
 #[cfg(windows)]

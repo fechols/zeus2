@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- Games can choose a render height, opt into wider pictures up to 32:9 and switch among integer, point, bilinear, bicubic and FSR1 scaling. Spin and Stress respond to live aspect changes. The new FXAA example filters the scene before drawing its HUD.
+- The display settings and pause menu can simulate narrower or wider monitors. `--display-size WIDTHxHEIGHT` overrides the aspect for one run, including headless tests. Both fullscreen modes keep ultrawide desktops at their current resolution.
+
 - Added opt-in asynchronous GPU uploads, surface configuration and Web Audio preparation. The standard WebGPU functions and existing cartridge imports stay available.
 - C++23 and Rust can await animation timestamps, decoded video frames, decoder capacity and audio source completion. Games can reset rumble and listen for sensor, pointer lock and audio state events.
 - Suspending an audio context before it first renders notifies its state listeners. The context starts and stops then, but reads as suspended before and after, so the change went unreported.

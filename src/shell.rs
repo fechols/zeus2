@@ -19,7 +19,7 @@ use std::{
     path::{Path, PathBuf},
     time::{Duration, Instant},
 };
-use zeus_cart::Buffering;
+use zeus_cart::{Buffering, Scaling};
 use zeus_runtime::ipc::{Frame, INPUT_HZ, InputTick};
 
 // See tools/sdl-ready.cmake. SDL's Vulkan renderer acquires the next
@@ -39,6 +39,7 @@ mod gestures;
 mod launch;
 mod menu;
 mod preview;
+mod scale;
 mod sound;
 use preview::Preview;
 use sound::Sound;
@@ -62,6 +63,7 @@ enum Control {
 }
 /// A timed run of one cartridge: `--fullscreen`, `--seconds` and `--report`.
 pub struct Bench {
+    pub display_size: Option<(u32, u32)>,
     /// The player allowed a GPU that is a program for the games.
     pub software_gpu: bool,
     pub fullscreen: bool,
@@ -222,7 +224,8 @@ struct Player {
     stats: Stats,
     session: Session,
     path: PathBuf,
-    pixels: (u32, u32, Vec<u8>),
+    resize: scale::Resize,
+    scaling: Scaling,
     /// The size of the picture on screen; none yet if 0.
     size: (u32, u32),
     start: Instant,
@@ -283,6 +286,10 @@ impl Player {
         }
         if bench.collect {
             *report = self.stats.report(elapsed, ui, self.size, bench.fullscreen);
+            report["display_size"] = serde_json::json!(ui.scaler.simulated);
+            report["scaling"] = serde_json::json!(self.scaling);
+            report["effective_scaling"] = serde_json::json!(ui.scaler.effective);
+            report["scaling_fallbacks"] = ui.scaler.fallbacks.into();
             report["last_picture_sequence"] = self.last_picture.into();
             report["elapsed_ms"] = (elapsed.as_millis() as u64).into();
             report["end_reason"] = reason.into();
@@ -333,8 +340,8 @@ impl Player {
         std::fs::create_dir_all(&dir)?;
         let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_millis();
         let path = dir.join(format!("zeus-{now}.png"));
-        // A shared picture is the GPU's alone: what the window shows is saved.
-        captures.request(ui, path, (!self.pixels.2.is_empty()).then_some(&self.pixels))
+        // Both transports capture the filtered image before the console overlays.
+        captures.request(ui, path)
     }
     fn notify(&mut self, message: String) {
         match &mut self.paused {
@@ -426,6 +433,7 @@ impl Player {
             && (self.draining || self.blocked || hidden != self.sent_hidden || !hidden && now >= self.next)
         {
             self.session.send(&Frame {
+                width: self.resize.width,
                 elapsed: self.elapsed().as_secs_f64() * 1000.,
                 sequence: self.sequence,
                 pump: self.draining || self.blocked,
@@ -466,6 +474,9 @@ impl Player {
             if let Some((at, ..)) = &mut self.paused { *at = self.start; }
         }
         let hidden = self.paused.is_some();
+        if !hidden && let Ok(output) = ui.canvas.output_size() {
+            self.resize.observe(&self.session.manifest, ui.scaler.simulated.unwrap_or(output), Instant::now());
+        }
         self.feed_audio(sound, c)?;
         self.sample(input, pads)?;
         self.ask(fps)?;
@@ -507,7 +518,7 @@ impl Player {
                     }
                 }
                 self.stats.received(self.play_elapsed(), [frame.render_us, frame.readback_us, now.elapsed().as_micros() as u64]);
-                self.pixels = (frame.width, frame.height, frame.rgba);
+                self.scaling = Scaling::from_code(frame.scaling.into()).unwrap_or(self.session.manifest.scaling);
             }
             if (self.preview || hidden) && self.lock_id != 0 {
                 self.commands.lock(std::mem::take(&mut self.lock_id), false);
@@ -546,7 +557,7 @@ impl Player {
         locale: &str,
     ) -> (Option<Control>, View) {
         let mut action = None;
-        let view = ui.game();
+        let view = ui.game(self.scaling, self.session.manifest.fsr_sharpness);
         // A screenshot is of the game: it is taken before anything of the
         // console's is drawn over the picture.
         if std::mem::take(&mut self.shoot)
@@ -574,9 +585,10 @@ impl Player {
             }
             // In the picture's own pixels, as a pointer's place is.
             let (v, points) = (view.unwrap_or_default(), ui.u / ui.canvas.window().pixel_density());
-            if v.scale > 0. {
-                let at = |n: f32, origin: f32| f64::from((n * points - origin) / v.scale);
-                covered = [at(place.0, v.x), at(place.1, v.y), at(place.2, 0.), at(place.3, 0.)]
+            if v.scale_x > 0. && v.scale_y > 0. {
+                let x = |n: f32, origin: f32| f64::from((n * points - origin) / v.scale_x);
+                let y = |n: f32, origin: f32| f64::from((n * points - origin) / v.scale_y);
+                covered = [x(place.0, v.x), y(place.1, v.y), x(place.2, 0.), y(place.3, 0.)]
             }
         }
         if self.paused.is_none() && covered != self.keyboard.3 {
@@ -864,7 +876,9 @@ fn start(
     } else {
         authorize(&session, expected, share, settings, root, bench)?;
     }
-    let mut launch = settings.launch_options();
+    let mut launch = settings.launch_options(&session.manifest, ui.scaler.simulated.or_else(|| ui.canvas.output_size().ok()).unwrap_or_default());
+    let resize = scale::Resize::new(launch.width, launch.height);
+    let scaling = session.manifest.scaling;
     launch.live = true;
     launch.software_gpu = bench.software_gpu;
     launch.share = ui.gpu.map(|g| g.uuid);
@@ -876,13 +890,15 @@ fn start(
         session.start(store, launch)?;
     }
     ui.forget();
-    let (start, path, pixels) = (Instant::now(), path.into(), (0, 0, vec![]));
+    ui.scaler.fallbacks = 0;
+    let (start, path) = (Instant::now(), path.into());
     Ok(Player {
         stats: Stats::default(),
         size: (0, 0),
         session,
         path,
-        pixels,
+        resize,
+        scaling,
         start,
         pending: None,
         draining: false,
@@ -1077,6 +1093,7 @@ pub fn run(cart: Option<PathBuf>, mut roots: Vec<PathBuf>, script: Option<String
     let measured = bench.seconds.is_some() || bench.collect || script.is_some();
     let run = until_closed(|| {
         let c = settings.console;
+        ui.scaler.simulated = bench.display_size.or(c.simulated());
         // All SDL video, touch, pen and controller calls stay on this thread.
         // Deliver events to the game at the sample boundary. Keep a copy for
         // the shell's next draw (menus, focus, shortcuts and gestures).
@@ -1160,7 +1177,7 @@ pub fn run(cart: Option<PathBuf>, mut roots: Vec<PathBuf>, script: Option<String
                 let changed = (|| -> Result<(), String> {
                     if c.mode >= 2 || bench.fullscreen {
                         desktop = None;
-                        if c.mode == 3 {
+                        if c.mode == 3 || crate::display::desktop_wide(window) {
                             // The desktop's own mode: the game is scaled to it.
                             window.set_display_mode(None).map_err(|e| e.to_string())?
                         } else {
@@ -1775,14 +1792,14 @@ pub fn run(cart: Option<PathBuf>, mut roots: Vec<PathBuf>, script: Option<String
                 std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis())
             ));
             if let Err(e) =
-                std::fs::create_dir_all(&dir).map_err(anyhow::Error::from).and_then(|()| captures.request(&ui, path, None))
+                std::fs::create_dir_all(&dir).map_err(anyhow::Error::from).and_then(|()| captures.request(&ui, path))
             {
                 menu.message = format!("{} ({e:#})", strings[&settings.locale]["shotFailed"]);
             }
         }
         if let Some(path) = snap {
             std::fs::create_dir_all(path.parent().unwrap())?;
-            captures.request(&ui, path, None)?
+            captures.request(&ui, path)?
         }
         let tick = Instant::now();
         present(&mut ui, sound.as_mut())?;

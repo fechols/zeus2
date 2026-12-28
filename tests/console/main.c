@@ -150,5 +150,9 @@ static void start(WebPromise p, void *user) {
         webBufferRelease(bytes);
     } else for (int i = 0; i < BURST; i++) then(fetchRange("answer.spv", 0, 1), counted);
 }
-void webStartup(void) { then(fetchRange("mode", 0, 1), start); }
+void webStartup(void) {
+    if (!zeusSetScaling(ZEUS_SCALE_POINT) || zeusSetScaling((ZeusScaling)256)
+        || !zeusSetScaling(ZEUS_SCALE_DEFAULT)) exit(10);
+    then(fetchRange("mode", 0, 1), start);
+}
 int main(void) { return 0; }

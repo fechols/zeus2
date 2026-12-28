@@ -46,6 +46,7 @@ pub(crate) struct Shared {
     restore_affinity: Box<dyn Fn() + Send + Sync>,
     game: Game,
     launch: Launch,
+    max_width: u32,
     preview: AtomicBool,
     start: Instant,
     broker: Broker,
@@ -457,13 +458,17 @@ pub unsafe fn play(
     } else if team.is_none() {
         linker.limit_defined_memory(launch.memory_bytes, budget.clone());
     }
+    let max_width = gpu.max_picture_width();
+    let input = input::Feed::new(pins.len().max(1));
+    input.state.lock().unwrap().width = launch.width.min(max_width);
     let shared = Arc::new(Shared {
         game,
+        max_width,
         preview: AtomicBool::new(launch.preview),
         launch,
         start: Instant::now(),
         broker,
-        input: input::Feed::new(pins.len().max(1)),
+        input,
         team,
         #[cfg(target_os = "linux")]
         restore_affinity: Box::new(cores::game_affinity()),
@@ -528,7 +533,8 @@ pub unsafe fn play(
     let record = shared.launch.record_pipelines;
     let (mut recorded, mut errors, mut elapsed) = (None, 0u64, 0.);
     loop {
-        let frame: Frame = ipc::read(&mut frames, 1 << 20)?;
+        let mut frame: Frame = ipc::read(&mut frames, 1 << 20)?;
+        frame.width = frame.width.min(shared.max_width);
         if frame.quit {
             shared.jobs.close();
         }
@@ -614,6 +620,7 @@ pub unsafe fn play(
                 _ => 0,
             },
             sensors: shared.wanted_sensors(),
+            scaling: image.scaling,
             width: image.width,
             height: image.height,
             render_us,

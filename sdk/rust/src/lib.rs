@@ -399,6 +399,24 @@ pub fn is_attract_mode() -> bool {
 pub fn loading_progress(fraction: f32) {
     unsafe { sys::zeusLoadingProgress(fraction) }
 }
+/// Filter applied by the console starting with the next submitted picture.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+#[repr(u32)]
+pub enum Scaling {
+    Default = sys::ZEUS_SCALE_DEFAULT,
+    Integer = sys::ZEUS_SCALE_INTEGER,
+    Point = sys::ZEUS_SCALE_POINT,
+    Bilinear = sys::ZEUS_SCALE_BILINEAR,
+    Bicubic = sys::ZEUS_SCALE_BICUBIC,
+    Fsr1 = sys::ZEUS_SCALE_FSR1,
+}
+pub fn set_scaling(mode: Scaling) -> bool {
+    unsafe { sys::zeusSetScaling(mode as u32) }
+}
+/// Suggested surface size. Read again on `sys::EVENT_RESIZE`.
+pub fn picture_size() -> (u32, u32) {
+    unsafe { (sys::windowInnerWidth() as u32, sys::windowInnerHeight() as u32) }
+}
 pub fn hidden() -> bool {
     unsafe { sys::documentHidden() }
 }

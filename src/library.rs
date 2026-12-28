@@ -139,6 +139,10 @@ fn clock() -> u64 {
 }
 // Console settings store the index: new sizes are added at the end.
 pub const RESOLUTIONS: [(u32, u32); 6] = [(640, 360), (960, 540), (1280, 720), (1920, 1080), (2560, 1440), (3840, 2160)];
+/// Display aspect presets. The first entry tracks the physical drawable.
+/// Preserve the stored indices when adding more shapes.
+pub const ASPECTS: [(u32, u32); 7] = [(0, 0), (16, 9), (21, 9), (2560, 1080), (3440, 1440), (3840, 1600), (32, 9)];
+
 /// The largest size of `size`'s shape that is no larger than it and fits in `room`.
 pub fn fit(size: (u32, u32), room: (u32, u32)) -> (u32, u32) {
     if size.0 <= room.0 && size.1 <= room.1 || room.0 == 0 || room.1 == 0 {
@@ -152,6 +156,7 @@ pub fn fit(size: (u32, u32), room: (u32, u32)) -> (u32, u32) {
 pub struct Console {
     pub mode: usize,
     pub resolution: usize,
+    pub aspect: usize,
     pub volume: u8,
     pub mute: bool,
     pub mono: bool,
@@ -163,11 +168,17 @@ pub struct Console {
     pub contrast: bool,
     pub reduce_motion: bool,
 }
+impl Console {
+    pub fn simulated(self) -> Option<(u32, u32)> {
+        ASPECTS.get(self.aspect).copied().filter(|&size| size != (0, 0))
+    }
+}
 impl Default for Console {
     fn default() -> Self {
         Self {
             mode: 0,
             resolution: 2,
+            aspect: 0,
             volume: 80,
             mute: false,
             mono: false,
@@ -198,8 +209,8 @@ impl Settings {
         Ok(())
     }
 
-    pub fn launch_options(&self) -> zeus_runtime::ipc::Launch {
-        let (width, height) = RESOLUTIONS[self.console.resolution];
+    pub fn launch_options(&self, game: &Manifest, output: (u32, u32)) -> zeus_runtime::ipc::Launch {
+        let (width, height) = game.picture_size(RESOLUTIONS[self.console.resolution].1, output);
         let mut system = sysinfo::System::new();
         system.refresh_memory();
         zeus_runtime::ipc::Launch {
@@ -238,6 +249,7 @@ impl Settings {
         ensure!(
             c.mode < 4
                 && c.resolution < RESOLUTIONS.len()
+                && c.aspect < ASPECTS.len()
                 && c.volume <= 100
                 && c.deadzone <= 50
                 && (75..=175).contains(&c.scale)

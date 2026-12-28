@@ -12,6 +12,7 @@ pub(super) struct Feed {
 
 #[derive(Default)]
 pub(super) struct State {
+    pub width: u32,
     pub hidden: bool,
     locked: bool,
     pub locks: std::collections::HashMap<u32, usize>,
@@ -25,6 +26,15 @@ pub(super) struct State {
 }
 
 impl State {
+    fn resize(&mut self, width: u32) {
+        if width != 0 && width != self.width {
+            self.width = width;
+            for rank in 0..self.events.len() {
+                self.push(rank, event(ipc::RESIZE));
+            }
+        }
+    }
+
     fn push(&mut self, rank: usize, record: [u8; EVENT_BYTES]) {
         let q = &mut self.events[rank];
         if q.len() >= ipc::MAX_EVENTS * EVENT_BYTES {
@@ -216,6 +226,7 @@ impl Feed {
             }
         }
         if !frame.quit && !frame.pump {
+            state.resize(frame.width);
             state.notify_sensors(sensors);
         }
         if frame.quit {
@@ -319,6 +330,21 @@ pub(super) fn tick(c: &mut Call<'_>, a: &[u64]) -> Result<u64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn resize_reaches_each_rank_once_per_new_width() {
+        let feed = Feed::new(2);
+        let mut state = feed.state.lock().unwrap();
+        state.width = 1280;
+        for width in [0, 1280, 1720, 1720, 0] {
+            state.resize(width);
+        }
+        assert_eq!(state.width, 1720);
+        for q in &state.events {
+            assert_eq!(q.len(), EVENT_BYTES);
+            assert_eq!(q[0], ipc::RESIZE as u8);
+        }
+    }
 
     #[test]
     fn notifications_are_per_rank_and_do_not_change_tick_history() {

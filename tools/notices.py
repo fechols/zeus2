@@ -32,6 +32,7 @@ WORKSPACE_TEXTS = {
 }
 # Compiled in from source that is not a Cargo package's own.
 NATIVE = [
+    ("AMD FidelityFX Super Resolution 1.0.2", "MIT", ROOT / "vendor/ffx-fsr/license.txt"),
     ("SDL 3 (built by sdl3-sys)", "Zlib", None),
     ("SPIRV-Tools", "Apache-2.0", APACHE),
     ("SPIRV-Headers", "MIT", ROOT / "vendor/spirv-headers/LICENSE"),
@@ -40,7 +41,7 @@ NATIVE = [
     ("Opus (built by opusic-sys)", "BSD-3-Clause", ROOT / "assets/opus-COPYING.txt"),
 ]
 # Those only the player has: the packer has no window, font or sound.
-PLAYER = ("SDL", "Noto Sans", "web-audio-api", "Opus")
+PLAYER = ("SDL", "Noto Sans", "web-audio-api", "Opus", "AMD FidelityFX")
 TEXTS = re.compile(r"^(licen[sc]e|copying|notice|unlicense)", re.I)
 
 

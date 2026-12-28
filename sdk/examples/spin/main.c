@@ -5,9 +5,8 @@ static void request_device(void);
 #include <stdio.h>
 #include <stdlib.h>
 #include <web.h>
-#include <webgpu/webgpu.h>
+#include <webgpu_ext.h>
 
-enum { WIDTH = 1280, HEIGHT = 720 };
 static WGPUAdapter adapter;
 static WGPUDevice device;
 static WGPUSurface surface;
@@ -53,13 +52,17 @@ static WGPUShaderModule shader(const char *url) {
     return module;
 }
 
+#include "../surface.h"
+static void resized_targets(void) {} /* Spin has no other size-dependent textures. */
+
 static void frame(double ms) {
+    update_surface();
     /* Position (x, y) and colour (r, g, b) of each corner. */
     const float turn = (float)fmod(ms, 4000) / 4000;
     float corners[15];
     for (int i = 0; i < 3; i++) {
         const float angle = 6.2831853f * (turn + (float)i / 3);
-        corners[i * 5 + 0] = 0.8f * sinf(angle) * HEIGHT / WIDTH;
+        corners[i * 5 + 0] = 0.8f * sinf(angle) * height / width;
         corners[i * 5 + 1] = 0.8f * cosf(angle);
         corners[i * 5 + 2] = i == 0;
         corners[i * 5 + 3] = i == 1;
@@ -133,12 +136,7 @@ static int setup(void) {
 
     WGPUSurfaceDescriptor surface_desc = WGPU_SURFACE_DESCRIPTOR_INIT;
     surface = wgpuInstanceCreateSurface(instance, &surface_desc);
-    WGPUSurfaceConfiguration config = WGPU_SURFACE_CONFIGURATION_INIT;
-    config.device = device;
-    config.format = WGPUTextureFormat_RGBA8Unorm;
-    config.width = WIDTH;
-    config.height = HEIGHT;
-    wgpuSurfaceConfigure(surface, &config);
+    configure_surface();
 
     WGPUShaderModule vertex_shader = shader("tri.vert.spv");
     WGPUShaderModule fragment_shader = shader("tri.frag.spv");

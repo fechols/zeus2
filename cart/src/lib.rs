@@ -6,6 +6,8 @@ use std::{collections::BTreeMap, sync::Arc};
 use std::{fs::File, path::Path};
 use wasmparser::{Parser, Validator};
 mod archive;
+mod display;
+pub use display::{AspectRatio, Scaling};
 #[cfg(feature = "tool")]
 mod ktx;
 #[cfg(feature = "tool")]
@@ -55,6 +57,14 @@ pub struct Manifest {
     pub turbo: bool,
     #[serde(default, deserialize_with = "Buffering::from_name", skip_serializing_if = "Buffering::is_triple")]
     pub buffering: Buffering,
+    #[serde(default, rename = "renderHeight", skip_serializing_if = "Option::is_none")]
+    pub render_height: Option<u32>,
+    #[serde(default, rename = "maxAspectRatio", skip_serializing_if = "AspectRatio::is_default")]
+    pub max_aspect_ratio: AspectRatio,
+    #[serde(default, deserialize_with = "Scaling::from_name", skip_serializing_if = "Scaling::is_default")]
+    pub scaling: Scaling,
+    #[serde(default = "display::sharpness", rename = "fsrSharpness", skip_serializing_if = "display::default_sharpness")]
+    pub fsr_sharpness: f32,
     /// Every SPIR-V 1.6 module in the cart. All are built before play.
     #[serde(default)]
     pub shaders: Vec<String>,
@@ -99,6 +109,8 @@ impl Manifest {
     pub fn check(&self) -> Result<()> {
         let m = self;
         ensure!(m.version == 3, "expected manifest version 3, repack with zeus-cart");
+        ensure!(m.render_height.is_none_or(|h| (1..=2160).contains(&h)), "renderHeight must be 1 to 2160");
+        ensure!((0.0..=1.0).contains(&m.fsr_sharpness), "fsrSharpness must be 0 to 1");
         ensure!(
             m.age <= 18
                 && !m.id.is_empty()

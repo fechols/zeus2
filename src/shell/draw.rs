@@ -69,6 +69,7 @@ pub struct Ui<'a> {
     // Rust drops fields in declaration order. Release Vulkan wrappers
     // before destroying the renderer, including on an early error.
     pictures: Vec<crate::vulkan::Shown>,
+    pub scaler: super::scale::Scaler<'a>,
     pub canvas: Canvas<Window>,
     creator: &'a TextureCreator<WindowContext>,
     latin: Option<Font>,
@@ -133,6 +134,7 @@ impl<'a> Ui<'a> {
             swipe: 0.,
             gpu,
             pictures: vec![],
+            scaler: Default::default(),
             shown: None,
             canvas,
             creator,
@@ -354,6 +356,7 @@ impl<'a> Ui<'a> {
     pub fn forget(&mut self) {
         (self.picture, self.shown) = (None, None);
         self.pictures.clear();
+        self.scaler.release();
     }
     /// Take the game's new picture.
     pub fn show(&mut self, width: u32, height: u32, rgba: &[u8]) -> anyhow::Result<()> {
@@ -376,24 +379,15 @@ impl<'a> Ui<'a> {
     }
     /// Draw the game's picture over the whole window; where it is, for the
     /// pointer, which SDL reports in window points.
-    pub fn game(&mut self) -> Option<View> {
+    pub fn game(&mut self, scaling: zeus_cart::Scaling, sharpness: f32) -> Option<View> {
         let shared = self.shown.and_then(|i| self.pictures.get(i));
-        let (w, h) = &match (shared, &self.picture) {
-            (Some(p), _) => (p.width, p.height),
-            (None, Some(p)) => (p.1, p.2),
+        let (source, size) = match (shared, &self.picture) {
+            (Some(p), _) => (p.texture, (p.width, p.height)),
+            (None, Some(p)) => (p.0.raw(), (p.1, p.2)),
             _ => return None,
         };
-        let (to, scale) = self.fit_box((*w, *h), 0., 0., self.w, self.h);
-        match (shared, &self.picture) {
-            // SAFETY: a texture of this renderer's, alive in `pictures`.
-            (Some(p), _) => unsafe {
-                sdl3::sys::render::SDL_RenderTexture(self.canvas.raw(), p.texture, std::ptr::null(), &sdl3::sys::rect::SDL_FRect { x: to.x, y: to.y, w: to.w, h: to.h });
-            },
-            (None, Some(p)) => drop(self.canvas.copy(&p.0, None, to)),
-            _ => {}
-        }
-        let density = self.canvas.window().pixel_density().max(0.01);
-        Some(View { x: to.x / density, y: to.y / density, scale: scale / density, width: *w as f32, height: *h as f32 })
+        // SAFETY: both paths own the texture until after presentation.
+        unsafe { self.scaler.draw(&self.canvas, self.creator, source, size, scaling, sharpness) }
     }
     // Have `c` at `px` ready to draw; false while its font is still loading.
     fn ready(&mut self, c: char, px: u16) -> bool {
@@ -721,6 +715,12 @@ impl Nav {
         self.choice(ui, "FPS", &[t["displayRefresh"].as_str(), "30", "60", "120"], &mut rate);
         c.fps = rates[rate];
         self.toggle(ui, &t["stats"], &mut c.stats);
+        let aspects = crate::library::ASPECTS.map(|(w, h)| match w {
+            0 => t["aspectAuto"].clone(),
+            1..=32 => format!("{w}:{h}"),
+            _ => format!("{w} \u{d7} {h}"),
+        });
+        self.choice(ui, &t["aspect"], &aspects, &mut c.aspect);
     }
 }
 #[cfg(test)]

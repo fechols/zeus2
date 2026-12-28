@@ -137,9 +137,10 @@ struct Pad {
 pub struct View {
     pub x: f32,
     pub y: f32,
-    pub scale: f32,
-    pub width: f32,
-    pub height: f32,
+    pub scale_x: f32,
+    pub scale_y: f32,
+    pub window_width: f32,
+    pub window_height: f32,
 }
 /// Track only events actually handed to this game. A release while the
 /// console menu owns the devices will never reach the game on its own.
@@ -393,14 +394,14 @@ impl Input {
     }
     #[allow(clippy::too_many_arguments)]
     fn pointer(&mut self, ty: u32, id: i32, kind: u8, button: i8, pressure: f32, at: (f32, f32), moved: Option<(f32, f32)>, v: View) {
-        if v.scale <= 0. {
+        if v.scale_x <= 0. || v.scale_y <= 0. {
             return;
         }
-        let (x, y) = ((at.0 - v.x) / v.scale, (at.1 - v.y) / v.scale);
+        let (x, y) = ((at.0 - v.x) / v.scale_x, (at.1 - v.y) / v.scale_y);
         let slot = usize::from(kind != MOUSE);
         // A pointer that has just come down has not moved yet.
         let moved = moved.or((ty == POINTERDOWN).then_some((0., 0.)));
-        let (dx, dy) = moved.map_or((x - self.last[slot].0, y - self.last[slot].1), |(dx, dy)| (dx / v.scale, dy / v.scale));
+        let (dx, dy) = moved.map_or((x - self.last[slot].0, y - self.last[slot].1), |(dx, dy)| (dx / v.scale_x, dy / v.scale_y));
         self.last[slot] = (x, y);
         let buttons = if kind == MOUSE { self.buttons } else { u8::from(ty != POINTERUP) };
         let primary = kind != TOUCH || self.fingers.first().is_none_or(|&f| f as i32 == id);
@@ -473,9 +474,8 @@ impl Input {
                 if ty == POINTERDOWN {
                     self.fingers.push(*finger_id)
                 }
-                // A finger's place is a share of the window, in whose
-                // middle the picture is.
-                let at = (x * (2. * v.x + v.width * v.scale), y * (2. * v.y + v.height * v.scale));
+                // Integer scaling can leave an extra pixel on one side.
+                let at = (x * v.window_width, y * v.window_height);
                 self.pointer(ty, *finger_id as i32, TOUCH, button, *pressure, at, None, v);
                 if ty == POINTERUP {
                     self.fingers.retain(|f| f != finger_id)
@@ -569,7 +569,7 @@ impl Script {
     /// in `wanted`.
     pub fn frame(&mut self, n: u32, wanted: u8, elapsed_ms: f64) -> (Vec<u8>, Vec<u8>, Vec<u8>) {
         use sdl3::{keyboard::*, mouse::MouseButton};
-        let view = View { x: 100., y: 0., scale: 2., width: 640., height: 360. };
+        let view = View { x: 100., y: 0., scale_x: 2., scale_y: 2., window_width: 1480., window_height: 720. };
         let key = |down: bool, scancode, keycode, keymod| {
             let (timestamp, window_id, which, raw, repeat) = (0, 0, 0, 0, false);
             let (keycode, scancode) = (Some(keycode), Some(scancode));
