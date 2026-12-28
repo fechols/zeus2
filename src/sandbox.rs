@@ -204,6 +204,12 @@ struct Protocol {
 }
 
 impl Protocol {
+    // The worker finishes preparing pipelines before instantiating the guest,
+    // including legacy games which can run constructors before signaling ready.
+    fn preparing(&self, launch: &Launching) -> bool {
+        self.live && !self.started && launch.part(ipc::stage::PIPELINES) < 1.
+    }
+
     fn allocation(&self) -> Result<(u64, u64)> {
         let limit = (512 << 20).min(self.memory / 4);
         ensure!(self.share && self.issued < 32 && self.exported < limit, "shared image limit reached");
@@ -798,6 +804,15 @@ impl Session {
             drop(self);
             return (status.get().copied(), Err(anyhow::anyhow!("{error}")));
         }
+        // A worker still compiling cannot handle pagehide within the save
+        // deadline. Preserve any reply or exit it has already sent.
+        if self.protocol.preparing(&self.launching) && self.early.is_none()
+            && self.replies.is_empty() && matches!(self.process.try_wait(), Ok(None))
+        {
+            eprintln!("zeus2: cancelled during cartridge preparation");
+            drop(self); // Reap the worker and release its save lock before a restart.
+            return (None, Ok(()));
+        }
         // A presenter may be waiting for a tick or a message inside
         // the outstanding frame. Wake it through the independent pipe.
         self.surfaces.take();
@@ -837,6 +852,22 @@ mod tests {
         requests.try_send((ipc::Surface { width: 640, height: 360, mutable: false }, answer)).unwrap();
         drop(display);
         assert!(matches!(surface_reply(&grant, &closed), Ok(Reply::Refused)));
+    }
+
+    #[test]
+    fn cancel_only_before_the_live_guest_can_run() {
+        let mut protocol = Protocol::default();
+        let launch = Launching::default();
+        assert!(!protocol.preparing(&launch));
+        protocol.live = true;
+        launch.set(ipc::stage::COMPILE, 500);
+        assert!(protocol.preparing(&launch));
+        launch.set(ipc::stage::PIPELINES, 999);
+        assert!(protocol.preparing(&launch));
+        launch.set(ipc::stage::PIPELINES, 1000);
+        assert!(!protocol.preparing(&launch));
+        protocol.started = true;
+        assert!(!protocol.preparing(&Launching::default()));
     }
 
     #[test]
