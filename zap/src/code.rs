@@ -26,7 +26,9 @@
 //!
 //! - A lowering writes the registers of the first row and the register it
 //!   was given for its result. It may read an operand from any other, and
-//!   only `Code::call` and `Code::helper` write those of the second row.
+//!   only `Code::call`, `Code::helper` and `Code::bulk` write the second row.
+//!   `Code::bulk` also writes the last argument into r9 on Windows or
+//!   x3 on AArch64 after consuming all the other pending values.
 //! - On x64 a sequence that needs one of xmm2 to xmm5 puts `scratch`
 //!   around its use, which saves whatever is there. Its operands are read
 //!   into xmm0 and xmm1 first.
@@ -1236,7 +1238,13 @@ impl Code {
     /// Writing it last keeps every source available until it is consumed.
     pub fn bulk(&mut self, id: u32, args: [Arg; 3]) {
         self.begin_helper(id);
-        let regs = if self.arm() { [1, 2, 3] } else if self.win() { [2, 8, 9] } else { [6, 2, 1] };
+        let regs = if self.arm() {
+            [1, 2, 3] // x1, x2, x3
+        } else if self.win() {
+            [2, 8, 9] // rdx, r8, r9
+        } else {
+            [6, 2, 1] // rsi, rdx, rcx
+        };
         for (dst, arg) in regs.into_iter().zip(args) {
             self.move_to(dst, arg);
         }
