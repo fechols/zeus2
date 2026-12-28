@@ -10,6 +10,7 @@
 </p>
 
 <p align="center">
+  <a href="https://github.com/fechols/zeus2/releases/tag/v0.1">Download</a> ·
   <a href="#playing">Play</a> ·
   <a href="#building">Build</a> ·
   <a href="#making-a-game">Make a game</a> ·
@@ -67,13 +68,13 @@ Zeus 2 is a **retro game console for Windows, Linux and Raspberry Pi 5**. Each g
 
 | Platform | CPU target | Packed player |
 | --- | --- | ---: |
-| Windows | x86-64-v3 | **6.36 MB** |
-| Linux | x86-64-v3 | **6.00 MB** |
-| Raspberry Pi 5 | Cortex-A76, 64-bit Linux | **5.42 MB** |
+| Windows | x86-64-v3 | **6.64 MB** |
+| Linux | x86-64-v3 | **6.27 MB** |
+| Raspberry Pi 5 | Cortex-A76, 64-bit Linux | **5.67 MB** |
 
 All three builds require a **Vulkan 1.3 driver** for games and include SDL3. Windowed games require synchronized Vulkan presentation (FIFO), including with `--copy`. A software renderer can still show the library and settings. Games need a hardware GPU: on a software Vulkan driver (Mesa's lavapipe, as under WSL) they start only with `--software-gpu` or `ZEUS_SOFTWARE_GPU=1`, because a game's shaders then run as code on the processor (see [Security](SECURITY.md)). The Windows and Linux players need a processor with AVX2, FMA and BMI2 (x86-64-v3: Intel Haswell or AMD Excavator and later); on an older one Zeus 2 says so and exits. The standalone Windows executable also includes the C runtime. Linux and Pi 5 use the system C and C++ runtimes (`libstdc++.so.6`).
 
-Sizes are in decimal MB for the [internal async SDK builds](MEASUREMENTS.md#async-sdk-readiness). The player unpacks itself in memory at launch. On the earlier Pi 5 build at `3e635b0`, this added about **59 ms per process**, once for the console and again for each game worker.
+Sizes are in decimal MB for the executables in the [0.1.0 release](https://github.com/fechols/zeus2/releases/tag/v0.1): 6,638,080, 6,266,156 and 5,673,620 bytes. Each is the whole console, with nothing to install. The player unpacks itself in memory at launch. On the earlier Pi 5 build at `3e635b0`, this added about **59 ms per process**, once for the console and again for each game worker.
 
 <p align="center">
   <strong>No cloud. No subscriptions. No networking. Just games.</strong><br>
@@ -83,6 +84,8 @@ Sizes are in decimal MB for the [internal async SDK builds](MEASUREMENTS.md#asyn
 ---
 
 ## Playing
+
+Download the player for Windows x64, Linux x64 or Raspberry Pi 5 from the [0.1.0 release](https://github.com/fechols/zeus2/releases/tag/v0.1) and extract it. Keep the licence files with the executable.
 
 Launch Zeus 2 without arguments to browse cartridges in the current folder and beside the executable. If you're running from the [build directory](#building), use `.\zeus2.exe` in PowerShell or `./zeus2` on Linux.
 
@@ -172,7 +175,7 @@ The launcher hides languages that lack a supported font and falls back to Englis
 
 ## Making a game
 
-Start with the [C, C++23 and Rust SDK guide](sdk/README.md#a-first-picture) or explore the [example cartridges](sdk/examples). Try [Flight](sdk/examples/flight) for independent controls and rendering, [Spin](sdk/examples/spin) for a first triangle, [Tone](sdk/examples/tone) for audio, [Orbit](sdk/examples/orbit) for 3D sound on headphones or [Stress](sdk/examples/stress) for a scene with 250 spinning cubes, shadows and multithreaded processing.
+The [0.1.0 release](https://github.com/fechols/zeus2/releases/tag/v0.1) has the SDK as one download: the guide, headers, examples and Rust bindings, with the `zeus-cart` packer for all three platforms. Start with the [C, C++23 and Rust SDK guide](sdk/README.md#a-first-picture) or explore the [example cartridges](sdk/examples). Try [Flight](sdk/examples/flight) for independent controls and rendering, [Spin](sdk/examples/spin) for a first triangle, [Tone](sdk/examples/tone) for audio, [Orbit](sdk/examples/orbit) for 3D sound on headphones or [Stress](sdk/examples/stress) for a scene with 250 spinning cubes, shadows and multithreaded processing.
 
 A version 3 `.zcart` contains one WASM32 program, its assets and any shaders. The packer writes checked Zstd frames for the directory and every file. Zeus checks the entire cartridge before running the game, including files only accessed through `fetchRange`. Every game shader must match a declared SPIR-V 1.6 file byte for byte. The packer and sandboxed worker use the Khronos validator. SDL and wgpu retain their private shaders. See the [migration instructions](sdk/README.md#updating-an-existing-game) for older projects.
 
@@ -288,5 +291,7 @@ For a download release, stage new source files in Git and use the same checkout 
 python tools/build.py --out target/release
 python tools/package-source.py --out target/release/zeus2-source.tar.gz
 ```
+
+[`tools/package-release.py`](tools/package-release.py) then assembles the player archives, the SDK download and their checksums from the three platforms' staged folders.
 
 Keep the staged licences and `THIRD-PARTY.txt` with the executable. Offer the matching `zeus2-source.tar.gz` alongside it at no charge. The archive includes the working contents of Git-indexed files, build scripts, both Khronos submodules and locked dependencies. Regenerate it for any modified build. Packed players include the [UPX stub licence and special exception](https://github.com/upx/upx/blob/v5.3.1/LICENSE).

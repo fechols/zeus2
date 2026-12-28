@@ -1,5 +1,17 @@
 # Zeus 2 release review
 
+## 0.1.0 release
+
+December 28, 2026. Prepared for the `v0.1` tag, the first public release. The checks below ran on builds of `f3ea88a`: Windows natively, Linux x64 and the Pi 5 cross-build from a clean clone under WSL (Ubuntu 22.04). The release commit after it changes documentation only.
+
+| Target | Packed player | Evidence |
+| --- | ---: | --- |
+| Windows x64 | 6,638,080 bytes | 250 tests passed, three ignored. The UPX, example, usability, packaged SDK language and player checks passed on an RTX 5080. |
+| Linux x64 | 6,266,156 bytes | 249 tests passed, three ignored. The UPX, example, usability and player checks and `cargo deny --locked check` passed under WSL with software Vulkan. |
+| Raspberry Pi 5 | 5,673,620 bytes | On the 2 GB board the player check passed with all examples, four-rank Turbo and the corruption and isolation checks. The display check passed on Wayland, with shared images on every default submission. The ARM64 packer validated all 15 cartridges and created a starter. |
+
+The SDK download was unpacked into a folder with spaces in its name on Windows and under WSL. Its packer, found in `bin/PLATFORM`, created C, C++23 and Rust starters that were built with the download's SDK, packed, validated and played for 20 headless frames by the released player. `sdk/dev.sh` and `zeus-cart dev` started the player from `PATH`. Under WSL the checksums matched and `cargo metadata --locked --offline` resolved in the extracted source archive. The packaged language check did not run under WSL, and the Pi packer was not used to build a game. The hands-on checks listed below remain open.
+
 ## Async preparation and event waits
 
 December 27, 2026. Local verification against `ae13021` with the asynchronous extensions. No tag or public release was made. See the [per-operation timings and whole runs](MEASUREMENTS.md#async-gpu-and-web-audio-preparation).
