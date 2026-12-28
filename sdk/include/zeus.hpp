@@ -130,8 +130,19 @@ template <class T> class [[nodiscard]] Future {
     };
     using Ref = std::shared_ptr<State>;
     Ref state = std::make_shared<State>();
+    explicit Future(Ref made) : state(std::move(made)) {}
 
   public:
+    // A coroutine may return a Future: it runs until its first wait, and
+    // `co_return` gives the result, or std::unexpected with why not.
+    struct promise_type {
+        Ref state = std::make_shared<State>();
+        Future get_return_object() { return Future(state); }
+        std::suspend_never initial_suspend() noexcept { return {}; }
+        std::suspend_never final_suspend() noexcept { return {}; }
+        void return_value(Result<T> result) { state->finish(std::move(result)); }
+        void unhandled_exception() { std::terminate(); }
+    };
     Future() = default;
     Future(Future &&) = default;
     Future &operator=(Future &&other) noexcept {

@@ -26,6 +26,9 @@ typedef struct {
 #define ZEUS_VECTOR_ADDITIVE 1u
 #define ZEUS_VECTOR_LOAD 2u  /* composite over the existing texture */
 #define ZEUS_VECTOR_RESET 4u /* clear phosphor history */
+/* One sample a pixel, straight into the texture: no antialiasing, and with
+ * LOAD no copy of the picture either. For batches that are mostly sprites. */
+#define ZEUS_VECTOR_ALIASED 8u
 #define ZEUS_VECTOR_RGB 0u
 #define ZEUS_VECTOR_GREEN 16u
 #define ZEUS_VECTOR_AMBER 32u
@@ -49,6 +52,9 @@ uint32_t zeusVectorFindPart(ZeusVector scene, const char *id);
 bool zeusVectorPrepare(WGPUTextureFormat format);
 bool zeusVectorBeginBatch(const ZeusVectorStyle *style, uint32_t clear);
 bool zeusVectorEncode(WGPUCommandEncoder encoder, WGPUTexture destination);
+/* The words left in the batch of at most 1 MiB. A draw takes 9, a part 10,
+ * a line 7, and a path 5 and what its points take. */
+size_t zeusVectorRoom(void);
 
 /* Part transforms are in SVG viewport coordinates. Set before the next
  * draw of that scene. Tint multiplies RGBA, zero alpha hides the part. */

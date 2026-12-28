@@ -1,7 +1,7 @@
 /* The SVG Vector Graphics Co-Processor: a batch is a list of 32-bit words
  * recorded here and handed to the console in one call. Only the words in
  * use cross over, and no pointer is among them. */
-#include <zeus_vector.h>
+#include <zeus_sprite.h>
 #include <math.h>
 #include <stdlib.h>
 #include <string.h>
@@ -10,13 +10,14 @@
 /* The console's own calls and a batch's commands (zeus_gpu::zeus). */
 enum {
     VECTOR_PARSE = 0x100A, VECTOR_MESH, VECTOR_PART, VECTOR_RELEASE, VECTOR_ENCODE, VECTOR_PREPARE,
-    CMD_DRAW = 1, CMD_OVERRIDE, CMD_PATH, CMD_LINE,
+    CMD_DRAW = 1, CMD_OVERRIDE, CMD_PATH, CMD_LINE, CMD_SPRITES,
     VECTOR_BATCH = 1 << 20, VECTOR_SOURCE = 2 << 20
 };
 
 static _Thread_local struct {
     uint32_t *words;
     size_t used, capacity, path;
+    size_t sprites; /* where the last list of sprites starts, if it ends the batch */
     bool active, failed;
     char error[256];
 } batch;
@@ -103,7 +104,7 @@ bool zeusVectorPrepare(WGPUTextureFormat format) {
 }
 bool zeusVectorBeginBatch(const ZeusVectorStyle *style, uint32_t clear) {
     batch.active = true;
-    batch.used = batch.path = 0;
+    batch.used = batch.path = batch.sprites = 0;
     batch.failed = false;
     batch.error[0] = 0;
     uint32_t *p = space(10);
@@ -115,6 +116,48 @@ bool zeusVectorBeginBatch(const ZeusVectorStyle *style, uint32_t clear) {
     p[9] = 0;
     return true;
 }
+size_t zeusVectorRoom(void) { return batch.active && !batch.failed ? VECTOR_BATCH / 4 - batch.used : 0; }
+
+bool zeusSpritePrepare(WGPUTextureFormat format, uint32_t style) {
+    uint64_t args[] = {format, (style & ZEUS_VECTOR_ALIASED) | 0x100};
+    return __wgpu_call(VECTOR_PREPARE, args, 2) == 1;
+}
+ZeusSprite *zeusSpriteAdd(WGPUTexture texture, uint32_t flags, size_t count) {
+    _Static_assert(sizeof(ZeusSprite) == 44, "sprite ABI");
+    if (!batch.active || batch.failed || batch.path || !texture || !count)
+        return NULL;
+    uint32_t *list = batch.sprites ? batch.words + batch.sprites : NULL;
+    /* More of the texture just drawn joins its list. */
+    bool more = list && batch.sprites + 4 + (size_t)list[3] * 11 == batch.used && list[1] == (uint32_t)(uintptr_t)texture &&
+                list[2] == flags;
+    size_t room = VECTOR_BATCH / 4 - batch.used;
+    if (room < (more ? 0 : 4) || count > (room - (more ? 0 : 4)) / 11)
+        return NULL;
+    size_t at = batch.used;
+    uint32_t *p = space((more ? 0 : 4) + count * 11);
+    if (!p)
+        return NULL;
+    if (more) {
+        batch.words[batch.sprites + 3] += (uint32_t)count;
+        return (ZeusSprite *)p;
+    }
+    batch.sprites = at;
+    p[0] = CMD_SPRITES;
+    p[1] = (uint32_t)(uintptr_t)texture;
+    p[2] = flags;
+    p[3] = (uint32_t)count;
+    return (ZeusSprite *)(p + 4);
+}
+bool zeusSpriteDraw(WGPUTexture texture, uint32_t flags, const ZeusSprite *sprites, size_t count) {
+    if (!count)
+        return batch.active && !batch.failed;
+    ZeusSprite *to = sprites ? zeusSpriteAdd(texture, flags, count) : NULL;
+    if (!to)
+        return fail(batch.path ? "unfinished vector path" : "no room or no texture for sprites");
+    memcpy(to, sprites, count * sizeof *to);
+    return true;
+}
+
 bool zeusVectorEncode(WGPUCommandEncoder encoder, WGPUTexture target) {
     if (!batch.active || batch.failed)
         return false;

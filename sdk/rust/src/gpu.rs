@@ -7,7 +7,7 @@ macro_rules! handle {
         pub struct $name($raw);
         impl $name {
             #[allow(dead_code)]
-            fn adopt(raw: $raw) -> Result<Self> {
+            pub(crate) fn adopt(raw: $raw) -> Result<Self> {
                 if raw.is_null() {
                     Err(Error(WEB_REFUSED))
                 } else {
@@ -156,6 +156,42 @@ impl Adapter {
             wgpuAdapterRequestDevice,
             self.0,
             null(),
+            Device,
+            WGPUDevice
+        )
+    }
+}
+impl Adapter {
+    pub fn has_feature(&self, feature: WGPUFeatureName) -> bool {
+        unsafe { wgpuAdapterHasFeature(self.0, feature) != 0 }
+    }
+    /// A device with these features, each of which the adapter has. What the
+    /// device reports that nothing catches is written to standard error.
+    pub fn device_with_features(&self, features: &[WGPUFeatureName]) -> Promise<Device> {
+        unsafe extern "C" fn uncaptured(
+            _: *const WGPUDevice,
+            _: WGPUErrorType,
+            message: WGPUStringView,
+            _: *mut c_void,
+            _: *mut c_void,
+        ) {
+            let text = unsafe { std::slice::from_raw_parts(message.data.cast::<u8>(), message.length) };
+            eprintln!("WebGPU: {}", String::from_utf8_lossy(text));
+        }
+        let desc = WGPUDeviceDescriptor {
+            requiredFeatureCount: features.len(),
+            requiredFeatures: features.as_ptr(),
+            uncapturedErrorCallbackInfo: WGPUUncapturedErrorCallbackInfo {
+                callback: Some(uncaptured),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        request!(
+            WGPURequestDeviceCallbackInfo,
+            wgpuAdapterRequestDevice,
+            self.0,
+            &desc,
             Device,
             WGPUDevice
         )

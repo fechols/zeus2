@@ -13,10 +13,18 @@ pub const WGPU_WHOLE_SIZE: i32 = -1;
 pub const ZEUS_VECTOR_ADDITIVE: u32 = 1;
 pub const ZEUS_VECTOR_LOAD: u32 = 2;
 pub const ZEUS_VECTOR_RESET: u32 = 4;
+pub const ZEUS_VECTOR_ALIASED: u32 = 8;
 pub const ZEUS_VECTOR_RGB: u32 = 0;
 pub const ZEUS_VECTOR_GREEN: u32 = 16;
 pub const ZEUS_VECTOR_AMBER: u32 = 32;
 pub const ZEUS_VECTOR_WHITE: u32 = 48;
+pub const ZEUS_SPRITE_NEAREST: u32 = 1;
+pub const ZEUS_SPRITE_REPEAT: u32 = 2;
+pub const ZEUS_SPRITE_PREMULTIPLIED: u32 = 4;
+pub const ZEUS_SPRITE_NORMAL: u32 = 0;
+pub const ZEUS_SPRITE_ADD: u32 = 16;
+pub const ZEUS_SPRITE_MULTIPLY: u32 = 32;
+pub const ZEUS_SPRITE_SCREEN: u32 = 48;
 #[repr(C)]
 #[derive(Debug)]
 pub struct WebPromiseImpl {
@@ -7705,6 +7713,9 @@ unsafe extern "C" {
     pub fn zeusVectorEncode(encoder: WGPUCommandEncoder, destination: WGPUTexture) -> bool;
 }
 unsafe extern "C" {
+    pub fn zeusVectorRoom() -> usize;
+}
+unsafe extern "C" {
     pub fn zeusVectorPart(
         scene: ZeusVector,
         part: u32,
@@ -7776,4 +7787,409 @@ unsafe extern "C" {
 }
 unsafe extern "C" {
     pub fn zeusVectorFill(color: u32, evenOdd: bool) -> bool;
+}
+#[repr(C)]
+#[derive(Debug, Default, Copy, Clone)]
+pub struct ZeusSprite {
+    pub a: f32,
+    pub b: f32,
+    pub c: f32,
+    pub d: f32,
+    pub x: f32,
+    pub y: f32,
+    pub u: f32,
+    pub v: f32,
+    pub w: f32,
+    pub h: f32,
+    pub tint: u32,
+}
+#[allow(clippy::unnecessary_operation, clippy::identity_op)]
+const _: () = {
+    ["Size of ZeusSprite"][::core::mem::size_of::<ZeusSprite>() - 44usize];
+    ["Alignment of ZeusSprite"][::core::mem::align_of::<ZeusSprite>() - 4usize];
+    ["Offset of field: ZeusSprite::a"][::core::mem::offset_of!(ZeusSprite, a) - 0usize];
+    ["Offset of field: ZeusSprite::b"][::core::mem::offset_of!(ZeusSprite, b) - 4usize];
+    ["Offset of field: ZeusSprite::c"][::core::mem::offset_of!(ZeusSprite, c) - 8usize];
+    ["Offset of field: ZeusSprite::d"][::core::mem::offset_of!(ZeusSprite, d) - 12usize];
+    ["Offset of field: ZeusSprite::x"][::core::mem::offset_of!(ZeusSprite, x) - 16usize];
+    ["Offset of field: ZeusSprite::y"][::core::mem::offset_of!(ZeusSprite, y) - 20usize];
+    ["Offset of field: ZeusSprite::u"][::core::mem::offset_of!(ZeusSprite, u) - 24usize];
+    ["Offset of field: ZeusSprite::v"][::core::mem::offset_of!(ZeusSprite, v) - 28usize];
+    ["Offset of field: ZeusSprite::w"][::core::mem::offset_of!(ZeusSprite, w) - 32usize];
+    ["Offset of field: ZeusSprite::h"][::core::mem::offset_of!(ZeusSprite, h) - 36usize];
+    ["Offset of field: ZeusSprite::tint"][::core::mem::offset_of!(ZeusSprite, tint) - 40usize];
+};
+unsafe extern "C" {
+    pub fn zeusSpritePrepare(format: WGPUTextureFormat, style: u32) -> bool;
+}
+unsafe extern "C" {
+    pub fn zeusSpriteAdd(texture: WGPUTexture, flags: u32, count: usize) -> *mut ZeusSprite;
+}
+unsafe extern "C" {
+    pub fn zeusSpriteDraw(
+        texture: WGPUTexture,
+        flags: u32,
+        sprites: *const ZeusSprite,
+        count: usize,
+    ) -> bool;
+}
+unsafe extern "C" {
+    pub fn zeusSpriteNineSlice(
+        out: *mut ZeusSprite,
+        m: *const f32,
+        x: f32,
+        y: f32,
+        width: f32,
+        height: f32,
+        frame: *const f32,
+        pixelWidth: f32,
+        pixelHeight: f32,
+        left: f32,
+        top: f32,
+        right: f32,
+        bottom: f32,
+        tint: u32,
+    ) -> usize;
+}
+#[repr(C)]
+#[derive(Debug, Copy, Clone)]
+pub struct ZeusSheetFrame {
+    pub name: *const ::core::ffi::c_char,
+    pub x: f32,
+    pub y: f32,
+    pub w: f32,
+    pub h: f32,
+    pub sourceX: f32,
+    pub sourceY: f32,
+    pub sourceW: f32,
+    pub sourceH: f32,
+    pub anchorX: f32,
+    pub anchorY: f32,
+    pub rotated: bool,
+    pub trimmed: bool,
+}
+#[allow(clippy::unnecessary_operation, clippy::identity_op)]
+const _: () = {
+    ["Size of ZeusSheetFrame"][::core::mem::size_of::<ZeusSheetFrame>() - 48usize];
+    ["Alignment of ZeusSheetFrame"][::core::mem::align_of::<ZeusSheetFrame>() - 4usize];
+    ["Offset of field: ZeusSheetFrame::name"]
+        [::core::mem::offset_of!(ZeusSheetFrame, name) - 0usize];
+    ["Offset of field: ZeusSheetFrame::x"][::core::mem::offset_of!(ZeusSheetFrame, x) - 4usize];
+    ["Offset of field: ZeusSheetFrame::y"][::core::mem::offset_of!(ZeusSheetFrame, y) - 8usize];
+    ["Offset of field: ZeusSheetFrame::w"][::core::mem::offset_of!(ZeusSheetFrame, w) - 12usize];
+    ["Offset of field: ZeusSheetFrame::h"][::core::mem::offset_of!(ZeusSheetFrame, h) - 16usize];
+    ["Offset of field: ZeusSheetFrame::sourceX"]
+        [::core::mem::offset_of!(ZeusSheetFrame, sourceX) - 20usize];
+    ["Offset of field: ZeusSheetFrame::sourceY"]
+        [::core::mem::offset_of!(ZeusSheetFrame, sourceY) - 24usize];
+    ["Offset of field: ZeusSheetFrame::sourceW"]
+        [::core::mem::offset_of!(ZeusSheetFrame, sourceW) - 28usize];
+    ["Offset of field: ZeusSheetFrame::sourceH"]
+        [::core::mem::offset_of!(ZeusSheetFrame, sourceH) - 32usize];
+    ["Offset of field: ZeusSheetFrame::anchorX"]
+        [::core::mem::offset_of!(ZeusSheetFrame, anchorX) - 36usize];
+    ["Offset of field: ZeusSheetFrame::anchorY"]
+        [::core::mem::offset_of!(ZeusSheetFrame, anchorY) - 40usize];
+    ["Offset of field: ZeusSheetFrame::rotated"]
+        [::core::mem::offset_of!(ZeusSheetFrame, rotated) - 44usize];
+    ["Offset of field: ZeusSheetFrame::trimmed"]
+        [::core::mem::offset_of!(ZeusSheetFrame, trimmed) - 45usize];
+};
+impl Default for ZeusSheetFrame {
+    fn default() -> Self {
+        let mut s = ::core::mem::MaybeUninit::<Self>::uninit();
+        unsafe {
+            ::core::ptr::write_bytes(s.as_mut_ptr(), 0, 1);
+            s.assume_init()
+        }
+    }
+}
+#[repr(C)]
+#[derive(Debug, Copy, Clone)]
+pub struct ZeusSheetAnimation {
+    pub name: *const ::core::ffi::c_char,
+    pub frames: *const u32,
+    pub count: usize,
+}
+#[allow(clippy::unnecessary_operation, clippy::identity_op)]
+const _: () = {
+    ["Size of ZeusSheetAnimation"][::core::mem::size_of::<ZeusSheetAnimation>() - 12usize];
+    ["Alignment of ZeusSheetAnimation"][::core::mem::align_of::<ZeusSheetAnimation>() - 4usize];
+    ["Offset of field: ZeusSheetAnimation::name"]
+        [::core::mem::offset_of!(ZeusSheetAnimation, name) - 0usize];
+    ["Offset of field: ZeusSheetAnimation::frames"]
+        [::core::mem::offset_of!(ZeusSheetAnimation, frames) - 4usize];
+    ["Offset of field: ZeusSheetAnimation::count"]
+        [::core::mem::offset_of!(ZeusSheetAnimation, count) - 8usize];
+};
+impl Default for ZeusSheetAnimation {
+    fn default() -> Self {
+        let mut s = ::core::mem::MaybeUninit::<Self>::uninit();
+        unsafe {
+            ::core::ptr::write_bytes(s.as_mut_ptr(), 0, 1);
+            s.assume_init()
+        }
+    }
+}
+#[repr(C)]
+#[derive(Debug, Copy, Clone)]
+pub struct ZeusSheet {
+    pub image: *const ::core::ffi::c_char,
+    pub width: f32,
+    pub height: f32,
+    pub scale: f32,
+    pub frames: *const ZeusSheetFrame,
+    pub frameCount: usize,
+    pub animations: *const ZeusSheetAnimation,
+    pub animationCount: usize,
+}
+#[allow(clippy::unnecessary_operation, clippy::identity_op)]
+const _: () = {
+    ["Size of ZeusSheet"][::core::mem::size_of::<ZeusSheet>() - 32usize];
+    ["Alignment of ZeusSheet"][::core::mem::align_of::<ZeusSheet>() - 4usize];
+    ["Offset of field: ZeusSheet::image"][::core::mem::offset_of!(ZeusSheet, image) - 0usize];
+    ["Offset of field: ZeusSheet::width"][::core::mem::offset_of!(ZeusSheet, width) - 4usize];
+    ["Offset of field: ZeusSheet::height"][::core::mem::offset_of!(ZeusSheet, height) - 8usize];
+    ["Offset of field: ZeusSheet::scale"][::core::mem::offset_of!(ZeusSheet, scale) - 12usize];
+    ["Offset of field: ZeusSheet::frames"][::core::mem::offset_of!(ZeusSheet, frames) - 16usize];
+    ["Offset of field: ZeusSheet::frameCount"]
+        [::core::mem::offset_of!(ZeusSheet, frameCount) - 20usize];
+    ["Offset of field: ZeusSheet::animations"]
+        [::core::mem::offset_of!(ZeusSheet, animations) - 24usize];
+    ["Offset of field: ZeusSheet::animationCount"]
+        [::core::mem::offset_of!(ZeusSheet, animationCount) - 28usize];
+};
+impl Default for ZeusSheet {
+    fn default() -> Self {
+        let mut s = ::core::mem::MaybeUninit::<Self>::uninit();
+        unsafe {
+            ::core::ptr::write_bytes(s.as_mut_ptr(), 0, 1);
+            s.assume_init()
+        }
+    }
+}
+unsafe extern "C" {
+    pub fn zeusSheetParse(json: *const ::core::ffi::c_char, length: usize) -> *const ZeusSheet;
+}
+unsafe extern "C" {
+    pub fn zeusSheetFree(sheet: *const ZeusSheet);
+}
+#[repr(C)]
+#[derive(Debug, Default, Copy, Clone)]
+pub struct ZeusFontChar {
+    pub id: u32,
+    pub page: u32,
+    pub x: f32,
+    pub y: f32,
+    pub width: f32,
+    pub height: f32,
+    pub xoffset: f32,
+    pub yoffset: f32,
+    pub xadvance: f32,
+}
+#[allow(clippy::unnecessary_operation, clippy::identity_op)]
+const _: () = {
+    ["Size of ZeusFontChar"][::core::mem::size_of::<ZeusFontChar>() - 36usize];
+    ["Alignment of ZeusFontChar"][::core::mem::align_of::<ZeusFontChar>() - 4usize];
+    ["Offset of field: ZeusFontChar::id"][::core::mem::offset_of!(ZeusFontChar, id) - 0usize];
+    ["Offset of field: ZeusFontChar::page"][::core::mem::offset_of!(ZeusFontChar, page) - 4usize];
+    ["Offset of field: ZeusFontChar::x"][::core::mem::offset_of!(ZeusFontChar, x) - 8usize];
+    ["Offset of field: ZeusFontChar::y"][::core::mem::offset_of!(ZeusFontChar, y) - 12usize];
+    ["Offset of field: ZeusFontChar::width"]
+        [::core::mem::offset_of!(ZeusFontChar, width) - 16usize];
+    ["Offset of field: ZeusFontChar::height"]
+        [::core::mem::offset_of!(ZeusFontChar, height) - 20usize];
+    ["Offset of field: ZeusFontChar::xoffset"]
+        [::core::mem::offset_of!(ZeusFontChar, xoffset) - 24usize];
+    ["Offset of field: ZeusFontChar::yoffset"]
+        [::core::mem::offset_of!(ZeusFontChar, yoffset) - 28usize];
+    ["Offset of field: ZeusFontChar::xadvance"]
+        [::core::mem::offset_of!(ZeusFontChar, xadvance) - 32usize];
+};
+#[repr(C)]
+#[derive(Debug, Default, Copy, Clone)]
+pub struct ZeusFontKerning {
+    pub first: u32,
+    pub second: u32,
+    pub amount: f32,
+}
+#[allow(clippy::unnecessary_operation, clippy::identity_op)]
+const _: () = {
+    ["Size of ZeusFontKerning"][::core::mem::size_of::<ZeusFontKerning>() - 12usize];
+    ["Alignment of ZeusFontKerning"][::core::mem::align_of::<ZeusFontKerning>() - 4usize];
+    ["Offset of field: ZeusFontKerning::first"]
+        [::core::mem::offset_of!(ZeusFontKerning, first) - 0usize];
+    ["Offset of field: ZeusFontKerning::second"]
+        [::core::mem::offset_of!(ZeusFontKerning, second) - 4usize];
+    ["Offset of field: ZeusFontKerning::amount"]
+        [::core::mem::offset_of!(ZeusFontKerning, amount) - 8usize];
+};
+#[repr(C)]
+#[derive(Debug, Copy, Clone)]
+pub struct ZeusFont {
+    pub face: [::core::ffi::c_char; 64usize],
+    pub size: f32,
+    pub lineHeight: f32,
+    pub base: f32,
+    pub scaleW: f32,
+    pub scaleH: f32,
+    pub pages: *const *const ::core::ffi::c_char,
+    pub pageCount: usize,
+    pub chars: *const ZeusFontChar,
+    pub charCount: usize,
+    pub kernings: *const ZeusFontKerning,
+    pub kerningCount: usize,
+}
+#[allow(clippy::unnecessary_operation, clippy::identity_op)]
+const _: () = {
+    ["Size of ZeusFont"][::core::mem::size_of::<ZeusFont>() - 108usize];
+    ["Alignment of ZeusFont"][::core::mem::align_of::<ZeusFont>() - 4usize];
+    ["Offset of field: ZeusFont::face"][::core::mem::offset_of!(ZeusFont, face) - 0usize];
+    ["Offset of field: ZeusFont::size"][::core::mem::offset_of!(ZeusFont, size) - 64usize];
+    ["Offset of field: ZeusFont::lineHeight"]
+        [::core::mem::offset_of!(ZeusFont, lineHeight) - 68usize];
+    ["Offset of field: ZeusFont::base"][::core::mem::offset_of!(ZeusFont, base) - 72usize];
+    ["Offset of field: ZeusFont::scaleW"][::core::mem::offset_of!(ZeusFont, scaleW) - 76usize];
+    ["Offset of field: ZeusFont::scaleH"][::core::mem::offset_of!(ZeusFont, scaleH) - 80usize];
+    ["Offset of field: ZeusFont::pages"][::core::mem::offset_of!(ZeusFont, pages) - 84usize];
+    ["Offset of field: ZeusFont::pageCount"]
+        [::core::mem::offset_of!(ZeusFont, pageCount) - 88usize];
+    ["Offset of field: ZeusFont::chars"][::core::mem::offset_of!(ZeusFont, chars) - 92usize];
+    ["Offset of field: ZeusFont::charCount"]
+        [::core::mem::offset_of!(ZeusFont, charCount) - 96usize];
+    ["Offset of field: ZeusFont::kernings"][::core::mem::offset_of!(ZeusFont, kernings) - 100usize];
+    ["Offset of field: ZeusFont::kerningCount"]
+        [::core::mem::offset_of!(ZeusFont, kerningCount) - 104usize];
+};
+impl Default for ZeusFont {
+    fn default() -> Self {
+        let mut s = ::core::mem::MaybeUninit::<Self>::uninit();
+        unsafe {
+            ::core::ptr::write_bytes(s.as_mut_ptr(), 0, 1);
+            s.assume_init()
+        }
+    }
+}
+unsafe extern "C" {
+    pub fn zeusFontParse(text: *const ::core::ffi::c_char, length: usize) -> *const ZeusFont;
+}
+unsafe extern "C" {
+    pub fn zeusFontFree(font: *const ZeusFont);
+}
+unsafe extern "C" {
+    pub fn zeusFontChar(font: *const ZeusFont, codepoint: u32) -> *const ZeusFontChar;
+}
+#[repr(C)]
+#[derive(Debug, Default, Copy, Clone)]
+pub struct ZeusGlyph {
+    pub x: f32,
+    pub y: f32,
+    pub w: f32,
+    pub h: f32,
+    pub u: f32,
+    pub v: f32,
+    pub uw: f32,
+    pub vh: f32,
+    pub page: u32,
+}
+#[allow(clippy::unnecessary_operation, clippy::identity_op)]
+const _: () = {
+    ["Size of ZeusGlyph"][::core::mem::size_of::<ZeusGlyph>() - 36usize];
+    ["Alignment of ZeusGlyph"][::core::mem::align_of::<ZeusGlyph>() - 4usize];
+    ["Offset of field: ZeusGlyph::x"][::core::mem::offset_of!(ZeusGlyph, x) - 0usize];
+    ["Offset of field: ZeusGlyph::y"][::core::mem::offset_of!(ZeusGlyph, y) - 4usize];
+    ["Offset of field: ZeusGlyph::w"][::core::mem::offset_of!(ZeusGlyph, w) - 8usize];
+    ["Offset of field: ZeusGlyph::h"][::core::mem::offset_of!(ZeusGlyph, h) - 12usize];
+    ["Offset of field: ZeusGlyph::u"][::core::mem::offset_of!(ZeusGlyph, u) - 16usize];
+    ["Offset of field: ZeusGlyph::v"][::core::mem::offset_of!(ZeusGlyph, v) - 20usize];
+    ["Offset of field: ZeusGlyph::uw"][::core::mem::offset_of!(ZeusGlyph, uw) - 24usize];
+    ["Offset of field: ZeusGlyph::vh"][::core::mem::offset_of!(ZeusGlyph, vh) - 28usize];
+    ["Offset of field: ZeusGlyph::page"][::core::mem::offset_of!(ZeusGlyph, page) - 32usize];
+};
+unsafe extern "C" {
+    pub fn zeusFontLayout(
+        font: *const ZeusFont,
+        text: *const ::core::ffi::c_char,
+        length: usize,
+        scale: f32,
+        letterSpacing: f32,
+        wrapWidth: f32,
+        align: f32,
+        out: *mut ZeusGlyph,
+        room: usize,
+        width: *mut f32,
+        height: *mut f32,
+    ) -> usize;
+}
+#[repr(C)]
+#[derive(Debug)]
+pub struct ZeusGraphics {
+    _unused: [u8; 0],
+}
+unsafe extern "C" {
+    pub fn zeusGraphicsCreate() -> *mut ZeusGraphics;
+}
+unsafe extern "C" {
+    pub fn zeusGraphicsDestroy(g: *mut ZeusGraphics);
+}
+unsafe extern "C" {
+    pub fn zeusGraphicsClear(g: *mut ZeusGraphics);
+}
+unsafe extern "C" {
+    pub fn zeusGraphicsMoveTo(g: *mut ZeusGraphics, x: f32, y: f32);
+}
+unsafe extern "C" {
+    pub fn zeusGraphicsLineTo(g: *mut ZeusGraphics, x: f32, y: f32);
+}
+unsafe extern "C" {
+    pub fn zeusGraphicsQuadTo(g: *mut ZeusGraphics, cx: f32, cy: f32, x: f32, y: f32);
+}
+unsafe extern "C" {
+    pub fn zeusGraphicsCurveTo(
+        g: *mut ZeusGraphics,
+        x1: f32,
+        y1: f32,
+        x2: f32,
+        y2: f32,
+        x: f32,
+        y: f32,
+    );
+}
+unsafe extern "C" {
+    pub fn zeusGraphicsArc(
+        g: *mut ZeusGraphics,
+        x: f32,
+        y: f32,
+        radius: f32,
+        start: f32,
+        end: f32,
+        counterclockwise: bool,
+    );
+}
+unsafe extern "C" {
+    pub fn zeusGraphicsClose(g: *mut ZeusGraphics);
+}
+unsafe extern "C" {
+    pub fn zeusGraphicsRect(g: *mut ZeusGraphics, x: f32, y: f32, w: f32, h: f32);
+}
+unsafe extern "C" {
+    pub fn zeusGraphicsRoundRect(g: *mut ZeusGraphics, x: f32, y: f32, w: f32, h: f32, radius: f32);
+}
+unsafe extern "C" {
+    pub fn zeusGraphicsEllipse(g: *mut ZeusGraphics, x: f32, y: f32, rx: f32, ry: f32);
+}
+unsafe extern "C" {
+    pub fn zeusGraphicsPoly(g: *mut ZeusGraphics, xy: *const f32, points: usize, close: bool);
+}
+unsafe extern "C" {
+    pub fn zeusGraphicsFill(g: *mut ZeusGraphics, color: u32);
+}
+unsafe extern "C" {
+    pub fn zeusGraphicsStroke(g: *mut ZeusGraphics, color: u32, width: f32);
+}
+unsafe extern "C" {
+    pub fn zeusGraphicsScene(g: *mut ZeusGraphics) -> ZeusVector;
+}
+unsafe extern "C" {
+    pub fn zeusGraphicsBounds(g: *const ZeusGraphics, bounds: *mut f32);
 }
