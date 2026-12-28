@@ -1614,6 +1614,17 @@ impl Code {
         };
         self.w(base | ins | (rm << 16) | shift);
     }
+    /// A wrapping integer accumulator plus or minus a wrapping product.
+    pub fn arm_madd(&mut self, op: u8, acc: Arg, a: Arg, b: Arg, dst: Option<u8>) {
+        let ra = self.arm_src(acc, 0);
+        let rn = self.arm_src(a, 1);
+        let rm = self.arm_src(b, 2);
+        let rd = dst.map_or(9, Self::gpr);
+        let wide = u32::from(op >= 0x7c) << 31;
+        let sub = u32::from(op & 1) << 15;
+        self.w(0x1b000000 | wide | (rm << 16) | sub | (ra << 10) | (rn << 5) | rd);
+        self.top = None;
+    }
     /// base + (index << scale) modulo 32 or 64 bits, in one instruction.
     pub fn lea(&mut self, wide: bool, base: u8, index: u8, scale: u8, dst: Option<u8>) {
         let rd = dst.map_or(0, Self::xreg);

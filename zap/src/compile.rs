@@ -694,6 +694,7 @@ impl Translator<'_> {
         let mut selected = None;
         let mut picked = false;
         let mut shifted = None;
+        let mut product = false;
         let mut canonical = 0;
         // (Under `Config::canary`: the last instruction bound a label or
         // branched, so what the registers held before it says nothing.)
@@ -1133,6 +1134,31 @@ impl Translator<'_> {
                 _ => {}
             }
             if matches!(code,0x6a..=0x6c|0x71..=0x78|0x7c..=0x7e|0x83..=0x8a) {
+                // Leave both factors pending until the validator has seen
+                // the add/sub. The product consumes one fewer virtual slot.
+                if arm
+                    && matches!(
+                        (code, next.first()),
+                        (0x6c, Some(0x6a | 0x6b)) | (0x7e, Some(0x7c | 0x7d))
+                    )
+                    && !matches!(self.pending.as_slice(), [.., (_, Arg::Imm(_)), (_, Arg::Imm(_))])
+                {
+                    product = true;
+                    continue;
+                }
+                if take(&mut product) {
+                    let rhs = self.operand(before, false);
+                    let lhs = self.operand(before - 1, false);
+                    let acc = self.operand(before - 2, true);
+                    let dst = self.destination(assigned);
+                    self.c.arm_madd(code, acc, lhs, rhs, dst);
+                    if let Some(r) = dst {
+                        self.pending.push((after - 1, Arg::Reg(r)));
+                    } else {
+                        self.c.store(after - 1)
+                    }
+                    continue;
+                }
                 let b = self.operand(before - 1, false);
                 let a = self.operand(before - 2, true);
                 // Fold a constant shift into the next ALU instruction.

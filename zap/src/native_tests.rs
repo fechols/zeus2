@@ -635,6 +635,33 @@ fn loop_constants_survive_calls_and_keep_their_bits() -> Result<()> {
 }
 
 #[test]
+fn wrapping_products_and_operand_aliases() -> Result<()> {
+    let bytes = wat::parse_str(
+        r#"(module
+            (func (export "run") (param i32 i32 i32) (result i32)
+                loop
+                    local.get 0 local.get 1 local.get 2 i32.mul i32.add local.set 2
+                    local.get 1 local.get 2 local.get 2 i32.mul i32.sub return
+                end unreachable)
+            (func (export "wide") (param i64 i64) (result i64)
+                local.get 1 local.get 0 i64.const 0x123456789 i64.mul i64.sub))"#,
+    )?;
+    for engine in engines() {
+        let mut i = instantiate(&engine, &bytes);
+        for x in [0u32, 17, 0x8000_0000, u32::MAX] {
+            let y = x.wrapping_mul(123).wrapping_add(71);
+            assert_eq!(i.call::<_, u32>("run", (71u32, x, 123u32))?, x.wrapping_sub(y.wrapping_mul(y)));
+            let a = x as u64 * 0x100000001;
+            assert_eq!(
+                i.call::<_, u64>("wide", (a, 42u64))?,
+                42u64.wrapping_sub(a.wrapping_mul(0x123456789))
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn register_operands_and_shifted_addresses() -> Result<()> {
     // Five live integers across a call, including a byte store from the
     // fifth. Exercise both guarded and explicit addresses and a scaled
