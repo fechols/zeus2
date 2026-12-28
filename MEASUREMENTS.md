@@ -406,6 +406,101 @@ The game ran headless for 900 fixed steps at 60 Hz per process. The Windows play
 
 The 61-frame, single-rank integration test used up and right for the first 30 frames. Aircraft samples and the reported output hash matched on Windows and the Pi. Windows images matched exactly. Five of six Pi images were identical. One optimized run differed at 10,354 of 2,073,600 pixels, and an extra baseline run differed at 66,861 pixels. The Pi's final image varied even with the same compiler. The 240-frame stress test matched both the output and image hashes on each machine.
 
+### Loop constants and AArch64 instruction selection
+
+December 28, 2026. Compared with `6c35d4f` on the same Ryzen 9 5900XT and Raspberry Pi 5. The Windows player used the optimized `checks` profile. The Pi player used the distribution build without UPX. Both used the release build of the Zap benchmark.
+
+**The Pi's combined time fell 1.47%. Windows was effectively tied at −0.12%.** Kernel time fell in all five pairs on each machine. Windows game timing was too noisy to claim a speedup. Compiling the main game cost 2.54% more time on the Pi and 1.48% less on Windows, within the 5% limit on both machines.
+
+| Paired time change | Windows | Pi 5 |
+| --- | ---: | ---: |
+| Windowed game | +0.77% | −0.60% |
+| Kernels | −1.01% | −2.33% |
+| Equal weighting | −0.12% | −1.47% |
+
+#### Rechecking the Pi frame time
+
+The earlier 7.7% increase in headless frame time did not reproduce at fixed detail. Chopper 2's benchmark build (`7c46a74`, based on `c29e1de`) held Standard detail, 720p and bicubic scaling while keeping the CPU and GPU timing queries. In five pairs of 900 fixed steps from fresh saves, the median frame time went from 8.508 to 8.496 ms between `812db01` and `6c35d4f`. In seven pairs of 30-second windowed flights, the p95 picture interval went from 32.55 to 32.30 ms, the median readback time from 15.764 to 15.784 ms and rank 1 CPU time per fresh picture from 6.130 to 6.155 ms. Both builds shared pictures. The readback timer includes waiting for the GPU. This comparison gave no clear reason to change the player.
+
+A separate Linux `perf` sample of the adaptive game on `6c35d4f` classified about 25,000 samples in generated code on the render thread. Integer constant construction accounted for about 14.5%, frame stores for 7.1% and frame loads for 6.5%. More than a quarter of the constant samples immediately preceded a move to a floating-point register.
+
+Zap now keeps a loop constant in a spare preserved register, at most one per register class. On the Pi, a repeating mask such as `0x8080808080808080` can be an operand of `AND`, and wrapping integer products can use `MADD` or `MSUB`. The loop in `loop_instruction_selection` went from 16 to 7 AArch64 instructions per iteration. Floating-point multiply and add still round separately.
+
+#### Paired comparisons
+
+The [runner](tools/benchmark-zap.py) alternates which build goes first. Both windowed players used a 1280 × 720 window, a 1920 × 1080 picture and shared presentation. Windows used 15 ranks at 120 Hz and the Pi used four at 60 Hz. The game targets 60 FPS. Rank 1 CPU time per fresh picture is estimated from thread counters sampled every 50 ms. Values in the tables are per-build medians. Percentage changes use the median of ratios within pairs, so they can differ from the ratio of the two medians.
+
+The game score combines p95 picture interval and render CPU time per fresh picture with a geometric mean. The overall score gives equal weight to the game and the geometric mean of all 13 kernels. Lower times are better. The compiler budget is a 5% increase per machine. Physics, headless runs, the adaptive game and the suite without `interp` are separate checks.
+
+Eleven pairs of `bench --compile --interruptible` runs used the same fixed Standard game module and the same physics module on both machines. Each process reports the best of five compilations.
+
+| Module | Before | After | Paired change | Native bytes before | Native bytes after |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Windows game, 16 workers | 34.3 ms | 33.5 ms | −1.48% | 16,414,681 | 16,415,799 |
+| Windows physics | 34.0 ms | 33.3 ms | −2.98% | 15,940,635 | 15,941,701 |
+| Pi 5 game, 4 workers | 131.3 ms | 134.3 ms | +2.54% | 12,690,104 | 12,614,820 |
+| Pi 5 physics | 127.6 ms | 130.7 ms | +2.35% | 12,330,908 | 12,258,704 |
+
+Windows render CPU time was noisy. The first seven pairs of 30-second flights gave +6.87%, and a second set of seven gave −0.36%. The repeat also sampled Windows thread cycles per picture, which changed by +0.06%. The table combines all 14 Windows pairs and uses seven Pi pairs. Both Windows sets finished near 60 FPS. At fixed detail the Pi did not sustain 60 FPS.
+
+| Windowed flight | Windows before | Windows after | Pi before | Pi after |
+| --- | ---: | ---: | ---: | ---: |
+| Fresh pictures/s | 60.02 | 60.02 | 54.47 | 54.30 |
+| p50 interval (ms) | 16.663 | 16.658 | 16.699 | 16.708 |
+| p95 interval (ms) | 17.573 | 17.702 | 33.216 | 33.241 |
+| p99 interval (ms) | 18.474 | 18.627 | 33.511 | 33.427 |
+| Render CPU per picture (ms) | 2.507 | 2.641 | 6.143 | 6.090 |
+| Median readback (ms) | 0.914 | 1.024 | 16.029 | 15.997 |
+
+The paired p95 interval changed by +0.20% on Windows and +0.05% on the Pi. Render CPU per picture changed by +1.34% on Windows and −1.25% on the Pi. The 14 Windows flights per build had one missed host input tick and no underruns before, then 46 missed ticks and four underruns after. Two flights accounted for 43 of the 46 misses. The measurements do not establish the cause of those stalls.
+
+#### Kernel times in milliseconds
+
+Five pairs ran all 13 kernels on each machine. A separate build occupied most desktop cores during the first kernel series, so the Windows results below use a full rerun. During the repeat and on the Pi, flights and kernel runs that overlapped other detected builds or games were retried. The measured runs used `--no-native`. Both builds also passed all 13 native checksum comparisons on both machines.
+
+| Kernel | Windows before | After | Paired change | Pi before | After | Paired change |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| mix | 30.83 | 30.78 | −0.36% | 63.27 | 61.11 | −3.32% |
+| sieve | 115.98 | 116.15 | +0.16% | 434.39 | 432.66 | −0.43% |
+| sort | 28.70 | 28.16 | −1.78% | 73.30 | 66.38 | −9.41% |
+| hash | 54.65 | 55.12 | +0.92% | 138.84 | 138.91 | +0.03% |
+| crc | 43.94 | 44.09 | +0.17% | 82.02 | 82.03 | +0.00% |
+| matmul | 109.33 | 109.26 | +0.10% | 198.84 | 198.17 | −0.33% |
+| nbody | 68.37 | 68.31 | −0.09% | 243.61 | 236.05 | −3.11% |
+| saxpy | 69.40 | 60.77 | −12.49% | 194.85 | 169.63 | −12.91% |
+| vec | 254.74 | 257.06 | +1.01% | 694.07 | 694.74 | +0.09% |
+| aabb | 121.18 | 121.40 | +0.00% | 334.41 | 334.40 | −0.01% |
+| interp | 90.06 | 90.35 | +0.35% | 178.67 | 178.26 | −0.25% |
+| calls | 65.40 | 65.63 | +0.36% | 125.30 | 125.54 | +0.19% |
+| blocks | 131.00 | 130.82 | +0.10% | 209.78 | 209.88 | +0.01% |
+| Geometric mean | 76.94 | 75.82 | −1.01% | 181.74 | 177.48 | −2.33% |
+| Excluding interp | 75.60 | 74.67 | −1.12% | 181.99 | 177.41 | −2.50% |
+
+#### Game checks
+
+The three physics scene means over five pairs were 13 / 11 / 26 µs before and 12 / 12 / 27 µs after on Windows. On the Pi they were 20 / 19 / 43 µs in both builds. All runs passed the flight and traffic checks.
+
+In four 61-frame integration runs per build on the Pi, the first image, output hash and four aircraft samples matched across all eight runs. Each build produced three different final images. One final image was common to both builds. The adaptive game changed detail during these runs. Replaying the same input on the fixed Standard cartridge gave identical first and final images.
+
+On Windows, both images, the aircraft samples and the output hash matched in the 61-frame integration run. The fixed Standard replay matched too. The 240-frame stress cartridge produced identical output and image hashes on each machine.
+
+In five pairs of 900 headless steps on the Pi, the median frame time increased from 7.446 to 7.636 ms (+2.55% paired, slower in three pairs). The p95 frame time changed by +0.21% paired. Elapsed play time rose from 23.188 to 23.337 s (+0.60% paired). Median display read time rose from 53.275 to 53.521 ms. These timings include the headless display path.
+
+The same five-pair check on Windows went from 4.698 to 4.756 ms per frame (+0.79% paired, slower in four pairs). The paired p95 rose 3.09%. Each run completed 900 steps, but the number of pictures presented ranged from 460 to 897. This makes elapsed time a poor guide to rendering performance.
+
+The ordinary adaptive cartridge ran for 82 seconds per build. The game's `check.py measure --desktop` checks a minute of flight after ten seconds of warmup.
+
+* On Windows, the baseline presented 59.80 FPS and failed the simulation rate, audio and input checks. It had two underruns, 32 missed PCM frames and 30 missed input ticks. The candidate passed at 60.02 FPS with no misses or underruns. These stalls also occurred on the baseline, so the fixed-quality result alone is inconclusive.
+* On the Pi both builds completed 7,200 solves at 119.98 Hz. They presented 59.84 and 59.80 FPS. Both failed the audio and input checks. The baseline had two audio underruns and the candidate three. Each missed four host input ticks and had one gap in the measured minute. Neither missed PCM frames. The seven fixed-quality flights had nine audio underruns per build in total, with 20 missed host ticks before and 16 after.
+
+Zap's release tests passed on Windows x64, Linux x64 and the Pi, both normally and with `ZAP_CANARY=1`, using `ZAP_FUZZ_CASES=160`. The Windows and Pi canary builds also matched native checksums for `mix`, `hash`, `saxpy` and `calls`. All 28 Windows runtime tests and 230 Chopper 2 library tests passed.
+
+#### Experiments left out
+
+On Windows, BMI2 variable shifts and immediate rotates raised the 13-kernel time by 0.8% across five pairs. Keeping only the shifts raised it by 2.5%. More aggressive spill changes raised `mix` time by 22% in a three-pair trial.
+
+Passing an argument and result in registers for eligible direct calls helped `calls` on both machines. It also moved unrelated hot loops. On the Pi, the 5,856 bytes of `aabb` were identical, but its start moved back 12 bytes and its time rose from about 334 to 404 ms in both trial orders. The suite went from about 177.4 to 180.1 ms even though `calls` dropped from about 125 to 113 ms. Windows also lost time overall. Function alignment trials did not give a consistent improvement.
+
 ## Async GPU and Web Audio preparation
 
 December 27, 2026. Local builds based on `ae13021`. The same two cartridges ran on Windows x64 with an RTX 5080, Ubuntu 22.04 under WSL with Mesa llvmpipe, and a physical 2 GB Raspberry Pi 5 with V3D 7.1 and Wayland. The packed players measured 6,581,760, 6,210,664 and 5,619,536 bytes respectively. WSL used `ZEUS_SOFTWARE_GPU=1` and dummy SDL audio. Software Vulkan timings do not predict native Linux GPU performance.
