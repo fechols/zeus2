@@ -1131,3 +1131,60 @@ The lab moves identical filled triangles for 8 s per point: one compiled drawing
 The immediate run at 1,024 had one repeat and the live run at 3,072 had three. All others had none up to the point where live SVG misses the refresh. Immediate polygons are triangulated on the console's render thread, which is why their render time grows with the count. Live SVG at 3,072 triangles leaves under 2 ms of a 60 Hz frame. These match the sues figures taken at optimization level 2 (5.54, 10.29, 16.13 and 21.18 ms for 1,024 to 4,096), so level `s` costs nothing measurable here.
 
 On Windows x64 with a GeForce RTX 5080, headless, the scope took 0.21 ms and a 1,024-triangle live document 3.2 ms.
+
+## Sprite Co-Processor and the PixiJS layer
+
+Measured on 2026-12-28 on the `pixi-sprites` branch, with the [Sprites example](sdk/examples/sprites/main.cpp) and [Drops](sdk/examples/pixi/main.cpp). See [PixiJS](sdk/README.md#pixijs).
+
+### Player and game size
+
+| Player | With the vector device | With sprites | Change |
+| --- | ---: | ---: | ---: |
+| Windows x64, as released (packed) | 6,890,496 | 6,898,176 | +7,680 |
+| Raspberry Pi 5, as released (packed) | 5,896,600 | 5,903,216 | +6,616 |
+| Windows x64, `cargo build --release`, unpacked | 17,776,640 | 17,808,384 | +31,744 |
+
+The device is one pipeline family in the vector renderer and nine shader binaries of 13,760 bytes together. It adds no dependency. The PixiJS layer is in the game, not the player:
+
+| Game | `main.wasm` | Of which code | Cartridge |
+| --- | ---: | ---: | ---: |
+| Drops, C++ | 561,781 | 105,423 | 205,244 |
+| Drops, Rust | 232,348 | | |
+| Sprites, C++ | 1,112,778 | 186,193 | 359,369 |
+| Sprites, Rust | 328,045 | | |
+
+Most of a C++ module is the debugging sections that `sdk/build.sh` keeps. The Sprites cartridge carries 103 KB of textures before its own compression.
+
+### 720p on the Pi 5
+
+"Plain" textures are declared `"srgb": false` in the manifest, as the example now ships. The same Pi 5 and settings as for the vector device above: fullscreen at 59.96 Hz, the game drawing 1280×720, a fresh `--data` folder for each run, 30 s for the first three rows and 10 s for the rest. Render thread time is the console's own count per picture, not GPU time.
+
+| Run | FPS | Repeats | p95 gap ms | Longest gap ms | Render thread p50 ms |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Drops (shapes, antialiased) | 59.993 | 0 | 16.748 | 22.579 | 0.697 |
+| Sprites, 400 motes, plain textures | 59.993 | 0 | 16.754 | 19.529 | 0.778 |
+| Sprites, 8,000 motes, plain textures | 59.994 | 0 | 16.762 | 24.822 | 2.615 |
+| Sprites in Rust, 400 motes, sRGB textures | 59.976 | 0 | 16.744 | 19.762 | 0.818 |
+
+An earlier 30 s run of Drops, started as another game was closing on the Pi, had 2 repeats.
+
+### How many sprites
+
+A mote is 48×48 pixels, alpha blended, and all of them overlap in the lower two thirds of the picture. "Objects" makes each mote a `Sprite` in the scene in place of a `Particle`. "Small" draws the particles at a quarter of the size, 12×12 pixels.
+
+| Motes | Plain textures FPS | sRGB textures FPS | sRGB, objects FPS | sRGB, Rust FPS | sRGB, antialiased FPS | Small, sRGB FPS | Render thread p50 ms |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 2,000 | | 59.98 | 59.98 | | | | 1.21 |
+| 5,000 | 59.98 | 59.98 | 59.98 | | 54.61 | | 1.97 |
+| 6,500 | 59.98 | 52.49 | | | | | 2.26 |
+| 8,000 | 59.86 | 45.78 | | | | | 2.68 |
+| 10,000 | 58.23 | 38.44 | 36.41 | 38.19 | 32.57 | 59.86 | 3.21 |
+| 20,000 | | 20.17 | 20.08 | 20.08 | | 59.98 | 4.83 |
+| 40,000 | | 11.47 | | | | 54.51 | 8.27 |
+| 80,000 | | | | | | 29.00 | 14.39 (small) |
+
+- **The limit is pixels, not sprites.** 20,000 small motes hold 60 FPS where 20,000 full-size ones reach 20. At full size the V3D runs out near 8,000 motes, about 18 million blended pixels a picture, or 20 times the screen.
+- **Declare sprite textures `"srgb": false`.** A texture declared sRGB is converted back for a plain target in every pixel, which costs over a third of the fill rate here: 60 FPS ends near 5,000 motes in place of 8,000. The picture is the same, since both blend in display space as PixiJS does.
+- **Antialiasing costs fill rate too.** With `antialias` 5,000 motes fall to 54.6 FPS. 20,000 small ones still hold 59.98.
+- **The scene costs the game little.** A `Sprite` object for every mote, or the Rust layer, changes the rate by about 2 FPS at 10,000 and nothing below the fill limit. The render thread column is for the sRGB particle runs. Past one batch of about 23,800 sprites the layer records further batches into the same picture.
+

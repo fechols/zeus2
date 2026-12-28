@@ -514,6 +514,10 @@ impl Texture {
     pub fn default_anchor(&self) -> Point {
         self.0.anchor
     }
+    /// Turned a quarter clockwise in its source.
+    pub fn rotated(&self) -> bool {
+        self.0.rotated
+    }
     pub fn width(&self) -> f32 {
         self.0.orig.width
     }
@@ -527,6 +531,12 @@ impl Texture {
     fn uv(&self, s: &Source) -> [f32; 4] {
         let f = &self.0.frame;
         [f.x / s.width, f.y / s.height, f.width / s.width, f.height / s.height]
+    }
+}
+/// The same texture, not one like it.
+impl PartialEq for Texture {
+    fn eq(&self, other: &Self) -> bool {
+        Rc::ptr_eq(&self.0, &other.0)
     }
 }
 /// One that Assets has loaded, by the name it was loaded under.
@@ -1012,6 +1022,12 @@ impl<T: Child> Child for &T {
 }
 #[derive(Clone)]
 pub struct Container(Rc<RefCell<Node>>);
+/// The same object, not one like it.
+impl PartialEq for Container {
+    fn eq(&self, other: &Self) -> bool {
+        Rc::ptr_eq(&self.0, &other.0)
+    }
+}
 impl Child for Container {
     fn container(&self) -> &Container {
         self

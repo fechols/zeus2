@@ -126,6 +126,10 @@ def exercise(player, carts, root):
             check("frame 1 at 0.0 ms" in log and r["end_reason"] == "game_exit", log)
         print(f"{game} passed", flush=True)
 
+    _, log = run("pixi-test", "--fixed-step", "16.666667")
+    check("PixiJS checks passed in C++" in log, log)
+    print("PixiJS layer in C++ passed", flush=True)
+
     for monitor, width in (("1024x768", 1280), ("3440x1440", 1720), ("5120x1440", 2560)):
         r, log = run("spin", "--display-size", monitor)
         check(r["picture"] == [width, 720] and r["scaling"] == "bilinear", log)

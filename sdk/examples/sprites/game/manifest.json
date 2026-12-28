@@ -1,1 +1,1 @@
-{"version":3,"id":"org.zeus.sprites","title":"Sprites","age":0,"renderHeight":720,"entry":"main.wasm","textures":{"sheet.ktx2":{"kind":"rgba","srgb":true},"tile.ktx2":{"kind":"rgba","srgb":true},"font.ktx2":{"kind":"rgba","srgb":true}}}
+{"version":3,"id":"org.zeus.sprites","title":"Sprites","age":0,"renderHeight":720,"entry":"main.wasm","textures":{"sheet.ktx2":{"kind":"rgba","srgb":false},"tile.ktx2":{"kind":"rgba","srgb":false},"font.ktx2":{"kind":"rgba","srgb":false}}}

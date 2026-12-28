@@ -172,6 +172,10 @@ def exercise(work, packaged, build_only):
                 assert report["presented"] > 1 and "for Rust running" in report["log"], report
                 assert report["image_sha256"] != report["first_image_sha256"], report
                 print(source.parent.name, "in Rust passed", flush=True)
+            # What the PixiJS layer answers, with the Sprites example's files still in place.
+            shutil.copyfile(root / "tests/pixi/main.rs", project / entry)
+            assert "PixiJS checks passed in Rust" in play()["log"]
+            print("PixiJS layer in Rust passed", flush=True)
         print(language, "passed", flush=True)
     if not build_only:
         assert results[0] == results[1], results

@@ -54,6 +54,9 @@ mkdir "$tmp/resize"
 cp tests/async/manifest.json "$tmp/resize/"
 sh sdk/build.sh -o "$tmp/resize/main.wasm" tests/async/main.c -DASYNC=1 -DTEST_SHUTDOWN
 "$bin/zeus-cart" pack "$tmp/resize" -o "$out/resize.zcart"
+cp -R sdk/examples/sprites/game "$tmp/pixi-test"
+sh sdk/build.sh -o "$tmp/pixi-test/main.wasm" tests/pixi/main.cpp
+"$bin/zeus-cart" pack "$tmp/pixi-test" -o "$out/pixi-test.zcart"
 mkdir "$tmp/turbo"
 cp tests/turbo/manifest.json "$tmp/turbo/"
 ZEUS_TURBO=1 sh sdk/build.sh -o "$tmp/turbo/main.wasm" tests/turbo/main.c
