@@ -59,6 +59,7 @@ Zeus 2 is a **retro game console for Windows, Linux and Raspberry Pi 5**. Each g
 - **WASM32 only.** [Zap](zap/README.md) compiles game code to native machine instructions before play, with support for SIMD and multithreading.
 - **WebGPU over Vulkan 1.3.** Cartridges use exactly **SPIR-V 1.6** for vertex, fragment and compute shaders.
 - **Web Audio, KTX2 textures and compression** are built into the player.
+- **[Vector graphics](sdk/README.md#vector-graphics) and [sprites](sdk/README.md#pixijs).** SVG artwork and textured sprites are drawn by the console on the GPU, with PixiJS's API for C++23 and Rust games.
 - **[Tiled AV1 video](sdk/README.md#av1-video)** with asynchronous WebCodecs callbacks, 8-bit SDR up to 4K and direct uploads to WebGPU textures.
 - **Sandboxed games.** Each game runs in its own restricted process. The console manages saves and file access.
 - **Fully offline.** Fetch reads files from the cartridge. Zeus 2 has no networking API and rejects WASI socket imports.
@@ -175,7 +176,7 @@ The launcher hides languages that lack a supported font and falls back to Englis
 
 ## Making a game
 
-The [0.1.0 release](https://github.com/fechols/zeus2/releases/tag/v0.1) has the SDK as one download: the guide, headers, examples and Rust bindings, with the `zeus-cart` packer for all three platforms. Start with the [C, C++23 and Rust SDK guide](sdk/README.md#a-first-picture) or explore the [example cartridges](sdk/examples). Try [Flight](sdk/examples/flight) for independent controls and rendering, [Spin](sdk/examples/spin) for a first triangle, [Tone](sdk/examples/tone) for audio, [Orbit](sdk/examples/orbit) for 3D sound on headphones or [Stress](sdk/examples/stress) for a scene with 250 spinning cubes, shadows and multithreaded processing.
+The [0.1.0 release](https://github.com/fechols/zeus2/releases/tag/v0.1) has the SDK as one download: the guide, headers, examples and Rust bindings, with the `zeus-cart` packer for all three platforms. Start with the [C, C++23 and Rust SDK guide](sdk/README.md#a-first-picture) or explore the [example cartridges](sdk/examples). Try [Flight](sdk/examples/flight) for independent controls and rendering, [Spin](sdk/examples/spin) for a first triangle, [Tone](sdk/examples/tone) for audio, [Orbit](sdk/examples/orbit) for 3D sound on headphones, [Ionwake](sdk/examples/vectors) for SVG vector graphics, [Sprites](sdk/examples/sprites) for PixiJS's API or [Stress](sdk/examples/stress) for a scene with 250 spinning cubes, shadows and multithreaded processing.
 
 A version 3 `.zcart` contains one WASM32 program, its assets and any shaders. The packer writes checked Zstd frames for the directory and every file. Zeus checks the entire cartridge before running the game, including files only accessed through `fetchRange`. Every game shader must match a declared SPIR-V 1.6 file byte for byte. The packer and sandboxed worker use the Khronos validator. SDL and wgpu retain their private shaders. See the [migration instructions](sdk/README.md#updating-an-existing-game) for older projects.
 
@@ -211,7 +212,7 @@ Native Pi builds automatically select Cortex-A76. For a Pi 5 cross-build on x64 
 
 The pinned nightly rebuilds the Rust standard library with the target CPU and optimization flags. [The build script](tools/build.py) uses one codegen unit, fat LTO, symbol stripping and panic unwinding. It checks direct imports, the embedded outline and the active player dependency tree. It enforces a **30,000,000-byte limit** on the Windows player.
 
-Run the workspace tests with Cargo. To build and play all ten examples, install the [SDK prerequisites](sdk/README.md#what-you-need) and run the example check in a POSIX shell such as Git Bash on Windows. The language tests also need the Rust game target.
+Run the workspace tests with Cargo. To build and play all the examples, install the [SDK prerequisites](sdk/README.md#what-you-need) and run the example check in a POSIX shell such as Git Bash on Windows. The language tests also need the Rust game target.
 
 ```sh
 cargo test --locked --profile checks --workspace --features zeus-cart/tool

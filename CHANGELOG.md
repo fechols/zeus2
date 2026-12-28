@@ -1,6 +1,10 @@
 # Changes
 
-## Unreleased
+## 0.2.0
+
+December 28, 2026. Vector graphics and sprites: the SVG Vector Graphics Co-Processor, the Sprite Co-Processor and PixiJS's API for C++23 and Rust. Cartridges made for 0.1.0 play unchanged.
+
+Downloads: a packed player for Windows x64, Linux x64 and Raspberry Pi 5, the SDK with `zeus-cart` for all three, and the player's source.
 
 - Fixed writes of no bytes at an address that is not a multiple of 8, which cleared up to 7 bytes of the game's memory. An empty data segment was enough.
 - Added the SVG Vector Graphics Co-Processor. A game draws SVG artwork compiled by `zeus-cart vector`, SVG it writes while it plays and immediate lines and paths, with optional phosphor glow and trails, into its own WebGPU encoder. See [Vector graphics](sdk/README.md#vector-graphics), `<zeus_vector.h>`, `zeus::vector` and the Ionwake example.
