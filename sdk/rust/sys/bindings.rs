@@ -10,6 +10,13 @@ pub const WGPU_QUERY_SET_INDEX_UNDEFINED: u32 = 4294967295;
 pub const WGPU_STRLEN: u32 = 4294967295;
 pub const WGPU_WHOLE_MAP_SIZE: u32 = 4294967295;
 pub const WGPU_WHOLE_SIZE: i32 = -1;
+pub const ZEUS_VECTOR_ADDITIVE: u32 = 1;
+pub const ZEUS_VECTOR_LOAD: u32 = 2;
+pub const ZEUS_VECTOR_RESET: u32 = 4;
+pub const ZEUS_VECTOR_RGB: u32 = 0;
+pub const ZEUS_VECTOR_GREEN: u32 = 16;
+pub const ZEUS_VECTOR_AMBER: u32 = 32;
+pub const ZEUS_VECTOR_WHITE: u32 = 48;
 #[repr(C)]
 #[derive(Debug)]
 pub struct WebPromiseImpl {
@@ -7591,4 +7598,182 @@ unsafe extern "C" {
         surface: WGPUSurface,
         config: *const WGPUSurfaceConfiguration,
     ) -> WebPromise;
+}
+pub type ZeusVector = u32;
+#[repr(C)]
+#[derive(Debug, Default, Copy, Clone)]
+pub struct ZeusVectorTransform {
+    pub a: f32,
+    pub b: f32,
+    pub c: f32,
+    pub d: f32,
+    pub x: f32,
+    pub y: f32,
+}
+#[allow(clippy::unnecessary_operation, clippy::identity_op)]
+const _: () = {
+    ["Size of ZeusVectorTransform"][::core::mem::size_of::<ZeusVectorTransform>() - 24usize];
+    ["Alignment of ZeusVectorTransform"][::core::mem::align_of::<ZeusVectorTransform>() - 4usize];
+    ["Offset of field: ZeusVectorTransform::a"]
+        [::core::mem::offset_of!(ZeusVectorTransform, a) - 0usize];
+    ["Offset of field: ZeusVectorTransform::b"]
+        [::core::mem::offset_of!(ZeusVectorTransform, b) - 4usize];
+    ["Offset of field: ZeusVectorTransform::c"]
+        [::core::mem::offset_of!(ZeusVectorTransform, c) - 8usize];
+    ["Offset of field: ZeusVectorTransform::d"]
+        [::core::mem::offset_of!(ZeusVectorTransform, d) - 12usize];
+    ["Offset of field: ZeusVectorTransform::x"]
+        [::core::mem::offset_of!(ZeusVectorTransform, x) - 16usize];
+    ["Offset of field: ZeusVectorTransform::y"]
+        [::core::mem::offset_of!(ZeusVectorTransform, y) - 20usize];
+};
+#[repr(C)]
+#[derive(Debug, Default, Copy, Clone)]
+pub struct ZeusVectorPoint {
+    pub x: f32,
+    pub y: f32,
+}
+#[allow(clippy::unnecessary_operation, clippy::identity_op)]
+const _: () = {
+    ["Size of ZeusVectorPoint"][::core::mem::size_of::<ZeusVectorPoint>() - 8usize];
+    ["Alignment of ZeusVectorPoint"][::core::mem::align_of::<ZeusVectorPoint>() - 4usize];
+    ["Offset of field: ZeusVectorPoint::x"][::core::mem::offset_of!(ZeusVectorPoint, x) - 0usize];
+    ["Offset of field: ZeusVectorPoint::y"][::core::mem::offset_of!(ZeusVectorPoint, y) - 4usize];
+};
+#[repr(C)]
+#[derive(Debug, Default, Copy, Clone)]
+pub struct ZeusVectorStyle {
+    pub flags: u32,
+    pub seed: u32,
+    pub width: f32,
+    pub intensity: f32,
+    pub persistence: f32,
+    pub bloom: f32,
+    pub jitter: f32,
+    pub falloff: f32,
+}
+#[allow(clippy::unnecessary_operation, clippy::identity_op)]
+const _: () = {
+    ["Size of ZeusVectorStyle"][::core::mem::size_of::<ZeusVectorStyle>() - 32usize];
+    ["Alignment of ZeusVectorStyle"][::core::mem::align_of::<ZeusVectorStyle>() - 4usize];
+    ["Offset of field: ZeusVectorStyle::flags"]
+        [::core::mem::offset_of!(ZeusVectorStyle, flags) - 0usize];
+    ["Offset of field: ZeusVectorStyle::seed"]
+        [::core::mem::offset_of!(ZeusVectorStyle, seed) - 4usize];
+    ["Offset of field: ZeusVectorStyle::width"]
+        [::core::mem::offset_of!(ZeusVectorStyle, width) - 8usize];
+    ["Offset of field: ZeusVectorStyle::intensity"]
+        [::core::mem::offset_of!(ZeusVectorStyle, intensity) - 12usize];
+    ["Offset of field: ZeusVectorStyle::persistence"]
+        [::core::mem::offset_of!(ZeusVectorStyle, persistence) - 16usize];
+    ["Offset of field: ZeusVectorStyle::bloom"]
+        [::core::mem::offset_of!(ZeusVectorStyle, bloom) - 20usize];
+    ["Offset of field: ZeusVectorStyle::jitter"]
+        [::core::mem::offset_of!(ZeusVectorStyle, jitter) - 24usize];
+    ["Offset of field: ZeusVectorStyle::falloff"]
+        [::core::mem::offset_of!(ZeusVectorStyle, falloff) - 28usize];
+};
+unsafe extern "C" {
+    pub fn zeusVectorFromFile(bytes: *const ::core::ffi::c_void, length: usize) -> ZeusVector;
+}
+unsafe extern "C" {
+    pub fn zeusVectorFromSVG(svg: *const ::core::ffi::c_char, length: usize) -> ZeusVector;
+}
+unsafe extern "C" {
+    pub fn zeusVectorReplaceSVG(
+        scene: ZeusVector,
+        svg: *const ::core::ffi::c_char,
+        length: usize,
+    ) -> bool;
+}
+unsafe extern "C" {
+    pub fn zeusVectorError() -> *const ::core::ffi::c_char;
+}
+unsafe extern "C" {
+    pub fn zeusVectorRelease(scene: ZeusVector);
+}
+unsafe extern "C" {
+    pub fn zeusVectorFindPart(scene: ZeusVector, id: *const ::core::ffi::c_char) -> u32;
+}
+unsafe extern "C" {
+    pub fn zeusVectorPrepare(format: WGPUTextureFormat) -> bool;
+}
+unsafe extern "C" {
+    pub fn zeusVectorBeginBatch(style: *const ZeusVectorStyle, clear: u32) -> bool;
+}
+unsafe extern "C" {
+    pub fn zeusVectorEncode(encoder: WGPUCommandEncoder, destination: WGPUTexture) -> bool;
+}
+unsafe extern "C" {
+    pub fn zeusVectorPart(
+        scene: ZeusVector,
+        part: u32,
+        transform: *const ZeusVectorTransform,
+        tint: u32,
+    ) -> bool;
+}
+unsafe extern "C" {
+    pub fn zeusVectorDrawTransform(
+        scene: ZeusVector,
+        transform: *const ZeusVectorTransform,
+        tint: u32,
+    ) -> bool;
+}
+unsafe extern "C" {
+    pub fn zeusVectorDraw(scene: ZeusVector, x: f32, y: f32, radians: f32, scale: f32) -> bool;
+}
+unsafe extern "C" {
+    pub fn zeusVectorLine(x1: f32, y1: f32, x2: f32, y2: f32, width: f32, color: u32) -> bool;
+}
+unsafe extern "C" {
+    pub fn zeusVectorPolyline(
+        points: *const ZeusVectorPoint,
+        count: usize,
+        width: f32,
+        color: u32,
+    ) -> bool;
+}
+unsafe extern "C" {
+    pub fn zeusVectorPolygon(points: *const ZeusVectorPoint, count: usize, color: u32) -> bool;
+}
+unsafe extern "C" {
+    pub fn zeusVectorCircle(x: f32, y: f32, radius: f32, width: f32, color: u32) -> bool;
+}
+unsafe extern "C" {
+    pub fn zeusVectorBezier(
+        x0: f32,
+        y0: f32,
+        x1: f32,
+        y1: f32,
+        x2: f32,
+        y2: f32,
+        x3: f32,
+        y3: f32,
+        width: f32,
+        color: u32,
+    ) -> bool;
+}
+unsafe extern "C" {
+    pub fn zeusVectorPath() -> bool;
+}
+unsafe extern "C" {
+    pub fn zeusVectorMoveTo(x: f32, y: f32) -> bool;
+}
+unsafe extern "C" {
+    pub fn zeusVectorLineTo(x: f32, y: f32) -> bool;
+}
+unsafe extern "C" {
+    pub fn zeusVectorQuadTo(cx: f32, cy: f32, x: f32, y: f32) -> bool;
+}
+unsafe extern "C" {
+    pub fn zeusVectorCurveTo(x1: f32, y1: f32, x2: f32, y2: f32, x: f32, y: f32) -> bool;
+}
+unsafe extern "C" {
+    pub fn zeusVectorClose() -> bool;
+}
+unsafe extern "C" {
+    pub fn zeusVectorStroke(width: f32, color: u32) -> bool;
+}
+unsafe extern "C" {
+    pub fn zeusVectorFill(color: u32, evenOdd: bool) -> bool;
 }

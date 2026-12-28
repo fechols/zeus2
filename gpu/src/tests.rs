@@ -6,6 +6,9 @@ use zeus_gpu_abi::abi32::{self as abi, ChainedStruct, StringView, flags};
 use crate::*;
 use std::cell::{Cell, RefCell};
 
+#[path = "vector/tests.rs"]
+mod vector;
+
 /// A megabyte near the end of guest memory, and where the
 /// next structure put in it goes.
 struct Ram(RefCell<Vec<u8>>, Cell<u64>, usize);

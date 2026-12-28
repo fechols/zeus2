@@ -1,0 +1,16 @@
+[package]
+name = "zeus-vector"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+
+[dependencies]
+# SVG to a normal form: no text, no images, no file access.
+usvg = { version = "0.45.1", default-features = false }
+# Strokes and dashes to outlines.
+tiny-skia-path = "0.11"
+# Outlines to triangles.
+lyon_tessellation = "1"
+serde = { version = "1", features = ["derive"] }
+postcard = { version = "1", default-features = false, features = ["alloc"] }
+bytemuck = { version = "1", features = ["derive"] }

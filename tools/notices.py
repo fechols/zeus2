@@ -22,6 +22,9 @@ WORKSPACE_TEXTS = {
     "atomig-macro 0.4.0": [APACHE],
     "enough 0.4.5": [APACHE],
     "likely_stable 0.1.3": [APACHE],
+    "lyon_geom 1.0.20": [APACHE],
+    "lyon_path 1.0.19": [APACHE],
+    "lyon_tessellation 1.0.23": [APACHE],
     # https://github.com/RustAudio/dasp/tree/97c3bb9b2363c0b46ac1633858bf1054fd02a980
     "dasp_sample 0.11.0": [ROOT / "assets/dasp_sample-LICENSE-MIT.txt",
                            ROOT / "assets/dasp_sample-LICENSE-APACHE.txt", APACHE],

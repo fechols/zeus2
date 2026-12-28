@@ -1,0 +1,14 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1280" height="720">
+  <defs>
+    <linearGradient id="dawn" x2="0" y2="1">
+      <stop stop-color="#132d50"/><stop offset=".36" stop-color="#33859c"/>
+      <stop offset=".76" stop-color="#f4ab87"/><stop offset="1" stop-color="#ffda8c"/>
+    </linearGradient>
+    <radialGradient id="aureole"><stop stop-color="#fff4b1" stop-opacity=".9"/><stop offset="1" stop-color="#ffcd89" stop-opacity="0"/></radialGradient>
+  </defs>
+  <path fill="url(#dawn)" d="M0 0H1280V490H0Z"/>
+  <circle fill="url(#aureole)" cx="928" cy="287" r="307"/>
+  <circle fill="#fff1bf" cx="928" cy="287" r="106"/>
+  <path fill="#ffcf98" d="M808 297h238l-231 5zm15 17h226l-221 6zm6 17h191l-192 6zm15 17h172l-166 8z"/>
+  <path fill="#fff9d8" d="M187 120l3-14 3 14 12 3-12 3-3 14-3-14-12-3zm540-52 2-8 2 8 7 2-7 2-2 9-2-9-8-2z"/>
+</svg>

@@ -7,8 +7,14 @@ license = "MIT"
 [dependencies]
 zeus-spirv = { path = "../spirv" }
 zeus-gpu-abi = { path = "../gpu-abi" }
+zeus-vector = { path = "../vector" }
+bytemuck = "1"
 # Vulkan only, and no shader compiler's front end: SPIR-V goes to the driver.
 wgpu = { version = "31", default-features = false, features = ["std", "vulkan", "counters"] }
 # The same Vulkan bindings wgpu uses, for the pictures shared between processes.
 ash = "0.38"
 pollster = "0.4"
+
+[dev-dependencies]
+# Reference pictures for the vector device.
+resvg = { version = "0.45", default-features = false }

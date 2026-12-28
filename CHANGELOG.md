@@ -1,5 +1,10 @@
 # Changes
 
+## Unreleased
+
+- Added the SVG Vector Graphics Co-Processor. A game draws SVG artwork compiled by `zeus-cart vector`, SVG it writes while it plays and immediate lines and paths, with optional phosphor glow and trails, into its own WebGPU encoder. See [Vector graphics](sdk/README.md#vector-graphics), `<zeus_vector.h>`, `zeus::vector` and the Ionwake example.
+- The packed player grows by 252,416 bytes on Windows x64 and 222,980 bytes on the Pi 5, about 3.9%. The compiler is `usvg`, `tiny-skia-path` and `lyon_tessellation`. Its shaders are SPIR-V built ahead of time, so the player still has no shader compiler.
+
 ## 0.1.0
 
 December 28, 2026. The first release: an offline console for Windows, Linux and Raspberry Pi 5 that plays version 3 `.zcart` cartridges (WASM32, SPIR-V 1.6, WebGPU, Web Audio), each in a process of its own.

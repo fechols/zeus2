@@ -6,6 +6,7 @@ const USAGE: &str = "usage: zeus-cart new [--lang c|cpp|rust] <dir>  start a gam
        zeus-cart dev <dir> [-- options]        run and reload a Rust project
        zeus-cart pack <dir> -o <game.zcart> [--level N] [--jobs N]
            Zstd level 1-22 (default 1), up to N workers (default all physical cores)
+       zeus-cart vector <art.svg> -o <art.zvg> compile an SVG drawing for the vector device
        zeus-cart validate <game.zcart>        check a cartridge as the console will
        zeus-cart --version";
 const MAIN: &str = include_str!("starter.c");
@@ -117,6 +118,17 @@ fn pack_args<'a>(args: &[&'a str]) -> Result<(&'a str, &'a str, zeus_cart::PackO
     Ok((dir.context(USAGE)?, out.context(USAGE)?, options))
 }
 
+/// An SVG drawing compiled to the triangles the console draws: the same
+/// compiler the console runs on SVG a game makes while it plays.
+fn vector(svg: &Path, out: &Path) -> Result<()> {
+    let source = std::fs::read(svg).with_context(|| format!("cannot read {}", svg.display()))?;
+    let mesh = zeus_vector::compile(&source).map_err(|e| anyhow::anyhow!("{}: {e}", svg.display()))?;
+    let file = mesh.to_file().map_err(anyhow::Error::msg)?;
+    std::fs::write(out, &file).with_context(|| format!("cannot write {}", out.display()))?;
+    println!("{}  {} triangles, {} parts, {} bytes", out.display(), mesh.indices.len() / 3, mesh.parts.len(), file.len());
+    Ok(())
+}
+
 fn main() -> Result<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
@@ -127,6 +139,7 @@ fn main() -> Result<()> {
         }
         ["new", dir] => return new(Path::new(dir), "c"),
         ["new", "--lang", lang, dir] | ["new", dir, "--lang", lang] => return new(Path::new(dir), lang),
+        ["vector", svg, "-o", out] | ["vector", "-o", out, svg] => return vector(Path::new(svg), Path::new(out)),
         ["build", dir] => return build(Path::new(dir)),
         ["dev", dir] => return dev(Path::new(dir), &[]),
         ["dev", dir, "--", ref options @ ..] => return dev(Path::new(dir), options),

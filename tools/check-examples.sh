@@ -23,6 +23,12 @@ for dir in sdk/examples/*/; do
             spirv-val --target-env vulkan1.3 "$game/$file"
             cp "$game/$file" "$dir/game/$file"
         done
+        for art in "$dir"art/*.svg; do
+            [ -f "$art" ] || continue
+            file=$(basename "$art" .svg).zvg
+            "$bin/zeus-cart" vector "$art" -o "$game/$file"
+            cp "$game/$file" "$dir/game/$file"
+        done
         if grep -q '"pipelines"' "$game/manifest.json"; then
             rm -f "$game/pipelines.bin"
             sed 's/,"pipelines":"pipelines.bin"//' "$dir/game/manifest.json" > "$game/manifest.json"

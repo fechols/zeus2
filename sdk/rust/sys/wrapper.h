@@ -4,3 +4,4 @@
 #include <av1.h>
 #include <turbo.h>
 #include <webgpu_ext.h>
+#include <zeus_vector.h>

@@ -1,0 +1,7 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="800" height="280">
+  <linearGradient id="rock" x2="0" y2="1"><stop stop-color="#765482"/><stop offset="1" stop-color="#e59b91"/></linearGradient>
+  <path fill="url(#rock)" d="M0 150 103 95l38 17 36-9L300 5l41 48 23-1 122 92 119-73 52 54 44-16 99 41v130H0z"/>
+  <path fill="#ffc493" d="M300 5l41 48 23-1 122 92-119-63-15 11-42-47 5 39-34 17zM103 95l38 17 36-9-46 32zM605 71l52 54 44-16-15 28-47 1z"/>
+  <path fill="#52507a" d="M0 204l104-41 66 22 75-28 187 40 118-70 139 55 26-24 85 46v76H0z"/>
+  <path fill="#393e65" d="M0 229l108-38 115 28 151-7 26 10 146-49 52 26 73-8 129 38v51H0z"/>
+</svg>

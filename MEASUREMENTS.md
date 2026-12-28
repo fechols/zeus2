@@ -1087,3 +1087,47 @@ The [build and benchmark instructions](README.md) reproduce the comparison. The 
 - All seven SDK examples ran on each host. All seven SDK shaders and four GPU test modules passed Vulkan 1.3 validation.
 - The packer and player rejected 64-bit memory and table samples, a WASI socket import, WGSL and SPIR-V 1.3, 1.5 and 1.7.
 - Windows imported only OS modules. The Linux and Pi executables linked SDL statically. The dependency checks covered the active player graph on each target.
+
+## SVG Vector Graphics Co-Processor
+
+Measured on 2026-12-28 on the `svg-vector` branch, with the [Ionwake example](sdk/examples/vectors/main.c). See [Vector graphics](sdk/README.md#vector-graphics) for the device.
+
+### Player size
+
+| Player | 0.1.0 | With the device | Change |
+| --- | ---: | ---: | ---: |
+| Windows x64, as released (packed) | 6,638,080 | 6,890,496 | +252,416 (3.8%) |
+| Raspberry Pi 5, as released (packed) | 5,673,620 | 5,896,600 | +222,980 (3.9%) |
+| Windows x64, `cargo build --release`, unpacked | 17,111,040 | 17,776,640 | +665,600 (3.9%) |
+
+The first two rows compare `tools/build.py --out` with the sizes of the 0.1.0 release. The third compares two builds of the same checkout with and without the device. The Linux x64 player was not built. The compiler adds `usvg`, `tiny-skia-path`, `lyon_tessellation` and what they need. The eight shader binaries are 19 KB together.
+
+### 720p on the Pi 5
+
+2 GiB Raspberry Pi 5, Debian 13, Mesa 26.2.8, V3D 7.1.10.2, Wayland fullscreen on a 1920×1080 desktop at 59.96 Hz. The game draws 1280×720 and the console scales it. Each run is 30 s with `--fullscreen --seconds 30 --report`, after the report's 2 s warm-up, with a fresh `--data` folder for each cartridge.
+
+| Scene | Run | FPS | Repeats | p50 gap ms | p95 ms | p99 ms | Longest gap ms | Render thread p50 ms | Scope µs |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Arcade | 1 | 59.958 | 0 | 16.665 | 16.745 | 16.841 | 36.269 | 1.762 | 547 |
+| Flight | 1 | 60.000 | 0 | 16.663 | 16.758 | 16.826 | 17.767 | 1.577 | 563 |
+| Flight | 2 | 59.964 | 0 | 16.667 | 16.754 | 16.836 | 27.668 | 1.565 | 565 |
+| Arcade | 2 | 59.993 | 0 | 16.666 | 16.747 | 16.824 | 17.580 | 1.737 | 539 |
+
+Scope is the game's time to write the oscilloscope's SVG, have the console compile and upload it and queue its draw, every frame. Building the rest of the scene takes the game 0.13 ms in Arcade and 0.05 ms in Flight. Render thread time is the console's own count per picture, not GPU time. One more 30 s Arcade run before these recorded 3 repeats and one 87 ms gap, at 59.86 FPS.
+
+### How much can change every frame
+
+The lab moves identical filled triangles for 8 s per point: one compiled drawing drawn many times, immediate polygons, or a new SVG document with one path per triangle every frame.
+
+| Triangles | Cached FPS | Cached render ms | Immediate FPS | Immediate render ms | Live SVG FPS | Live scene preparation ms |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 512 | | | | | 59.97 | 3.51 |
+| 1024 | 59.97 | 0.88 | 59.80 | 2.87 | 59.97 | 5.60 |
+| 2048 | | | 59.97 | 4.74 | 59.97 | 9.86 |
+| 3072 | | | | | 59.48 | 14.92 |
+| 4096 | 59.97 | 2.13 | 59.97 | 7.01 | 48.28 | 20.10 |
+| 8192 | 59.97 | 3.52 | 59.97 | 13.63 | 23.37 | 42.40 |
+
+The immediate run at 1,024 had one repeat and the live run at 3,072 had three. All others had none up to the point where live SVG misses the refresh. Immediate polygons are triangulated on the console's render thread, which is why their render time grows with the count. Live SVG at 3,072 triangles leaves under 2 ms of a 60 Hz frame. These match the sues figures taken at optimization level 2 (5.54, 10.29, 16.13 and 21.18 ms for 1,024 to 4,096), so level `s` costs nothing measurable here.
+
+On Windows x64 with a GeForce RTX 5080, headless, the scope took 0.21 ms and a 1,024-triangle live document 3.2 ms.

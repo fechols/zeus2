@@ -11,6 +11,7 @@ serde_json = "1"
 ruzstd = { version = "0.9.1", features = ["std", "hash"] }
 wasmparser = { version = "=0.263.0", default-features = false, features = ["std", "validate", "features", "simd"] }
 zeus-spirv = { path = "../spirv", optional = true }
+zeus-vector = { path = "../vector", optional = true }
 zeus-gpu-abi = { path = "../gpu-abi" }
 basisu = { version = "0.1.1", default-features = false, features = ["std"] }
 walkdir = { version = "2", optional = true }
@@ -23,7 +24,7 @@ zstd = { version = "0.13", default-features = false, optional = true }
 [features]
 # The packer: writing carts and validating shaders. The player leaves it out.
 tool = [
-    "dep:zeus-spirv", "dep:walkdir", "dep:tempfile", "dep:memmap2",
+    "dep:zeus-spirv", "dep:zeus-vector", "dep:walkdir", "dep:tempfile", "dep:memmap2",
     "dep:crossbeam-channel", "dep:num_cpus", "dep:zstd",
 ]
 

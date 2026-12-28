@@ -57,6 +57,7 @@ mod pipelines;
 use pipelines::Compiler;
 pub mod share;
 mod shader;
+mod vector;
 mod vulkan;
 use zeus_spirv as spirv;
 #[cfg(test)]
@@ -101,6 +102,31 @@ pub mod zeus {
     pub const RENDER_ASYNC: u32 = 0x1008;
     pub const COMPUTE_ASYNC: u32 = 0x1009;
     pub const MAPPED_WRITE: u32 = 0x1007;
+
+    /// SVG Vector Graphics Co-Processor (`vector`). Names and SVG are UTF-8
+    /// in the caller's memory, with their length in bytes.
+    /// (old drawing or 0, svg, length, message, room): the drawing made of
+    /// the SVG, in place of the old one if one is given, or 0 with why not
+    /// as a zero-ended message.
+    pub const VECTOR_PARSE: u32 = 0x100A;
+    /// (bytes, length): the drawing of a file the packer compiled.
+    pub const VECTOR_MESH: u32 = 0x100B;
+    /// (drawing, id, length): the number of the part with that SVG id, or 0.
+    pub const VECTOR_PART: u32 = 0x100C;
+    /// (drawing). Returns 1.
+    pub const VECTOR_RELEASE: u32 = 0x100D;
+    /// (encoder, texture, words, bytes): a batch drawn into the texture
+    /// with the encoder, which has no pass open. Returns 1.
+    pub const VECTOR_ENCODE: u32 = 0x100E;
+    /// (texture format): the pipelines for it made now. Returns 1.
+    pub const VECTOR_PREPARE: u32 = 0x100F;
+    /// The most bytes in a batch.
+    pub const VECTOR_BATCH: usize = 1024 * 1024;
+    /// A batch's commands, after its ten words of style.
+    pub const VECTOR_DRAW: u32 = 1;
+    pub const VECTOR_OVERRIDE: u32 = 2;
+    pub const VECTOR_PATH: u32 = 3;
+    pub const VECTOR_LINE: u32 = 4;
 
     /// An event record: the future it answers (64 bits; 0 for an error),
     /// its kind and status (32 bits each), the device (64 bits), an error's
@@ -285,6 +311,8 @@ enum Object {
     PipelineLayout(Arc<recipe::Layout>),
     BindGroup(wgpu::BindGroup),
     Sampler(wgpu::Sampler),
+    /// A drawing of the vector device.
+    Vector(Arc<vector::Scene>),
     /// None once ended.
     ComputePass(Option<wgpu::ComputePass<'static>>),
     /// None once finished.
@@ -366,6 +394,7 @@ impl Object {
             Object::RenderPipeline(_) => "a render pipeline",
             Object::CommandEncoder(_) => "a command encoder",
             Object::RenderPass(..) => "a render pass",
+            Object::Vector(_) => "a vector drawing",
             Object::ComputePipeline(_) => "a compute pipeline",
             Object::BindGroupLayout(..) => "a bind group layout",
             Object::PipelineLayout(_) => "a pipeline layout",
@@ -509,6 +538,7 @@ pub struct Engine {
     pipeline_cache: Option<wgpu::PipelineCache>,
     /// `report_passes`.
     passes: Option<passes::Report>,
+    vectors: vector::State,
 }
 
 impl Drop for Engine {
@@ -636,6 +666,7 @@ impl Engine {
             undeclared: 0,
             pipeline_cache: None,
             passes: None,
+            vectors: vector::State::default(),
         })
     }
 
@@ -809,6 +840,12 @@ impl Engine {
         let name = match function {
             f if (f as usize) < abi::CALLS.len() => abi::CALLS[f as usize].to_string(),
             spec::REQUEST_ADAPTER => "wgpuInstanceRequestAdapter".into(),
+            spec::VECTOR_PARSE => "zeusVectorFromSVG".into(),
+            spec::VECTOR_MESH => "zeusVectorFromFile".into(),
+            spec::VECTOR_PART => "zeusVectorFindPart".into(),
+            spec::VECTOR_RELEASE => "zeusVectorRelease".into(),
+            spec::VECTOR_ENCODE => "zeusVectorEncode".into(),
+            spec::VECTOR_PREPARE => "zeusVectorPrepare".into(),
             spec::REQUEST_DEVICE => "wgpuAdapterRequestDevice".into(),
             spec::MAP_ASYNC => "wgpuBufferMapAsync".into(),
             spec::WORK_DONE => "wgpuQueueOnSubmittedWorkDone".into(),

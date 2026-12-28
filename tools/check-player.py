@@ -84,7 +84,7 @@ def exercise(player, carts, root):
                     check(r["fixed_step_ms"] == float(flags[flags.index("--fixed-step") + 1]), log)
         return r, log
 
-    for game in ("hello", "save", "input", "compress", "tone", "orbit", "spin", "fxaa", "texture", "video", "stress"):
+    for game in ("hello", "save", "input", "compress", "tone", "orbit", "spin", "fxaa", "texture", "video", "stress", "vectors"):
         assets = read_cart(carts / (game + ".zcart"))
         meta = json.loads(assets["manifest.json"])
         check(meta["version"] == 3, f"{game} needs a v3 manifest")
@@ -101,7 +101,7 @@ def exercise(player, carts, root):
             flags += ["--fixed-step", "16.666667"]
         r, log = run(game, *flags)
         check(r["undeclared_pipelines"] == 0, log)
-        if game in ("spin", "fxaa", "stress", "texture", "video"):
+        if game in ("spin", "fxaa", "stress", "texture", "video", "vectors"):
             image = r["first_image_sha256"]
             check(image and r["presented"] > 1 and r["image_sha256"], log)
             if game != "texture":

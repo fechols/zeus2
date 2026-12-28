@@ -175,6 +175,7 @@ The native upload worker processes writes in order. Fulfillment means the write 
 | `<webaudio.h>` | Web Audio: one context at 48 kHz, stereo, with AudioWorklet and asynchronous decoding of FLAC, Ogg Vorbis and Ogg Opus |
 | [`<webcodecs.h>`](include/webcodecs.h) | Asynchronous 8-bit AV1 decoding, frame copies and direct WebGPU uploads |
 | [`<av1.h>`](include/av1.h) | Read and seek local IVF, WebM, MP4 and fragmented MP4 video |
+| [`<zeus_vector.h>`](include/zeus_vector.h) | The SVG Vector Graphics Co-Processor: packed and live SVG drawings and immediate paths in a WebGPU frame |
 
 The C library is wasi-libc: `malloc`, `printf`, `pthread` and the rest are there. A game has no files but its own (through `fetchArrayBuffer`) and its saves, no network, and no clock but `performanceNow` and the C library's.
 
@@ -471,6 +472,74 @@ Then name it in the manifest (`"pipelines": "pipelines.bin"`) and pack again. A 
 The packer accepts UASTC KTX2 source files with plain or Zstd-compressed mipmaps. It checks any source checksums provided and expands supercompressed levels before writing the texture into the checked cartridge. This protects the metadata and every mipmap once. A raw fetch returns the normalized KTX2 bytes, which can differ from your source. The player rejects nested supercompression.
 
 A texture is UASTC in a KTX2 file, one file for every GPU. The console transcodes it to what its GPU reads: `fetchArrayBuffer("picture.ktx2?info")` resolves to a buffer containing a `TextureInfo` with the format, and `"picture.ktx2?level=0&layer=0"` gives that image ready for `wgpuQueueWriteTexture`. `sdk/examples/texture` shows it.
+
+## Vector graphics
+
+```sh
+zeus-cart vector art/ship.svg -o game/ship.zvg
+```
+
+The SVG Vector Graphics Co-Processor draws SVG artwork, SVG the game writes while it plays and immediate lines and paths. The CPU turns a drawing into triangles once. The GPU then draws them at the target's resolution with 4× MSAA, as instances on the game's own device and in the game's own encoder. Include [`<zeus_vector.h>`](include/zeus_vector.h), or use `zeus::vector` in Rust. Try [Ionwake](examples/vectors/main.c) for three scenes and a benchmark.
+
+The canvas is always 1280 by 720 units over the whole target, with the origin at the top left, y down and angles in clockwise radians. Colours are straight `0xRRGGBBAA` in display space. The device handles premultiplication and sRGB targets.
+
+```c
+static ZeusVector ship;
+
+static int setup(void) {
+    size_t size;
+    void *file = take_asset("ship.zvg", &size); /* fetched with fetchArrayBuffer */
+    ship = zeusVectorFromFile(file, size);
+    free(file);
+    return ship && zeusVectorPrepare(WGPUTextureFormat_RGBA8Unorm) ? 0 : 1;
+}
+
+static void frame(double ms) {
+    ZeusVectorStyle style = ZEUS_VECTOR_STYLE_INIT;
+    style.bloom = 0.8f;
+    style.persistence = 0.7f;
+    zeusVectorBeginBatch(&style, 0x030922ff);
+    zeusVectorDraw(ship, 640, 360, (float)(ms / 1000), 1);
+    zeusVectorLine(60, 660, 190, 660, 2, 0x50fff0ff);
+
+    WGPUSurfaceTexture target = WGPU_SURFACE_TEXTURE_INIT;
+    wgpuSurfaceGetCurrentTexture(surface, &target);
+    WGPUCommandEncoder encoder = wgpuDeviceCreateCommandEncoder(device, NULL);
+    if (!zeusVectorEncode(encoder, target.texture))
+        fprintf(stderr, "%s\n", zeusVectorError());
+    /* Finish, submit and present as for any other frame. */
+}
+```
+
+**Drawings.** `zeusVectorFromFile` takes a `.zvg` file that `zeus-cart vector` compiled. It is an ordinary file of the cartridge and is immutable once loaded. `zeusVectorFromSVG` takes UTF-8 and a byte length, and copies, parses, triangulates and uploads before it returns. `zeusVectorReplaceSVG` keeps the same handle and leaves the last good drawing in place if the new SVG is refused. Zero or false means failure and `zeusVectorError()` says why. The packer and the console run the same compiler.
+
+**Batches.** `zeusVectorBeginBatch(style, clear)` starts a list on the calling thread. `zeusVectorEncode(encoder, texture)` records it into an encoder with no open pass, and neither submits nor presents. Pass the texture itself: a single-sample 2D render attachment in RGBA8Unorm or BGRA8Unorm, or their sRGB variants. Passes of the game's can come before and after it in the same encoder. With `ZEUS_VECTOR_LOAD` the batch is composited over what the texture holds and the clear colour is ignored. Keep a drawing alive until its batch is encoded. Call `zeusVectorPrepare(format)` while loading so that the device's pipelines are built before the first frame.
+
+**Moving a drawing.** `zeusVectorDraw` rotates and scales about the drawing's origin, then translates. `zeusVectorDrawTransform` takes six floats `a,b,c,d,x,y` that map `(u,v)` to `(a*u + c*v + x, b*u + d*v + y)`, and a tint. A tint of `0xffffffff` keeps the paint. To move one piece, give a group or path an SVG `id`, look its number up once with `zeusVectorFindPart` and call `zeusVectorPart` just before drawing. The override is in the SVG's own coordinates, carries to the part's children and expires after that draw. Look part numbers up again after replacing a drawing. Draw the same drawing several times in a row and the device makes one instanced draw of it, unless the drawing has clip paths, group opacity or part overrides.
+
+**Drawing directly.** `zeusVectorLine`, `Polyline`, `Polygon`, `Circle` and `Bezier` take coordinates. A circle with zero width is filled. For a compound path call `zeusVectorPath()`, then `MoveTo`, `LineTo`, `QuadTo`, `CurveTo` and `Close`, and finish with `zeusVectorFill(colour, evenOdd)` or `zeusVectorStroke(width, colour)`.
+
+| Style field | Range | Effect |
+| --- | --- | --- |
+| `width` | 0.01–64 | Multiplier for immediate stroke and line widths |
+| `intensity` | 0–16 | Brightness |
+| `persistence` | 0–1 | Fraction of the previous phosphor image kept per batch |
+| `bloom` | 0–8 | Strength of the soft halo |
+| `jitter` | 0–16 | Largest displacement of the picture on each axis, in canvas units |
+| `seed` | u32 | Change each frame for deterministic jitter |
+| `falloff` | 0–16 | Gaussian falloff across direct line segments |
+
+Combine `ZEUS_VECTOR_ADDITIVE`, `ZEUS_VECTOR_LOAD` and `ZEUS_VECTOR_RESET` in `flags` with one colour, `ZEUS_VECTOR_RGB` (the default), `GREEN`, `AMBER` or `WHITE`. Additive mode adds light where lines cross. A cartridge has one phosphor image. Use `RESET` for one batch at a scene cut.
+
+**Artwork.** The format is a subset of [SVG 1.1](https://www.w3.org/TR/SVG11/). Give the document the SVG namespace and a size or a `viewBox`.
+
+- Shapes, paths with arcs and Béziers, fills with nonzero or even-odd winding, strokes with joins, caps and dashes, linear and radial gradients, transforms, opacity, groups, local `use` references and clip paths.
+- Convert text to paths. Images, animation, external resources, scripts, filters, patterns, markers, masks and blend modes other than normal are outside the profile. Clipping inside clip geometry is unsupported.
+- Curves are flattened when a drawing is compiled. Draw artwork near the largest size it is shown at.
+- A source is at most 2 MiB, with up to 32,768 XML nodes at a depth of 64. A drawing has at most 500,000 vertices, 1,500,000 indices, 16,384 parts and 255 gradient stops per paint. Clip and group nesting stops at 32.
+- A batch is at most 1 MiB, with up to 65,536 instances, 24 million indices and 16 isolated opacity groups. Each group needs a full-size intermediate image. Geometry and targets count against the cartridge's GPU memory.
+
+Compiling SVG is CPU work on the thread that calls. A drawing that changes every frame costs its whole compilation every frame: see [the measurements](../MEASUREMENTS.md#svg-vector-graphics-co-processor). Reuse compiled drawings for artwork that recurs, draw passing lines directly and rebuild only what needs new geometry. A player older than this device refuses its calls, so `zeusVectorFromSVG` returns zero there.
 
 ## Testing with no window
 

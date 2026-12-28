@@ -14,6 +14,7 @@ pub use zeus_sys as sys;
 pub mod gpu;
 pub mod media;
 pub mod turbo;
+pub mod vector;
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub struct Error(pub u32);

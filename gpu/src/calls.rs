@@ -355,6 +355,12 @@ impl Calls for Engine {
                 Ok(1)
             }
             spec::EVENTS => self.events(g, a(0)?, a(1)?),
+            spec::VECTOR_PARSE => self.vector_parse(g, a(0)?, a(1)?, a(2)?, a(3)?, a(4)?),
+            spec::VECTOR_MESH => self.vector_mesh(g, a(0)?, a(1)?),
+            spec::VECTOR_PART => self.vector_part(g, a(0)?, a(1)?, a(2)?),
+            spec::VECTOR_RELEASE => self.vector_release(a(0)?),
+            spec::VECTOR_ENCODE => self.vector_encode(g, a(0)?, a(1)?, a(2)?, a(3)?),
+            spec::VECTOR_PREPARE => self.vector_prepare(a32(0)?),
             call::DEVICE_CREATE_SHADER_MODULE => {
                 self.device(a(0)?)?;
                 let desc: abi::ShaderModuleDescriptor = g.get(a(1)?)?;
