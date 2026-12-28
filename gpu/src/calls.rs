@@ -132,23 +132,35 @@ impl Calls for Engine {
         let a32 = |i: usize| a(i).map(|v| v as u32);
         let f32_of = |i: usize| a(i).map(|v| f32::from_bits(v as u32));
 
-        // What every kind of object has.
-        if let Some(name) = abi::CALLS.get(function as usize) {
-            if name.ends_with("AddRef") {
+        // What every kind of object has: which of these a function is, by its name, found once
+        // (a frame makes thousands of calls, nearly all of them none of these).
+        static COMMON: std::sync::OnceLock<Vec<u8>> = std::sync::OnceLock::new();
+        let common = COMMON.get_or_init(|| {
+            let ends = |name: &str, with: &[&str]| with.iter().any(|w| name.ends_with(w));
+            abi::CALLS
+                .iter()
+                .map(|name| match () {
+                    _ if ends(name, &["AddRef"]) => 1,
+                    _ if ends(name, &["Release"]) => 2,
+                    _ if ends(name, &["SetLabel", "FreeMembers"]) => 3,
+                    _ if ends(name, &["PushDebugGroup", "PopDebugGroup", "InsertDebugMarker"]) => 4,
+                    _ => 0,
+                })
+                .collect()
+        });
+        match common.get(function as usize) {
+            Some(1) => {
                 self.slot(a(0)?)?.refs += 1;
                 return Ok(0);
             }
-            if name.ends_with("Release") {
-                return self.release(a(0)?);
-            }
-            if name.ends_with("SetLabel") || name.ends_with("FreeMembers") {
-                return Ok(0);
-            }
+            Some(2) => return self.release(a(0)?),
+            Some(3) => return Ok(0),
             // A debugger's names for what is drawn: the console keeps none.
-            if name.ends_with("PushDebugGroup") || name.ends_with("PopDebugGroup") || name.ends_with("InsertDebugMarker") {
+            Some(4) => {
                 self.slot(a(0)?)?;
                 return Ok(0);
             }
+            _ => {}
         }
 
         match function {

@@ -341,6 +341,37 @@ The last two rows are within the scatter of the row above them (7.2 to 7.5 s, an
 - **Windows, 900 headless frames:** frame time at the median went from 6.1 to 6.3 ms to 5.4 to 5.8 ms.
 - **The picture:** identical with kept geometry. With the terrain lit on the GPU, 8.6% of the integration picture's pixels differ, nearly all by 1 to 5 levels of 255; the aircraft samples are identical.
 
+#### Chopper 2 with island life as instances and a draw distance that follows frame time
+
+Not committed in Chopper 2 when measured (working tree on `c29e1de`), December 28, 2026, player `zeus2-m1` on the Pi 5.
+
+Render thread CPU over 1,500 headless fixed-step frames, pairs run back to back at the usual draw distance (`CHOPPER_REACH=1`):
+
+| Cartridge | Rank 1 CPU time |
+| --- | ---: |
+| `c29e1de` | 7.29, 7.30 s |
+| Draw state staged once a frame, terrain level of detail cached | 6.84, 6.86 s |
+| The same (later series) | 6.94, 6.59, 6.77 s |
+| The same, and island life drawn as 64-byte instance records | 6.61, 6.33, 6.41 s |
+
+Lost frames against the GPU time the game measures (the ninth of ten frames in a half-second window), from four visible 115-second runs at 60 Hz, windows after frame 1,500:
+
+| Measured GPU time | Windows | With a lost frame |
+| --- | ---: | ---: |
+| 7 to 9 ms | 381 | 1% |
+| 9 to 10 ms | 141 | 4% |
+| 10 to 11 ms | 77 | 14% |
+| 11 to 14 ms | 77 | 35% |
+| 14 to 16 ms | 9 | 56% |
+| Over 16 ms | 4 | 100% |
+
+So the game lets its draw distance grow only while the busier of the render thread and the GPU is under 9.5 ms, and pulls it in over 11.5 ms. With that, and far trees and rocks drawn as instances to the fog (one triangle each beyond 2.5 km), a visible run held Standard detail in 157 of 172 windows and lost 10 frames in 86 seconds; the GPU was mostly at 8 to 9 ms. With limits of 13 and 15 ms the same flight lost 29 frames.
+
+At 30 frames a second (the game's default from here on) lost frames follow the render thread's and the GPU's time together: of 203 windows, none lost a frame under 22 ms of it, 17 of 110 did at 24 to 26 ms and 5 of 17 at 26 to 28 ms. With the distance growing under 21 ms and coming in over 24.5 ms, and the usual detail to start from, a visible run lost no frame in 174 windows after frame 750, at Standard detail throughout and 1.2 to 3.5 times the usual distance (1.74 on average).
+
+- **A fixed dense horizon did not hold.** With three far trees in ten always drawn, Standard detail cost 11.5 to 14 ms of GPU over forest and the game stepped between Standard and Reduced. The density now grows with spare time (15% at the usual distance).
+- **Keeping every far tree in GPU memory starved the scenery.** The kept places filled, scenery cells found no room, and the game reported its geometry limit. Each block now keeps only what it draws.
+
 ### Remaining costs after those changes
 
 - **Calls (`calls` 1.8 on the Pi, 1.6 to 1.7 on Windows).** Arguments and results travel through the frame. The call itself is one branch since the fourth round.
