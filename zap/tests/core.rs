@@ -1457,7 +1457,8 @@ fn a_branch_over_a_megabyte_of_code() -> Result<()> {
     }
     let mut i = instance(&wat)?;
     assert_eq!(i.call::<_, i32>("far", (7, 1))?, 7);
-    assert_eq!(i.call::<_, i32>("far", (7, 0))?, 7i32.wrapping_add(many * 0x12345));
+    let expected = 0x12345_i32.wrapping_mul(many).wrapping_add(7);
+    assert_eq!(i.call::<_, i32>("far", (7, 0))?, expected);
     Ok(())
 }
 
