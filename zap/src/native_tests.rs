@@ -601,6 +601,40 @@ fn bulk_alignment_overlap_and_sentinels() -> Result<()> {
 }
 
 #[test]
+fn loop_constants_survive_calls_and_keep_their_bits() -> Result<()> {
+    let wasm = wat::parse_str(
+        r#"(module
+            (func $scratch (local i64 f64)
+                loop
+                    i64.const 912345678910 local.set 0 local.get 0 drop
+                    f64.const 1.9 local.set 1 local.get 1 drop
+                end)
+            (func (export "run") (param i32 i64 f64) (result i64 f64)
+                loop
+                    local.get 1 i64.const 0x123456789abcdef i64.mul local.set 1
+                    call $scratch
+                    local.get 2 f64.const 0.2 f64.add local.set 2
+                    local.get 0 i32.const 1 i32.sub local.tee 0 br_if 0
+                end
+                local.get 1 local.get 2)
+            (func (export "bits") (param i32) (result i64)
+                loop
+                    call $scratch
+                    f64.const nan:0x80000000000ab i64.reinterpret_f64
+                    local.get 0 i64.extend_i32_u i64.xor return
+                end unreachable))"#,
+    )?;
+    for engine in engines() {
+        let mut i = instantiate(&engine, &wasm);
+        let (a, b): (u64, f64) = i.call("run", (17u32, 11u64, -0.0f64))?;
+        assert_eq!(a, 11u64.wrapping_mul(0x123456789abcdefu64.wrapping_pow(17)));
+        assert_eq!(b.to_bits(), (0..17).fold(-0.0f64, |v, _| v + 0.2).to_bits());
+        assert_eq!(i.call::<_, u64>("bits", 0u32)?, 0x7ff8_0000_0000_00ab);
+    }
+    Ok(())
+}
+
+#[test]
 fn register_operands_and_shifted_addresses() -> Result<()> {
     // Five live integers across a call, including a byte store from the
     // fifth. Exercise both guarded and explicit addresses and a scaled

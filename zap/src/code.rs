@@ -1519,7 +1519,7 @@ impl Code {
     }
     // A rotated run of ones in a power-of-two element replicated across
     // the operand. Find the smallest such element before encoding N:immr:imms.
-    fn arm_mask(v: u64, wide: bool) -> Option<u32> {
+    pub fn arm_mask(v: u64, wide: bool) -> Option<u32> {
         let mut bits = if wide { 64 } else { 32 };
         let mut mask = if wide { v } else { v as u32 as u64 };
         while bits > 2 {
@@ -2558,7 +2558,7 @@ impl Code {
     /// a float that it can encode: a sign, three bits of exponent and
     /// four of fraction. (A single's bits are a double's low half, and
     /// the instruction clears the rest of the register as a load does.)
-    fn float_immediate(v: u64) -> Option<u32> {
+    pub fn float_immediate(v: u64) -> Option<u32> {
         let (double, sign, exponent, top, fraction) = if v >> 32 == 0 {
             (0, v >> 31, (v >> 25) & 0x3f, 0x1f, v & 0x7ffff)
         } else {

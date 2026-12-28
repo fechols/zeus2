@@ -479,6 +479,8 @@ impl Translator<'_> {
         // AArch64, and on Windows xmm6..xmm15, which also take a v128.
         let mut floats = [u32::MAX; 10];
         let kept = if arm { 8 } else if win { 10 } else { 0 };
+        let mut int_literal = None;
+        let mut fp_literal = None;
         // This cheap hint only decides whether saving callee-saved registers
         // is worthwhile. A coincidental byte pattern is harmless.
         // (Without a loop a local is worth a register that the prologue
@@ -550,20 +552,33 @@ impl Translator<'_> {
                 && locals as usize > registers.len()
                 && registers.last().is_some_and(|&i| i != u32::MAX);
             let want_vectors = !win && looped && (0..locals.min(256)).any(wanted);
-            if looped && (pressure || want_vectors) {
-                let (uses, calls) = weigh(&body)?;
+            // Reuse the loop counts. Only small bodies with spare registers
+            // can justify counting solely for constants.
+            let spare_int = registers.last() == Some(&u32::MAX);
+            let spare_fp = kept > 0 && floats[kept - 1] == u32::MAX;
+            let literals = data.len() <= 1024 && (spare_int || spare_fp);
+            if looped && (pressure || want_vectors || literals) {
+                let counts = weigh(&body, arm)?;
+                let uses = &counts.uses;
+                let calls = counts.calls;
+                if spare_int {
+                    int_literal = counts.ints.best();
+                }
+                if spare_fp {
+                    fp_literal = counts.fps.best();
+                }
                 if pressure {
                     registers.fill(u32::MAX);
                     for i in 0..locals.min(256) {
                         if uses[i as usize] != 0 && integer(i) {
-                            prefer(registers, i, &uses);
+                            prefer(registers, i, uses);
                         }
                     }
                 }
                 if want_vectors {
                     for i in 0..locals.min(256) {
                         if uses[i as usize] > 2 * calls && wanted(i) {
-                            prefer(&mut vectors[volatile.clone()], i, &uses);
+                            prefer(&mut vectors[volatile.clone()], i, uses);
                         }
                     }
                 }
@@ -594,6 +609,11 @@ impl Translator<'_> {
         // every instruction: nothing a module says makes more.
         let first = self.c.bytes.len();
         let room = crate::intake::native(data.len());
+        let fp_locals = self.c.floats;
+        let int_reg = self.c.cached as u8;
+        let fp_reg = first_kept + fp_locals as u8;
+        self.c.cached += usize::from(int_literal.is_some());
+        self.c.floats += usize::from(fp_literal.is_some());
         self.c.begin();
         self.c.function = Some(index);
         self.c.locations = self.config.address_map || self.config.canary;
@@ -650,7 +670,7 @@ impl Translator<'_> {
             let src = if i < params { Arg::Slot(i) } else { Arg::Imm(0) };
             self.c.vload(self.c.vector_register(r), src)
         }
-        for (r, &i) in floats.iter().enumerate().take(self.c.floats) {
+        for (r, &i) in floats.iter().enumerate().take(fp_locals) {
             let rd = first_kept + r as u8;
             if i >= params {
                 self.c.vload(rd, Arg::Imm(0))
@@ -660,6 +680,15 @@ impl Translator<'_> {
                 self.c.fload(rd, Arg::Slot(i))
             }
         }
+        if let Some(bits) = int_literal {
+            self.c.cache(int_reg, Arg::Imm(bits));
+        }
+        if let Some(bits) = fp_literal {
+            self.c.fload(fp_reg, Arg::Imm(bits));
+        }
+        let literal = |bits| {
+            if fp_literal == Some(bits) { Arg::Fp(fp_reg) } else { Arg::Imm(bits) }
+        };
         let mut skipped = 0u32;
         let mut fused = false;
         let mut selected = None;
@@ -923,11 +952,11 @@ impl Translator<'_> {
                     continue;
                 }
                 F32Const { value } => {
-                    self.pending.push((before, Arg::Imm(value.bits() as u64)));
+                    self.pending.push((before, literal(value.bits() as u64)));
                     continue;
                 }
                 F64Const { value } => {
-                    self.pending.push((before, Arg::Imm(value.bits())));
+                    self.pending.push((before, literal(value.bits())));
                     continue;
                 }
                 Drop => {
@@ -1143,6 +1172,13 @@ impl Translator<'_> {
                 {
                     self.pending.push((after - 1, Arg::Imm(val)));
                 } else {
+                    // Keep folding and shift immediates ahead of the register.
+                    let b = match b {
+                        Arg::Imm(bits) if int_literal == Some(bits)
+                            && matches!(code, 0x6a..=0x6c | 0x71..=0x73 | 0x7c..=0x7e | 0x83..=0x85) =>
+                            Arg::Reg(int_reg),
+                        _ => b,
+                    };
                     // (A local in the frame is set from the result register.)
                     let dst = if assignment && assigned.is_none() && self.pending.is_empty() {
                         None
@@ -1805,8 +1841,11 @@ fn set_local(next: &[u8]) -> Option<u32> {
 /// how often it calls, both counted eight times over for each loop they
 /// are in: what decides which locals are worth a register that every
 /// call costs a save and a load.
-fn weigh(body: &FunctionBody<'_>) -> Result<([u64; 256], u64)> {
+fn weigh(body: &FunctionBody<'_>, arm: bool) -> Result<Weigh> {
     let mut count = Weigh {
+        arm,
+        ints: Literals::default(),
+        fps: Literals::default(),
         uses: [0; 256],
         calls: 0,
         loops: Vec::new(),
@@ -1816,12 +1855,37 @@ fn weigh(body: &FunctionBody<'_>) -> Result<([u64; 256], u64)> {
     while !reader.eof() {
         reader.visit_operator(&mut count)?
     }
-    Ok((count.uses, count.calls))
+    Ok(count)
+}
+
+// A short list per register class. A missed candidate only costs an
+// opportunity to hoist it. Never evict a local to make room for one.
+#[derive(Default)]
+struct Literals([(u64, u64); 4]);
+
+impl Literals {
+    fn add(&mut self, bits: u64, weight: u64) {
+        if weight > 1 && bits != 0 {
+            for (v, n) in &mut self.0 {
+                if *n == 0 || *v == bits {
+                    *v = bits;
+                    *n += weight;
+                    break;
+                }
+            }
+        }
+    }
+    fn best(&self) -> Option<u64> {
+        self.0.iter().filter(|(_, n)| *n >= 8).max_by_key(|(_, n)| n).map(|&(v, _)| v)
+    }
 }
 
 /// The count of `weigh`, as a visitor: the parser then builds no value
 /// for any of the instructions that it passes over.
 struct Weigh {
+    arm: bool,
+    ints: Literals,
+    fps: Literals,
     uses: [u64; 256],
     calls: u64,
     /// Whether each open block is a loop, and the weight inside them all.
@@ -1830,6 +1894,26 @@ struct Weigh {
 }
 
 impl Weigh {
+    fn int(&mut self, v: u64, wide: bool) {
+        if self.weight == 1 {
+            return;
+        }
+        let expensive = if self.arm {
+            // Leave cheap MOVZ, MOVN and logical immediates alone.
+            let signed = if wide { v as i64 } else { v as i32 as i64 };
+            signed.unsigned_abs() > 65535 && v & 0xffff != 0 && Code::arm_mask(v, wide).is_none()
+        } else {
+            wide && v != v as i32 as i64 as u64
+        };
+        if expensive {
+            self.ints.add(v, self.weight)
+        }
+    }
+    fn float(&mut self, v: u64) {
+        if !self.arm || Code::float_immediate(v).is_none() {
+            self.fps.add(v, self.weight)
+        }
+    }
     fn local(&mut self, i: u32) {
         if let Some(n) = self.uses.get_mut(i as usize) {
             *n += self.weight
@@ -1856,6 +1940,10 @@ macro_rules! weigh {
         })*
     };
     (@count $s:ident LocalGet $i:ident) => { $s.local($i) };
+    (@count $s:ident I32Const $v:ident) => { $s.int($v as u32 as u64, false) };
+    (@count $s:ident I64Const $v:ident) => { $s.int($v as u64, true) };
+    (@count $s:ident F32Const $v:ident) => { $s.float($v.bits() as u64) };
+    (@count $s:ident F64Const $v:ident) => { $s.float($v.bits()) };
     (@count $s:ident LocalSet $i:ident) => { $s.local($i) };
     (@count $s:ident LocalTee $i:ident) => { $s.local($i) };
     (@count $s:ident Loop $b:ident) => {{ let _ = $b; $s.open(true) }};
