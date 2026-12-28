@@ -601,6 +601,37 @@ fn bulk_alignment_overlap_and_sentinels() -> Result<()> {
 }
 
 #[test]
+fn loop_instruction_selection() -> Result<()> {
+    let bytes = wat::parse_str(
+        r#"(module (func (param i32 i32 f32) (result i32 f32)
+            loop
+                local.get 0 i32.const 0x80808080 i32.and
+                local.get 1 local.get 0 i32.mul i32.add local.set 0
+                local.get 2 f32.const 0.2 f32.mul
+                f32.const 0.2 f32.add local.set 2
+                local.get 1 i32.const 1 i32.sub local.tee 1 br_if 0
+            end
+            local.get 0 local.get 2))"#,
+    )?;
+    for target in [Target::Aarch64Linux, Target::X64Windows] {
+        let module = Engine::new(Config { target, threads: 1, ..Default::default() })?.compile(&bytes)?;
+        let code = module.native_code();
+        if target == Target::Aarch64Linux {
+            let words = code.chunks_exact(4).map(|w| u32::from_le_bytes(w.try_into().unwrap()));
+            // AND immediate and MADD with a real accumulator. Ignore register allocation.
+            assert!(words.clone().any(|w| w & !0x3ff == 0x1201_c000));
+            assert!(words.clone().any(|w| w & 0xffe0_8000 == 0x1b00_0000 && w >> 10 & 31 != 31));
+            // One MOVK for the high half of 0.2f32 across both uses.
+            assert_eq!(words.filter(|w| w & !31 == 0xf2a7_c980).count(), 1);
+        } else {
+            let bits = 0.2f32.to_le_bytes();
+            assert_eq!(code.windows(4).filter(|w| *w == bits).count(), 1);
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn loop_constants_survive_calls_and_keep_their_bits() -> Result<()> {
     let wasm = wat::parse_str(
         r#"(module
