@@ -51,6 +51,54 @@ impl Words {
             }
         }
     }
+    // Aligned destination, whole words. Dispatch once on
+    // source alignment so the join becomes a constant-shift EXTR or SHRD.
+    unsafe fn copy_words<const OFFSET: usize>(self, to: usize, from: usize, mut n: usize) {
+        debug_assert!(n >= 8 && n & 7 == 0 && to & 7 == 0 && from & 7 == OFFSET);
+        let mut to = to & !7;
+        let mut src = from & !7;
+        unsafe {
+            let mut low = if OFFSET == 0 {
+                0
+            } else {
+                self.word(src).load(Relaxed)
+            };
+            if OFFSET != 0 {
+                src += 8;
+            }
+            let join = |lo: u64, hi: u64| {
+                if OFFSET == 0 {
+                    hi
+                } else {
+                    (lo >> (8 * OFFSET)) | (hi << (64 - 8 * OFFSET))
+                }
+            };
+            while n >= 32 {
+                // Load the complete group before writing overlapping bytes.
+                // For aligned copies never read a fifth word past the end.
+                let a = self.word(src).load(Relaxed);
+                let b = self.word(src + 8).load(Relaxed);
+                let c = self.word(src + 16).load(Relaxed);
+                let d = self.word(src + 24).load(Relaxed);
+                self.word(to).store(join(low, a), Relaxed);
+                self.word(to + 8).store(join(a, b), Relaxed);
+                self.word(to + 16).store(join(b, c), Relaxed);
+                self.word(to + 24).store(join(c, d), Relaxed);
+                low = d;
+                src += 32;
+                to += 32;
+                n -= 32;
+            }
+            while n != 0 {
+                let high = self.word(src).load(Relaxed);
+                self.word(to).store(join(low, high), Relaxed);
+                low = high;
+                src += 8;
+                to += 8;
+                n -= 8;
+            }
+        }
+    }
     #[inline(always)]
     unsafe fn update(self, addr: usize, n: usize, order: Ordering, mut f: impl FnMut(u64) -> u64) -> u64 {
         debug_assert!(n > 0 && n + (addr & 7) <= 8);
@@ -570,6 +618,14 @@ impl SharedMemory {
                 to += size;
                 n -= size
             }
+            while n >= 32 {
+                w.word(to).store(pattern, Relaxed);
+                w.word(to + 8).store(pattern, Relaxed);
+                w.word(to + 16).store(pattern, Relaxed);
+                w.word(to + 24).store(pattern, Relaxed);
+                to += 32;
+                n -= 32;
+            }
             while n >= 8 {
                 w.word(to).store(pattern, Relaxed);
                 to += 8;
@@ -595,10 +651,17 @@ impl SharedMemory {
             if to > from && to - from < n {
                 // The ranges overlap and the bytes move up: from the end
                 // down, the destination at a word after the first piece.
-                while n != 0 {
-                    let size = (1 + ((to + n - 1) & 7)).min(n);
-                    n -= size;
-                    w.put(to + n, size, w.bits(from + n, size));
+                let tail = ((to + n) & 7).min(n);
+                if tail != 0 {
+                    n -= tail;
+                    w.put(to + n, tail, w.bits(from + n, tail));
+                }
+                while n >= 8 {
+                    n -= 8;
+                    w.word(to + n).store(w.bits(from + n, 8), Relaxed);
+                }
+                if n != 0 {
+                    w.put(to, n, w.bits(from, n));
                 }
                 return Ok(());
             }
@@ -609,36 +672,21 @@ impl SharedMemory {
                 from += size;
                 n -= size;
             }
-            // Keep Rust's uniform atomic width. For equally aligned ranges
-            // the interior needs neither masks nor read/modify/write loops.
-            if from & 7 == 0 {
-                while n >= 16 {
-                    let (x, y) = (w.word(from).load(Relaxed), w.word(from + 8).load(Relaxed));
-                    w.word(to).store(x, Relaxed);
-                    w.word(to + 8).store(y, Relaxed);
-                    to += 16;
-                    from += 16;
-                    n -= 16;
+            if n >= 8 {
+                let words = n & !7;
+                match from & 7 {
+                    0 => w.copy_words::<0>(to, from, words),
+                    1 => w.copy_words::<1>(to, from, words),
+                    2 => w.copy_words::<2>(to, from, words),
+                    3 => w.copy_words::<3>(to, from, words),
+                    4 => w.copy_words::<4>(to, from, words),
+                    5 => w.copy_words::<5>(to, from, words),
+                    6 => w.copy_words::<6>(to, from, words),
+                    _ => w.copy_words::<7>(to, from, words),
                 }
-                while n >= 8 {
-                    w.word(to).store(w.word(from).load(Relaxed), Relaxed);
-                    to += 8;
-                    from += 8;
-                    n -= 8;
-                }
-            } else if n >= 8 {
-                // The upper word supplies the next iteration's lower part.
-                let shift = (from & 7) * 8;
-                let mut low = w.word(from).load(Relaxed);
-                while n >= 8 {
-                    let high = w.word(from + 7).load(Relaxed);
-                    w.word(to)
-                        .store((low >> shift) | (high << (64 - shift)), Relaxed);
-                    low = high;
-                    to += 8;
-                    from += 8;
-                    n -= 8;
-                }
+                to += words;
+                from += words;
+                n -= words;
             }
             if n != 0 {
                 w.put(to, n, w.bits(from, n))

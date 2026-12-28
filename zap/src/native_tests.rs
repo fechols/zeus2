@@ -562,11 +562,11 @@ fn grow_relocates_table_and_preserves_structural_calls() -> Result<()> {
 #[test]
 fn bulk_alignment_overlap_and_sentinels() -> Result<()> {
     let memory = SharedMemory::new(1, 1)?;
-    let original = std::array::from_fn::<_, 192, _>(|n| n as u8);
-    let mut actual = [0; 192];
-    for from in 0..16 {
-        for to in 0..16 {
-            for n in [0, 1, 7, 8, 9, 15, 24, 31, 32, 33, 87, 128] {
+    let original = std::array::from_fn::<_, 288, _>(|n| n as u8);
+    let mut actual = [0; 288];
+    for from in (0..16).chain(144..152) {
+        for to in (0..16).chain(144..152) {
+            for n in [0, 1, 7, 8, 9, 15, 16, 17, 24, 31, 32, 33, 63, 64, 65, 87, 128] {
                 memory.write(0, &original)?;
                 let mut expected = original;
                 memory.copy(to, from, n)?;
@@ -580,8 +580,122 @@ fn bulk_alignment_overlap_and_sentinels() -> Result<()> {
             }
         }
     }
+    memory.write(0, &original)?;
+    for n in 64..72 {
+        memory.copy(65536 - n, 7, n)?;
+        memory.copy(144, 65536 - n, n)?;
+        memory.read(144, &mut actual[..n])?;
+        assert_eq!(actual[..n], original[7..7 + n]);
+    }
     assert!(memory.copy(0, 65535, 2).is_err());
-    memory.read(0, &mut actual)?;
+    assert!(memory.copy(0, 65536 - 64, 65).is_err());
+    memory.read(0, &mut actual[..65])?;
+    assert_eq!(actual[..65], original[..65]);
+    memory.read(65536 - 64, &mut actual[..64])?;
+    assert!(memory.copy(65536 - 64, 0, 65).is_err());
+    assert!(memory.fill(65536 - 64, 0, 65).is_err());
+    let mut tail = [0; 64];
+    memory.read(65536 - 64, &mut tail)?;
+    assert_eq!(tail, actual[..64]);
+    Ok(())
+}
+
+#[test]
+fn register_operands_and_shifted_addresses() -> Result<()> {
+    // Five live integers across a call, including a byte store from the
+    // fifth. Exercise both guarded and explicit addresses and a scaled
+    // displacement above 4095. A failed store must leave the tail intact.
+    let wasm = wat::parse_str(
+        r#"(module (memory 1 1)
+            (func $clobber (param i32) (result i32)
+                local.get 0 i32.const 3 i32.mul)
+            (func (export "run") (param i32 i32 i32 i32 i32) (result i32)
+                loop
+                    local.get 0 local.get 1 i32.const 34 i32.shl i32.add
+                    local.get 2 local.get 3 i32.const 3 i32.shl i32.sub
+                    i32.store offset=8200
+                    local.get 0 local.get 4 i32.store8
+                    local.get 0 local.get 1 i32.const 2 i32.shl i32.add
+                    i32.load offset=8200 call $clobber
+                    local.get 0 i32.load8_u i32.xor
+                    local.get 2 local.get 3 i32.xor i32.add
+                    return
+                end unreachable)
+            (func (export "bits") (param i64) (result i64)
+                loop
+                    local.get 0 i64.const 0xff000000000000ff i64.and
+                    local.get 0 i64.const 0x00000000ffff0000 i64.or i64.xor
+                    i64.const 0xabc000 i64.sub
+                    return
+                end unreachable)
+            (func (export "store") (param i32)
+                local.get 0 i32.const 0xfe i32.store8
+                local.get 0 i32.const 0xabcd i32.store16 offset=1
+                local.get 0 i64.const -17 i64.store offset=3
+                local.get 0 i64.const 0x80000000 i64.store offset=11))"#,
+    )?;
+    for engine in engines() {
+        let mut i = instantiate(&engine, &wasm);
+        for x in [0u32, 1, 0xfedcba98, u32::MAX] {
+            let got = i.call::<_, u32>("run", (7u32, 5u32, x, 123u32, 0x1234u32))?;
+            assert_eq!(
+                got,
+                (x.wrapping_sub(123 * 8).wrapping_mul(3) ^ 0x34).wrapping_add(x ^ 123)
+            );
+            let y = x as u64 * 0x100000001;
+            let want = (y & 0xff000000000000ff) ^ (y | 0xffff0000);
+            assert_eq!(i.call::<_, u64>("bits", y)?, want.wrapping_sub(0xabc000));
+        }
+        i.call::<_, ()>("store", 65517u32)?;
+        let mut tail = [0; 19];
+        i.memory().read(65517, &mut tail)?;
+        assert_eq!(&tail[..3], &[0xfe, 0xcd, 0xab]);
+        assert_eq!(&tail[3..11], &(-17i64).to_le_bytes());
+        assert_eq!(&tail[11..], &0x80000000u64.to_le_bytes());
+        assert!(
+            i.call::<_, ()>("run", (65535u32 - 8200, 0u32, 1u32, 2u32, 3u32))
+                .is_err()
+        );
+        let mut after = [0; 19];
+        i.memory().read(65517, &mut after)?;
+        assert_eq!(after, tail);
+    }
+    Ok(())
+}
+
+#[test]
+fn ten_vector_locals_across_a_call() -> Result<()> {
+    // Windows has to save the high XMM registers in the callee. Linux
+    // x64 has to spill the same registers in the caller. Make the callee
+    // use all of them, with different values from the caller.
+    let mut wat = String::from("(module");
+    for (name, base) in [("inner", 100), ("outer", 1)] {
+        wat.push_str(&format!("(func ${name} (export \"{name}\") (result i32)"));
+        wat.push_str(&"(local v128)".repeat(10));
+        wat.push_str(" loop ");
+        for i in 0..10 {
+            wat.push_str(&format!(
+                "local.get {i} i32.const {} i32x4.splat i32x4.add local.set {i} ", base + i
+            ));
+        }
+        if name == "outer" {
+            wat.push_str("call $inner drop ");
+        }
+        wat.push_str("local.get 0 ");
+        for i in 1..10 {
+            wat.push_str(&format!("local.get {i} i32x4.add "));
+        }
+        wat.push_str("i32x4.extract_lane 3 return end unreachable)");
+    }
+    wat.push(')');
+    let wasm = wat::parse_str(wat)?;
+    for engine in engines() {
+        let mut i = instantiate(&engine, &wasm);
+        assert_eq!(i.call::<_, u32>("inner", ())?, 1045);
+        for _ in 0..3 {
+            assert_eq!(i.call::<_, u32>("outer", ())?, 55);
+        }
+    }
     Ok(())
 }
 

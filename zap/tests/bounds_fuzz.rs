@@ -87,8 +87,8 @@ const LOADS: &[Op] = &[
         fold(wide(&b[..4]), wide(&b[4..]))
     }, false),
     Op::Load("(v128.load32x2_u MEM (local.get $a)) FOLD", 8, |b| fold(le(&b[..4]), le(&b[4..])), false),
-    Op::Load("(v128.load32_zero MEM (local.get $a)) FOLD", 4, |b| le(b), false),
-    Op::Load("(v128.load64_zero MEM (local.get $a)) FOLD", 8, |b| le(b), false),
+    Op::Load("(v128.load32_zero MEM (local.get $a)) FOLD", 4, le, false),
+    Op::Load("(v128.load64_zero MEM (local.get $a)) FOLD", 8, le, false),
     Op::Load("(v128.load8_splat MEM (local.get $a)) FOLD", 1, |b| fold(b[0] as u64 * 0x0101_0101_0101_0101, b[0] as u64 * 0x0101_0101_0101_0101), false),
     Op::Load("(v128.load64_splat MEM (local.get $a)) FOLD", 8, |b| fold(le(b), le(b)), false),
     Op::Load("(v128.load8_lane MEM 5 (local.get $a) (v128.const i64x2 0 0)) FOLD", 1, |b| (b[0] as u64) << 40, false),
@@ -157,7 +157,7 @@ fn address(rng: &mut Rng, len: u64, off: u64) -> u64 {
         0 => rng.below(len.max(1)),
         1 | 2 => near(rng, len),
         // Where this function's offset brings it to the end.
-        3 | 4 | 5 => near(rng, len.wrapping_sub(off)),
+        3..=5 => near(rng, len.wrapping_sub(off)),
         6 => near(rng, 0),
         7 => near(rng, 1 << 32),
         8 => near(rng, (1u64 << 32).wrapping_sub(off)),
@@ -230,14 +230,14 @@ fn module(rng: &mut Rng, way: Way) -> Module {
 
 /// What the model says a call does: the result, or a trap. The model's
 /// memory is changed as the call changes the program's.
-fn model(memory: &mut Vec<u8>, (op, off, constant): (Op, u64, u64), a: u64, x: u64) -> Option<u64> {
+fn model(memory: &mut [u8], (op, off, constant): (Op, u64, u64), a: u64, x: u64) -> Option<u64> {
     let len = (memory.len() as i64 + WRONG.with(|w| w.get())) as u128;
     // An access of `n` bytes at `a + off`, where it is inside.
     let at = |n: u64| {
         let start = a as u128 + off as u128;
         (start + n as u128 <= len).then_some(start as usize)
     };
-    let aligned = |n: u64, atomic: bool| !atomic || (a as u128 + off as u128) % n as u128 == 0;
+    let aligned = |n: u64, atomic: bool| !atomic || (a as u128 + off as u128).is_multiple_of(n as u128);
     match op {
         Op::Load(_, n, value, atomic) => {
             let at = at(n).filter(|_| aligned(n, atomic))?;
@@ -377,7 +377,7 @@ thread_local! {
 #[test]
 fn random_accesses_at_every_edge_trap_or_stay_inside() {
     let cases = std::env::var("ZAP_FUZZ_CASES").ok().and_then(|v| v.parse().ok()).unwrap_or(40);
-    let seed = std::env::var("ZAP_FUZZ_SEED").ok().and_then(|v| v.parse().ok()).unwrap_or(0x5eed_0f_2e05);
+    let seed = std::env::var("ZAP_FUZZ_SEED").ok().and_then(|v| v.parse().ok()).unwrap_or(0x005e_ed0f_2e05);
     for way in ways() {
         let (inside, trapped) = run(way, seed, cases);
         println!("{:42} {inside:7} inside, {trapped:7} trapped", way.name);

@@ -154,8 +154,7 @@ impl Translator<'_> {
         self.settle(true)
     }
     /// Writes every waiting value to its slot. With `through`, the last
-    /// goes by way of the result register, where the branch that often
-    /// follows looks for its condition; a call does not look there.
+    /// goes by way of the result register for an immediate use.
     fn settle(&mut self, through: bool) {
         // A pending vector result lives in the copy scratch register.
         // Spill it before copying any deferred local reads.
@@ -465,9 +464,17 @@ impl Translator<'_> {
         let start = body.range().start;
         let arm = self.c.target == Target::Aarch64Linux;
         let mut gprs = [u32::MAX; 8];
-        let registers = &mut gprs[..if arm { 8 } else { 4 }];
         let win = self.c.target == Target::X64Windows;
-        let mut vectors = [u32::MAX; 12];
+        let registers = &mut gprs[..if arm {
+            8
+        } else if win {
+            5
+        } else {
+            4
+        }];
+        let mut vectors = [u32::MAX; 14];
+        // On x64 reserve xmm2..5 for pending operands and scratch.
+        let volatile = if arm { 0..12 } else { 4..14 };
         // The float locals for registers that a call keeps: d8..d15 on
         // AArch64, and on Windows xmm6..xmm15, which also take a v128.
         let mut floats = [u32::MAX; 10];
@@ -491,25 +498,15 @@ impl Translator<'_> {
                     }
                 }
             }
-            for i in 0..locals.min(256) {
-                if !matches!(
+            let integer = |i| {
+                matches!(
                     v.get_local_type(i),
                     Some(wasmparser::ValType::I32 | wasmparser::ValType::I64)
-                ) {
-                    continue;
-                }
-                let mut candidate = i;
-                if heat[i as usize] < least {
-                    continue;
-                }
-                for reg in registers.iter_mut() {
-                    if *reg == u32::MAX {
-                        *reg = candidate;
-                        break;
-                    }
-                    if heat[candidate as usize] > heat[*reg as usize] {
-                        std::mem::swap(&mut candidate, reg)
-                    }
+                )
+            };
+            for i in 0..locals.min(256) {
+                if heat[i as usize] >= least && integer(i) {
+                    prefer(registers, i, &heat);
                 }
             }
             if kept != 0 {
@@ -526,16 +523,7 @@ impl Translator<'_> {
                     {
                         continue;
                     }
-                    let mut candidate = i;
-                    for reg in floats.iter_mut().take(kept) {
-                        if *reg == u32::MAX {
-                            *reg = candidate;
-                            break;
-                        }
-                        if heat[candidate as usize] > heat[*reg as usize] {
-                            std::mem::swap(&mut candidate, reg)
-                        }
-                    }
+                    prefer(&mut floats[..kept], i, &heat);
                 }
             }
             // The registers that a call does not keep, for vectors and
@@ -554,23 +542,28 @@ impl Translator<'_> {
                         )
                     )
             };
-            // (The count is another pass over the function: about a
-            // twentieth more compile time for AArch64 on a PC, and none
-            // that shows on a Pi 5.)
-            if !win && looped && (0..locals.min(256)).any(wanted) {
+            // In small loops under register pressure, prioritize the
+            // innermost uses. In large functions keep the cheap estimate:
+            // moving a frequently used base out of a register can expand
+            // every memory access in an unrolled section.
+            let pressure = data.len() <= 1024
+                && locals as usize > registers.len()
+                && registers.last().is_some_and(|&i| i != u32::MAX);
+            let want_vectors = !win && looped && (0..locals.min(256)).any(wanted);
+            if looped && (pressure || want_vectors) {
                 let (uses, calls) = weigh(&body)?;
-                for i in (0..locals.min(256)).filter(|&i| wanted(i)) {
-                    if uses[i as usize] <= 2 * calls {
-                        continue;
-                    }
-                    let mut candidate = i;
-                    for reg in vectors.iter_mut().take(if arm { 12 } else { 4 }) {
-                        if *reg == u32::MAX {
-                            *reg = candidate;
-                            break;
+                if pressure {
+                    registers.fill(u32::MAX);
+                    for i in 0..locals.min(256) {
+                        if uses[i as usize] != 0 && integer(i) {
+                            prefer(registers, i, &uses);
                         }
-                        if uses[candidate as usize] > uses[*reg as usize] {
-                            std::mem::swap(&mut candidate, reg)
+                    }
+                }
+                if want_vectors {
+                    for i in 0..locals.min(256) {
+                        if uses[i as usize] > 2 * calls && wanted(i) {
+                            prefer(&mut vectors[volatile.clone()], i, &uses);
                         }
                     }
                 }
@@ -584,12 +577,8 @@ impl Translator<'_> {
         for (r, &i) in registers.iter().enumerate().take(self.c.cached) {
             locations[i as usize] = r as u8;
         }
-        for (r, &i) in vectors
-            .iter()
-            .enumerate()
-            .take_while(|&(_, &i)| i != u32::MAX)
-        {
-            locations[i as usize] = 8 + Code::vector_register(r);
+        for r in volatile.clone().take_while(|&r| vectors[r] != u32::MAX) {
+            locations[vectors[r] as usize] = 8 + self.c.vector_register(r);
         }
         // (The first of the registers that a call keeps.)
         let first_kept = if arm { 8 } else { 6 };
@@ -638,7 +627,7 @@ impl Translator<'_> {
         if locals > params {
             // (A call to the runtime costs more than sixteen stores.)
             if locals - params <= 16 {
-                self.c.clear_locals(params, locals)
+                self.c.clear_locals(params, locals, &locations)
             } else {
                 self.c.helper(ZERO, params, (locals - params) as u64, None)
             }
@@ -656,13 +645,19 @@ impl Translator<'_> {
             }
         }
         self.c.vectors = vectors;
-        self.c.spill(false);
-        // (From the frame, where a parameter is and anything else is zero.)
+        for r in volatile.take_while(|&r| vectors[r] != u32::MAX) {
+            let i = vectors[r];
+            let src = if i < params { Arg::Slot(i) } else { Arg::Imm(0) };
+            self.c.vload(self.c.vector_register(r), src)
+        }
         for (r, &i) in floats.iter().enumerate().take(self.c.floats) {
-            if self.vector_locals[i as usize] {
-                self.c.vload(first_kept + r as u8, Arg::Slot(i))
+            let rd = first_kept + r as u8;
+            if i >= params {
+                self.c.vload(rd, Arg::Imm(0))
+            } else if self.vector_locals[i as usize] {
+                self.c.vload(rd, Arg::Slot(i))
             } else {
-                self.c.fload(first_kept + r as u8, Arg::Slot(i))
+                self.c.fload(rd, Arg::Slot(i))
             }
         }
         let mut skipped = 0u32;
@@ -890,6 +885,7 @@ impl Translator<'_> {
                         _ => match src {
                             // (A float goes from its register as it is.)
                             Arg::Fp(r) => self.c.fstore(r, local_index),
+                            Arg::Reg(r) => self.c.save(r, local_index),
                             _ => {
                                 self.c.load(0, src);
                                 self.c.store(local_index)
@@ -898,6 +894,9 @@ impl Translator<'_> {
                     }
                     if code == 0x22 {
                         match (src, dst) {
+                            // The register also holds the tee result. If it
+                            // names a local, the alias check above protects it.
+                            (Arg::Reg(_), Arg::Slot(_)) => self.pending.push((before - 1, src)),
                             // A float written to the frame from a register
                             // that it can wait in is used from there.
                             (Arg::Fp(r), Arg::Slot(_)) if !arm && !vector && (2..6).contains(&r) => {
@@ -1107,29 +1106,37 @@ impl Translator<'_> {
             if matches!(code,0x6a..=0x6c|0x71..=0x78|0x7c..=0x7e|0x83..=0x8a) {
                 let b = self.operand(before - 1, false);
                 let a = self.operand(before - 2, true);
-                // The next two instructions consume this shifted register.
-                // Both still pass through the validator before any code runs.
-                if arm
-                    && matches!(code,0x74..=0x76|0x86..=0x88)
+                // Fold a constant shift into the next ALU instruction.
+                // The validator still sees each original operation.
+                if matches!(code, 0x74..=0x76 | 0x86..=0x88)
                     && matches!(a, Arg::Reg(_))
                     && let Arg::Imm(n) = b
-                    && let [0x20, i, op, ..] = next
-                    && *i < 128
-                    && (if code < 0x80 {
-                        matches!(op, 0x71..=0x73)
-                    } else {
-                        matches!(op, 0x83..=0x85)
-                    })
                 {
+                    let wide = code >= 0x80;
+                    let add = if wide { 0x7c } else { 0x6a };
                     let kind = match code {
                         0x74 | 0x86 => 0,
                         0x75 | 0x87 => 2,
                         _ => 1,
                     };
-                    let amount = n as u32 & if code < 0x80 { 31 } else { 63 };
-                    shifted = Some((kind << 22) | (amount << 10));
-                    self.pending.push((after - 1, a));
-                    continue;
+                    let amount = n as u32 & if wide { 63 } else { 31 };
+                    let logical = |op: u8| (add + 7..=add + 9).contains(&op);
+                    let swap = arm
+                        && matches!(next, [0x20, i, op, ..] if *i < 128 && (*op == add || logical(*op)));
+                    let combine = if arm {
+                        next.first()
+                            .is_some_and(|&op| op == add || op == add + 1 || logical(op))
+                    } else {
+                        next.first() == Some(&add)
+                            && kind == 0
+                            && amount <= 3
+                            && matches!(self.pending.last(), Some((i, Arg::Reg(_))) if *i + 1 == after - 1)
+                    };
+                    if swap || combine {
+                        shifted = Some((kind, amount, swap));
+                        self.pending.push((after - 1, a));
+                        continue;
+                    }
                 }
                 if let (Arg::Imm(x), Arg::Imm(y)) = (a, b)
                     && let Some(val) = fold(code, x, y)
@@ -1143,11 +1150,21 @@ impl Translator<'_> {
                         self.destination(assigned)
                     };
                     if arm {
-                        if let Some(bits) = shifted.take() {
-                            self.c.arm_alu(code, b, a, bits, dst)
+                        if let Some((kind, amount, swap)) = shifted.take() {
+                            let (lhs, rhs) = if swap { (b, a) } else { (a, b) };
+                            self.c.arm_alu(code, lhs, rhs, (kind << 22) | (amount << 10), dst)
                         } else {
                             self.c.arm_alu(code, a, b, 0, dst)
                         }
+                        if let Some(r) = dst {
+                            self.pending.push((after - 1, Arg::Reg(r)));
+                            continue;
+                        }
+                    } else if let Some((_, scale, _)) = shifted.take() {
+                        let (Arg::Reg(base), Arg::Reg(index)) = (a, b) else {
+                            unreachable!()
+                        };
+                        self.c.lea(code == 0x7c, base, index, scale as u8, dst);
                         if let Some(r) = dst {
                             self.pending.push((after - 1, Arg::Reg(r)));
                             continue;
@@ -1309,7 +1326,11 @@ impl Translator<'_> {
                         }
                         self.simd_result(after - 1, assignment, 0, next);
                     } else {
-                        let dst = self.vector_target(assignment, float_assigned, [Arg::Imm(0); 2]);
+                        let dst = if !arm && self.c.cpu.avx && id != 0x24 && matches!(a, Arg::Fp(_)) {
+                            self.float_destination(assignment, float_assigned)
+                        } else {
+                            self.vector_target(assignment, float_assigned, [Arg::Imm(0); 2])
+                        };
                         self.c.vector_op(id, a, b, dst);
                         self.simd_result(after - 1, assignment, dst, next);
                     }
@@ -1369,7 +1390,20 @@ impl Translator<'_> {
                 self.c.spoil(self.c.cpu.spoil);
                 continue;
             }
-            self.settle(!matches!(op, Call { .. } | End | Br { .. } | Return));
+            // A condition dies at its branch. Only the other operands need
+            // frame slots at the control-flow boundary.
+            let condition = if !fused && matches!(op, BrIf { .. } | BrTable { .. } | If { .. }) {
+                Some(self.operand(before - 1, false))
+            } else {
+                None
+            };
+            self.settle(
+                condition.is_none()
+                    && !matches!(
+                        op,
+                        Call { .. } | End | Br { .. } | Return | MemoryCopy { .. } | MemoryFill { .. }
+                    ),
+            );
             match op {
                 Nop => {}
                 Unreachable => self.c.ret(TRAP),
@@ -1412,7 +1446,7 @@ impl Translator<'_> {
                         If { .. } => {
                             let skip = self.c.label();
                             block.otherwise = Some(skip);
-                            self.c.load(0, Arg::Slot(before - 1));
+                            self.c.load(0, condition.unwrap());
                             self.c.test(false, skip)
                         }
                         TryTable { try_table } => {
@@ -1484,7 +1518,7 @@ impl Translator<'_> {
                     if take(&mut fused) {
                         continue;
                     }
-                    self.c.load(0, Arg::Slot(before - 1));
+                    self.c.load(0, condition.unwrap());
                     let b = self.block(relative_depth);
                     if b.args == 0 || b.base + b.args == after {
                         self.c.test(true, b.target)
@@ -1496,7 +1530,7 @@ impl Translator<'_> {
                     }
                 }
                 BrTable { targets } => {
-                    self.c.load(0, Arg::Slot(before - 1));
+                    self.c.load(0, condition.unwrap());
                     let mut copies = Vec::new();
                     // More than a few targets go through a table of them:
                     // one jump, however many there are.
@@ -1635,6 +1669,20 @@ impl Translator<'_> {
         self.reader = ops.into_allocations();
         self.validation = v.into_allocations();
         self.c.finish(peak)
+    }
+}
+
+// Keep the most frequently used locals in descending priority order.
+// Equal scores keep the earlier local first.
+fn prefer<T: Ord>(regs: &mut [u32], mut candidate: u32, scores: &[T; 256]) {
+    for reg in regs {
+        if *reg == u32::MAX {
+            *reg = candidate;
+            break;
+        }
+        if scores[candidate as usize] > scores[*reg as usize] {
+            std::mem::swap(&mut candidate, reg)
+        }
     }
 }
 

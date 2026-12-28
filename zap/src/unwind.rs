@@ -1,23 +1,24 @@
 //! Windows x64 unwind records for Code::begin. Each function pushes
-//! zero, one or two pairs from r12..r15, then rbx, rbp and rsi, and takes
+//! zero, one or two pairs from r12..r15, then rbx, rbp, rsi and optionally rdi. It takes
 //! 48 bytes for shadow space and the caller's module offset. One that
 //! keeps float locals in xmm6 and up takes 16 more for each, and saves
-//! them above the first 48.
+//! them above the first 48. Saving rdi adds eight bytes of padding.
 const STRIDE: usize = 64;
 /// A function saves at most xmm6..xmm15.
 const XMMS: usize = 10;
-pub const SIZE: usize = 3 * (XMMS + 1) * STRIDE;
+pub const SIZE: usize = 4 * (XMMS + 1) * STRIDE;
 
-/// One record for each count of pairs and of XMM registers, in that order.
+/// One record per integer save layout and XMM count. Layout 3 adds rdi.
 pub fn templates() -> [u8; SIZE] {
     let mut bytes = [0; SIZE];
     for (n, info) in bytes.chunks_mut(STRIDE).enumerate() {
         let (pairs, xmms) = (n / (XMMS + 1), (n % (XMMS + 1)) as u8);
-        let pushes = 2 * pairs as u8;
+        let pushes = 2 * pairs.min(2) as u8;
+        let rdi = u8::from(pairs == 3);
         // Where the push of rsi ends, then `sub rsp` (four bytes, or seven
         // with a 32-bit size), then each nine-byte movaps.
         let pushed = 2 * pushes + 3;
-        let taken = pushed + if xmms == 0 { 4 } else { 7 };
+        let taken = pushed + rdi + if xmms == 0 { 4 } else { 7 };
         // The instructions in reverse order, each by the offset it ends at.
         let mut codes = Vec::new();
         for i in (0..xmms).rev() {
@@ -25,10 +26,13 @@ pub fn templates() -> [u8; SIZE] {
             codes.extend([taken + 9 * (i + 1), 0x08 | (6 + i) << 4, 3 + i, 0])
         }
         if xmms == 0 {
-            codes.extend([taken, 0x52])
+            codes.extend([taken, 0x52 + (rdi << 4)])
         } else {
             // UWOP_ALLOC_LARGE, and the size in units of 8.
-            codes.extend([taken, 0x01, 6 + 2 * xmms, 0])
+            codes.extend([taken, 0x01, 6 + rdi + 2 * xmms, 0])
+        }
+        if rdi != 0 {
+            codes.extend([pushed + 1, 0x70])
         }
         codes.extend([pushed, 0x60, pushed - 1, 0x50, pushed - 2, 0x30]);
         for r in (0..pushes).rev() {
@@ -69,27 +73,34 @@ mod windows {
                 } else {
                     0
                 };
-                let rest = &bytes[pairs * 4..];
-                let xmms = if rest.starts_with(&[0x53, 0x55, 0x56, 0x48, 0x83, 0xec, 48]) {
+                let rest = bytes[pairs * 4..]
+                    .strip_prefix(&[0x53, 0x55, 0x56])
+                    .ok_or_else(|| anyhow::anyhow!("unknown x64 prologue"))?;
+                let (rest, layout, frame) = if pairs == 2 && rest.starts_with(&[0x57]) {
+                    (&rest[1..], 3, 56)
+                } else {
+                    (rest, pairs, 48)
+                };
+                let xmms = if rest.starts_with(&[0x48, 0x83, 0xec, frame as u8]) {
                     0
                 } else {
-                    // sub rsp,48+16n with a 32-bit size: n registers saved.
                     let size = rest
-                        .strip_prefix(&[0x53, 0x55, 0x56, 0x48, 0x81, 0xec])
+                        .strip_prefix(&[0x48, 0x81, 0xec])
                         .and_then(|b| b.first_chunk::<4>())
                         .map_or(0, |b| u32::from_le_bytes(*b) as usize);
                     ensure!(
-                        (64..=48 + 16 * XMMS).contains(&size) && size.is_multiple_of(16),
+                        (frame + 16..=frame + 16 * XMMS).contains(&size)
+                            && (size - frame).is_multiple_of(16),
                         "unknown x64 prologue"
                     );
-                    (size - 48) / 16
+                    (size - frame) / 16
                 };
                 let mut e = Entry {
                     BeginAddress: start,
                     EndAddress: end,
                     ..Default::default()
                 };
-                e.Anonymous.UnwindInfoAddress = (base + (pairs * (XMMS + 1) + xmms) * STRIDE) as u32;
+                e.Anonymous.UnwindInfoAddress = (base + (layout * (XMMS + 1) + xmms) * STRIDE) as u32;
                 entries.push(e);
             }
             // SAFETY: the sorted table and the mapped templates stay at

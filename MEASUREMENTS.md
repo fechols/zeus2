@@ -341,7 +341,7 @@ The last two rows are within the scatter of the row above them (7.2 to 7.5 s, an
 - **Windows, 900 headless frames:** frame time at the median went from 6.1 to 6.3 ms to 5.4 to 5.8 ms.
 - **The picture:** identical with kept geometry. With the terrain lit on the GPU, 8.6% of the integration picture's pixels differ, nearly all by 1 to 5 levels of 255; the aircraft samples are identical.
 
-### What is still slow
+### Remaining costs after those changes
 
 - **Calls (`calls` 1.8 on the Pi, 1.6 to 1.7 on Windows).** Arguments and results travel through the frame. The call itself is one branch since the fourth round.
 - **Constants and frame slots in real code.** In Chopper 2 on the Pi, constants built in place are 14% of the time in generated code and frame slot traffic 17% (see the whole-frame profile above).
@@ -350,6 +350,61 @@ The last two rows are within the scatter of the row above them (7.2 to 7.5 s, an
 - **`vec` on x64 (1.7).** A float `select` on an integer condition goes through the integer registers, and a function with more than ten float locals keeps the rest in the frame.
 - **x64 has four registers for integer locals.** `aabb` and `sieve` keep loop counters and addresses in the frame.
 - **`interp` on x64** depends on where the indirect jump lands, as above.
+
+### Registers and bulk memory on Windows x64 and the Pi 5
+
+December 27, 2026. Compared with `812db01` on a Ryzen 9 5900XT running Windows x86-64-v3 and a Raspberry Pi 5 running AArch64 Linux. The game and the kernel suite carry equal weight. A runtime improvement could cost at most 5% in compilation time.
+
+**The geometric mean of the 13 kernel times fell 15.9% on Windows and 8.0% on the Pi.** Compiling Chopper 2 with `--interruptible` stayed inside the budget on both machines. The compiler generated 8.9% less code on Windows and 6.8% less on the Pi.
+
+| Chopper 2 compilation | Before | After | Change |
+| --- | ---: | ---: | ---: |
+| Windows, main module, 16 workers | 34.0 ms | 33.7 ms | −0.9% |
+| Pi 5, physics module, 4 workers | 127.7 ms | 127.8 ms | +0.1% |
+| Windows native code | 18,017,953 B | 16,418,062 B | −8.9% |
+| Pi 5 native code | 13,228,592 B | 12,330,908 B | −6.8% |
+
+The [runner](zap/examples/bench.rs) takes the best of five compilations or calls. The table above uses the median of 11 interleaved pairs of processes. The kernel times below are medians of five pairs on Windows and three on the Pi, in milliseconds. Both versions used the same Wasm and matched the native checksums. The native reference uses x86-64-v2 for 128-bit vectors on Windows and Cortex-A76 on the Pi.
+
+| Kernel | Windows before | Windows after | Pi before | Pi after |
+| --- | ---: | ---: | ---: | ---: |
+| mix | 33.29 | 30.92 | 63.31 | 63.30 |
+| sieve | 120.55 | 116.05 | 444.62 | 434.13 |
+| sort | 36.20 | 28.64 | 82.04 | 73.28 |
+| hash | 67.15 | 54.57 | 152.57 | 138.77 |
+| crc | 47.02 | 44.09 | 92.25 | 82.02 |
+| matmul | 125.52 | 109.37 | 198.80 | 198.72 |
+| nbody | 74.37 | 68.28 | 241.99 | 243.54 |
+| saxpy | 75.11 | 69.53 | 233.69 | 194.49 |
+| vec | 256.50 | 254.75 | 693.67 | 693.91 |
+| aabb | 142.49 | 121.52 | 341.96 | 334.40 |
+| interp | 245.76 | 90.30 | 205.65 | 178.66 |
+| calls | 68.35 | 65.15 | 128.72 | 125.75 |
+| blocks | 147.76 | 130.67 | 301.27 | 209.11 |
+| Geometric mean | 90.96 | 76.47 | 197.40 | 181.69 |
+
+Windows now uses RDI for a fifth integer local and records its save in the unwind table. Both x64 targets keep XMM2 through XMM5 available for expressions and use XMM6 through XMM15 for locals. Loads, stores, comparisons and several AVX operations can name the chosen register directly. Integer registers can be zeroed with a short XOR where the flags are dead. The large gain in `interp` depends on code layout. Excluding it, the other twelve kernels took 9.9% less time on Windows and 7.5% less on the Pi.
+
+On AArch64, shifted operands, larger scaled load offsets and zero-test branches save instructions. Store probes still check the final byte where needed. Weighting integer uses by loop depth helped small functions. Applying it to large ones displaced a base address used throughout the unrolled part of `aabb`. That version took 414 ms on the Pi. The compiler now limits that decision to bodies of at most 1,024 bytes.
+
+The copy and fill helpers process four aligned atomic words at a time. For unequal alignments, a forward copy selects a constant shift once and reuses the high source word. The Pi emits `EXTR` for the join. In `blocks`, just 187,334 of 1,500,000 copies have equal alignment. Both addresses are offsets into one array, so changing its base alignment cannot change that fraction. The remaining cost is substantial at 3.7 times native on Windows and 4.5 times on the Pi.
+
+#### Chopper 2
+
+The game ran headless for 900 fixed steps at 60 Hz per process. The Windows player used the `checks` profile and the Pi player used the distribution build without UPX. Each pair ran the same cartridge, alternating which build went first. Frame time is the median of the reported per-run medians. On the Pi, the CPU measurement covers the rank 1 render thread including startup, sampled from Linux thread counters. The physics cartridge ran separately to completion. Its three numbers are medians of the three Rapier scene means over five pairs.
+
+| Measurement | Before | After |
+| --- | ---: | ---: |
+| Windows frame time, five pairs | 4.783 ms | 4.671 ms |
+| Windows physics | 11 / 14 / 28 µs | 10 / 11 / 25 µs |
+| Pi 5 frame time, seven pairs | 3.789 ms | 4.079 ms |
+| Pi 5 render thread CPU time, seven pairs | 5.21 s | 5.10 s |
+| Pi 5 elapsed play time, seven pairs | 15.479 s | 15.970 s |
+| Pi 5 physics | 21 / 21 / 46 µs | 21 / 21 / 43 µs |
+
+**Pi 5 frame time regressed by 7.7% in this sample**, even though render thread CPU time fell 2.1%. The optimized player had a higher median frame time in five of seven pairs. Per-run medians ranged from 3.31 to 5.16 ms before and 3.49 to 4.64 ms after. The game changed rendering detail during play and the number of frames presented varied. The experiment does not isolate a cause for the frame time change.
+
+The 61-frame, single-rank integration test used up and right for the first 30 frames. Aircraft samples and the reported output hash matched on Windows and the Pi. Windows images matched exactly. Five of six Pi images were identical. One optimized run differed at 10,354 of 2,073,600 pixels, and an extra baseline run differed at 66,861 pixels. The Pi's final image varied even with the same compiler. The 240-frame stress test matched both the output and image hashes on each machine.
 
 ## Async GPU and Web Audio preparation
 

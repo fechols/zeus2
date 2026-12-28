@@ -127,6 +127,17 @@ unsafe extern "C" fn builtin<const ID: u32>(vm: *mut Vm, p: *mut u128, imm: u64)
         }
         let st = unsafe { &mut *vm.state };
         let m = &st.module.0.meta;
+        // Keep the two memory loops out of the table/segment dispatcher.
+        // Both have exactly three i32 operands and no result slots.
+        if ID == BULK + 10 || ID == BULK + 11 {
+            let [to, value, n] = unsafe { *p.cast::<[u128; 3]>() }.map(|v| v as u32 as usize);
+            if ID == BULK + 10 {
+                st.memory.copy(to, value, n)?;
+            } else {
+                st.memory.fill(to, value as u8, n)?;
+            }
+            return Ok(OK);
+        }
         match ID {
             ZERO => unsafe { p.write_bytes(0, imm as usize) },
             THROW => {
@@ -231,8 +242,6 @@ fn misc(id: u32, st: &mut State, s: &mut [u128; 3], imm: u64) -> Result<()> {
                 let r = range(b as u32 as usize, c as u32 as usize, data.len())?;
                 mem.write(x as u64, &data[r])?
             }
-            10 => mem.copy(x, y, n)?,
-            11 => mem.fill(x, y as u8, n)?,
             12 => {
                 let table = (imm >> 32) as usize;
                 let dst = &mut st.tables[table];

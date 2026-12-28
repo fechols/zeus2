@@ -1304,7 +1304,10 @@ fn a_stack_walk_passes_functions_that_save_float_registers() -> Result<()> {
         r#"(module
       (import "env" "walk" (func $walk))
       (func $inner (param f64 f32 i32) (result f64) (local f64 f32 f64 f64 v128)
+        (local i32 i32 i32 i32 f64 f64 f64)
         loop
+          local.get 8 local.set 9 local.get 10 local.set 11
+          local.get 12 local.set 12 local.get 13 local.set 13 local.get 14 local.set 14
           local.get 0 local.get 3 f64.add local.set 3
           local.get 1 local.get 4 f32.add local.set 4
           local.get 3 local.get 5 f64.mul local.get 0 f64.add local.set 5

@@ -97,13 +97,13 @@ impl Rom {
         if n > 0 {
             arena.map(at, n, self.0.data.as_ref().unwrap(), offset)?;
         }
-        if n < len {
-            if let Err(e) = arena.map(at + n, PAGE, self.0.tail.as_ref().unwrap(), 0) {
-                if n > 0 {
-                    arena.unmap(at, n)?;
-                }
-                return Err(e);
+        if n < len
+            && let Err(e) = arena.map(at + n, PAGE, self.0.tail.as_ref().unwrap(), 0)
+        {
+            if n > 0 {
+                arena.unmap(at, n)?;
             }
+            return Err(e);
         }
         Ok(())
     }
