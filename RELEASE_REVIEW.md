@@ -1,5 +1,21 @@
 # Zeus 2 release review
 
+## 0.2.1 release
+
+December 29, 2026. Prepared for the `v0.2.1` tag: one fix, for the fullscreen picture after the display changes on a Wayland desktop. The checks below ran on builds of `0407ee0`: Windows natively, Linux x64 and the Pi 5 cross-build from a clean clone under WSL (Ubuntu 22.04). The release commit after it changes documentation and one help text only.
+
+| Target | Packed player | Evidence |
+| --- | ---: | --- |
+| Windows x64 | 6,898,176 bytes | 258 tests passed, three ignored. The UPX, example, usability, packaged SDK language and player checks passed on an RTX 5080. |
+| Linux x64 | 6,522,188 bytes | 257 tests passed, three ignored. The UPX, example, usability, packaged SDK language and player checks and `cargo deny --locked check` passed under WSL with software Vulkan. |
+| Raspberry Pi 5 | 5,903,296 bytes | On the 2 GB board, with the player from the download: the player check passed with all examples, four-rank Turbo and the corruption and isolation checks. The display check passed on Wayland with `--require-shared`. |
+
+On Windows the live rebuild at the end of the usability check missed its 9 seconds while the WSL tests were using every core, and passed when run again by itself.
+
+The fix was tried on the Pi, on a 4K display under labwc. Spin ran with `--fullscreen`, which put the display at 1920x1080, and `wlr-randr` then set the output back to 3840x2160, as a monitor that is plugged in does. With the 0.2.1 player the output was at 1920x1080 again 0.3 seconds later and stayed there. With the 0.2.0 player it stayed at 3840x2160. Both gave the desktop its own mode back on leaving. No monitor was unplugged for this.
+
+The downloads were unpacked into a folder with spaces in its name on Windows and under WSL, and the checksums matched. On both, the SDK download's packer, found in `bin/PLATFORM` on `PATH`, created C, C++23 and Rust starters. They were built with the download's SDK, packed, validated and played for 20 headless frames by the released player with zero reported errors. Under WSL `cargo metadata --locked --offline` resolved in the extracted source archive. The source archive was made on Windows from a clone without line-ending conversion. The ARM64 packer of the download was started on the Pi and not used to build a game. The hands-on checks listed below remain open.
+
 ## 0.2.0 release
 
 December 28, 2026. Prepared for the `v0.2` tag: the SVG Vector Graphics Co-Processor, the Sprite Co-Processor and PixiJS's API for C++23 and Rust. The checks below ran on builds of `ec4e9d1`: Windows natively, Linux x64 and the Pi 5 cross-build from a clean clone under WSL (Ubuntu 22.04). The release commit after it changes documentation and one help text only.
