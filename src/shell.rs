@@ -1086,6 +1086,7 @@ pub fn run(cart: Option<PathBuf>, mut roots: Vec<PathBuf>, script: Option<String
     // The fingers on a touch screen: where each is, and whether it has moved.
     let mut fingers = Vec::<(u64, f32, f32, bool)>::new();
     let mut desktop = None::<crate::display::Desktop>;
+    let mut redisplay = false;
     // F11 goes back to whichever full screen the player last chose.
     let mut last_fullscreen = 2;
     // A measured or scripted run of one cartridge ends at a fault; a
@@ -1168,6 +1169,11 @@ pub fn run(cart: Option<PathBuf>, mut roots: Vec<PathBuf>, script: Option<String
                 Err(e) => format!("{} ({e:#})", strings[&settings.locale]["shotFailed"]),
             };
             if let Some(p) = &mut player { p.notify(message) } else { notice = Some((Instant::now(), message)) }
+        }
+        // A display plugged in or reset mid-game has a mode of its own: full
+        // screen asks for the console's again, unless it still has it.
+        if std::mem::take(&mut redisplay) && (c.mode >= 2 || bench.fullscreen) && crate::display::asked(&video) && !desktop.as_ref().is_some_and(|d| d.current()) {
+            applied = None
         }
         if applied != Some(c) {
             let window = ui.canvas.window_mut();
@@ -1329,6 +1335,7 @@ pub fn run(cart: Option<PathBuf>, mut roots: Vec<PathBuf>, script: Option<String
                     focused = false;
                 }
                 Event::Window { win_event: WindowEvent::FocusGained, .. } => focused = true,
+                Event::Display { .. } | Event::Window { win_event: WindowEvent::DisplayChanged(_), .. } => redisplay = true,
                 _ => {}
             }
         }

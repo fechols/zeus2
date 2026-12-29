@@ -84,6 +84,14 @@ pub struct Desktop {
     ours: Mode,
 }
 
+impl Desktop {
+    /// Whether the display still has the console's mode. Another monitor
+    /// plugged in mid-game comes up in a mode of its own.
+    pub fn current(&self) -> bool {
+        output().is_ok_and(|out| out.name == self.name && out.scale == 1. && out.modes.iter().any(|m| m.current && m.same(self.ours)))
+    }
+}
+
 impl Drop for Desktop {
     fn drop(&mut self) {
         // Somebody else may have changed the mode since: then it is theirs.
@@ -97,14 +105,20 @@ impl Drop for Desktop {
     }
 }
 
+/// Whether the compositor is asked for a mode, which it forgets when the
+/// display is replaced; one that SDL sets is SDL's to keep.
+/// (SDL may choose X11 on a Wayland desktop, where a mode is only emulated.)
+pub fn asked(video: &sdl3::VideoSubsystem) -> bool {
+    let driver = video.current_video_driver();
+    driver == "wayland" || driver == "x11" && std::env::var_os("WAYLAND_DISPLAY").is_some()
+}
+
 /// Switch the display to the console's mode. On Wayland a window cannot
 /// set a mode, so the compositor is asked (wlr-randr) and the answer says
 /// how to undo it; elsewhere SDL sets the mode and restores it itself.
 /// Where the display has no such mode the desktop's stays.
 pub fn enter(video: &sdl3::VideoSubsystem, window: &mut Window) -> Result<Option<Desktop>> {
-    // (SDL may choose X11 on a Wayland desktop, where a mode is only emulated.)
-    let driver = video.current_video_driver();
-    if driver == "wayland" || driver == "x11" && std::env::var_os("WAYLAND_DISPLAY").is_some() {
+    if asked(video) {
         let out = output()?;
         let mode = *out.modes.iter().find(|m| m.current).context("no current mode")?;
         if wide((mode.width, mode.height)) {
