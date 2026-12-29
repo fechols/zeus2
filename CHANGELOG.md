@@ -1,5 +1,13 @@
 # Changes
 
+## 0.2.1
+
+December 29, 2026. One fix for fullscreen on a Wayland desktop, as on Raspberry Pi OS. Cartridges and the SDK are as in 0.2.0.
+
+Downloads: a packed player for Windows x64, Linux x64 and Raspberry Pi 5, the SDK with `zeus-cart` for all three, and the player's source.
+
+- Fixed the fullscreen picture after the display changes on a Wayland desktop. Plugging in another monitor resets the desktop to that monitor's own mode, and the picture stayed at it, 4K or stretched. The player now asks for its mode again.
+
 ## 0.2.0
 
 December 28, 2026. Vector graphics and sprites: the SVG Vector Graphics Co-Processor, the Sprite Co-Processor and PixiJS's API for C++23 and Rust. Cartridges made for 0.1.0 play unchanged.
