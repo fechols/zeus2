@@ -1,5 +1,21 @@
 # Zeus 2 release review
 
+## 0.2.0 release
+
+December 28, 2026. Prepared for the `v0.2` tag: the SVG Vector Graphics Co-Processor, the Sprite Co-Processor and PixiJS's API for C++23 and Rust. The checks below ran on builds of `ec4e9d1`: Windows natively, Linux x64 and the Pi 5 cross-build from a clean clone under WSL (Ubuntu 22.04). The release commit after it changes documentation and one help text only.
+
+| Target | Packed player | Evidence |
+| --- | ---: | --- |
+| Windows x64 | 6,898,688 bytes | 258 tests passed, three ignored. The UPX, example, usability, packaged SDK language and player checks passed on an RTX 5080. |
+| Linux x64 | 6,521,836 bytes | 257 tests passed, three ignored. The UPX, example, usability, language and player checks and `cargo deny --locked check` passed under WSL with software Vulkan. |
+| Raspberry Pi 5 | 5,902,848 bytes | **Not run on the board.** The build was cross-compiled and packed, and UPX verified its round trip. See below. |
+
+**The Pi 5 player of this release has not run on a Pi.** A build of the same vector and sprite code, made earlier the same day from the branch before it was rebased, ran Drops and Sprites on the 2 GB board for the [measurements](MEASUREMENTS.md#sprite-co-processor-and-the-pixijs-layer). That build lacked `6f188ad`, the fix for writes of no bytes in Zap's memory code. The player check, the display check and the ARM64 packer were not run for 0.2.0. Run `python3 tools/check-player.py ./zeus2 path/to/carts` and `python3 tools/check-display.py ./zeus2 path/to/carts/spin.zcart` on the board with this release's player.
+
+The example and player checks now include Ionwake (`vectors`), Drops (`pixi`), Sprites and a behaviour test of the PixiJS layer in C++ and Rust (`tests/pixi`).
+
+The downloads were unpacked into a folder with spaces in its name on Windows and under WSL, and the checksums matched. On both, the SDK download's packer, found in `bin/PLATFORM` on `PATH`, created C, C++23 and Rust starters. They and the Sprites and Drops examples in C++ and Rust were built with the download's SDK, packed, validated and played for 20 headless frames by the released player with zero reported errors. On Windows `zeus-cart vector` compiled Ionwake's seven drawings and the example played. Under WSL `cargo metadata --locked --offline` resolved in the extracted source archive, which has Unix line endings. The source archive was made on Windows from a clone without line-ending conversion, since `tools/package-source.py` needs a newer Git than Ubuntu 22.04's 2.34. The hands-on checks listed below remain open.
+
 ## 0.1.0 release
 
 December 28, 2026. Prepared for the `v0.1` tag, the first public release. The checks below ran on builds of `f3ea88a`: Windows natively, Linux x64 and the Pi 5 cross-build from a clean clone under WSL (Ubuntu 22.04). The release commit after it changes documentation only.
