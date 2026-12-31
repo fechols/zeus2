@@ -6,7 +6,7 @@ tools. Restore them at the gitlinks of denoland/rusty_v8 v158.1.0 in a
 private build directory. Never change the user's Cargo registry or checkout.
 
 With --ensure, reuse a verified local or shared archive or fetch the matching -Os
-release from fechols/zeus. PUBLISHED holds the SHA-256 of each uncompressed
+release from fechols/zeus2. PUBLISHED holds the SHA-256 of each uncompressed
 file. --package DIR prepares the compressed files from an installed build.
 """
 import argparse
@@ -25,7 +25,7 @@ import tarfile
 import tempfile
 import urllib.request
 
-from build_support import (CPU, LINUX, MACOS, PI, V8_OUT, V8_RELEASE, V8_VERSION, WINDOWS,
+from build_support import (CPU, LINUX, MACOS, PI, ROOT, V8_OUT, V8_RELEASE, V8_VERSION, WINDOWS,
                            atomic_json, cache_root, check_native, check_rust, digest, install_files)
 
 VERSION = V8_VERSION
@@ -36,8 +36,21 @@ REPOSITORY = "fechols/zeus2"
 RELEASE = V8_RELEASE
 GN_ARGS = "symbol_level=0 optimize_for_size=true treat_warnings_as_errors=false"
 # Only accept downloads whose hashes and build recipe are pinned here.
-PUBLISHED_RECIPE = ""
-PUBLISHED = {}
+PUBLISHED_RECIPE = "0c30a35295fd27345c88bf774390cbab252ba9d539eb5ea73eda93916275bc57"
+PUBLISHED = {
+    WINDOWS: {
+        "rusty_v8_ptrcomp_sandbox_release_x86_64-pc-windows-msvc.lib": "9fd74ed7ca87bab8108fb49b0c4c94bb0634fbdb5519c3e3f590a6384da6216d",
+        "src_binding_ptrcomp_sandbox_release_x86_64-pc-windows-msvc.rs": "b7bcc5da3185108bf150d141b3bab39e6992626a6fc0e4223b2943244bfde343",
+    },
+    LINUX: {
+        "librusty_v8_ptrcomp_sandbox_release_x86_64-unknown-linux-gnu.a": "60b66406f3d016892b1db3e451714ecba919ef374995ddda3c56d59f8279998b",
+        "src_binding_ptrcomp_sandbox_release_x86_64-unknown-linux-gnu.rs": "8be463a3276fef829c03ad64522ceb5c3aa11400ca37cca40b4be3fd9de9208a",
+    },
+    PI: {
+        "librusty_v8_ptrcomp_sandbox_release_aarch64-unknown-linux-gnu.a": "606fc48d6bae0037e4601e7812b9c26dcff6075bb5e3433aace71b2449862fa2",
+        "src_binding_ptrcomp_sandbox_release_aarch64-unknown-linux-gnu.rs": "8be463a3276fef829c03ad64522ceb5c3aa11400ca37cca40b4be3fd9de9208a",
+    },
+}
 
 
 def fetch(path, url, sha, decode=False):
@@ -268,20 +281,29 @@ def download(target, out):
 
 
 def package(out, to):
-    """The release's files, from what is installed in OUT: every target's
-    that is there whole and is what PUBLISHED says."""
+    """Prepare only fully verified archive and bindings pairs for release."""
     if PUBLISHED_RECIPE != recipe():
         raise RuntimeError(f"Update V8 pins for recipe {recipe()} before packaging")
     to.mkdir(parents=True, exist_ok=True)
+    checksums = []
     for target, files in PUBLISHED.items():
         if not cached(target, out) or any(digest(out / name) != sha for name, sha in files.items()):
             print(f"{target}: not installed in {out} as PUBLISHED has it; left out")
             continue
         for name in files:
-            with (out / name).open("rb") as source, lzma.open(to / (name + ".xz"), "wb", preset=6) as file:
+            packed = to / (name + ".xz")
+            with (out / name).open("rb") as source, lzma.open(packed, "wb", preset=6) as file:
                 shutil.copyfileobj(source, file, 1024 * 1024)
-            print(f"{to / (name + '.xz')}  {(to / (name + '.xz')).stat().st_size >> 20} MB")
-    print(f"Publish with: gh release create {RELEASE} -R {REPOSITORY} {to}/*.xz (or gh release upload to one that exists)")
+            checksums.append(f"{digest(packed)}  {packed.name}\n")
+            print(f"{packed}  {packed.stat().st_size:,} bytes")
+    if not checksums:
+        raise RuntimeError("No matching V8 archives to package")
+    assets_dir = ROOT / "assets"
+    with (to / "V8-NOTICES.txt").open("wb") as notices:
+        for path in [assets_dir / "rusty_v8.txt", *sorted(assets_dir.glob("v8-LICENSE*.txt"))]:
+            notices.write(f"{path.name}\n\n".encode() + path.read_bytes() + b"\n\n")
+    (to / "SHA256SUMS").write_text("".join(checksums), encoding="ascii", newline="\n")
+    print(f"Prepared {RELEASE} for {REPOSITORY} in {to}")
 
 
 def verify_config(gn, target):
@@ -372,7 +394,10 @@ def main():
                LIBCLANG_PATH=str(libclang), PYTHON=sys.executable, CARGO_BUILD_JOBS=str(args.jobs))
     if host == MACOS:
         prepare_macos(work / "v8")
-        env["RUSTFLAGS"] = "-Ctarget-cpu=apple-m1"
+        # The standalone probe also links PartitionAlloc's checks for
+        # Apple JIT entitlements. Zeus links the same system frameworks.
+        env["MACOSX_DEPLOYMENT_TARGET"] = "27.0"
+        env["RUSTFLAGS"] = "-Ctarget-cpu=apple-m1 -lframework=CoreFoundation -lframework=Security"
         env["LIBCLANG_PATH"] = str(Path(subprocess.check_output(
             ["xcrun", "--find", "clang"], text=True).strip()).parent.parent / "lib")
     if host == WINDOWS:

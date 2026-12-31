@@ -74,6 +74,30 @@ class Sources(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "Old -O2"):
             v8.optimize(self.root)
 
+    def test_macos_platform_init(self):
+        platform = self.root / "v8/src/libplatform/default-platform.cc"
+        platform.parent.mkdir(parents=True)
+        header = '#include "third_party/partition_alloc/src/partition_alloc/partition_address_space.h"'
+        platform.write_text(f"#if defined(V8_ENABLE_PARTITION_ALLOC)\n{header}\n#endif\n")
+        v8.prepare_macos(self.root)
+        v8.prepare_macos(self.root)
+        text = platform.read_text()
+        init = "partition_alloc::internal::PartitionAddressSpace::Init();"
+        self.assertEqual(text.count(init), 1)
+        self.assertLess(text.index(header), text.index(init))
+        self.assertLess(text.index(init), text.index("#endif"))
+        platform.write_text("")
+        with self.assertRaisesRegex(RuntimeError, "PartitionAlloc"):
+            v8.prepare_macos(self.root)
+
+    def test_published_pairs(self):
+        if v8.PUBLISHED:
+            self.assertEqual(v8.PUBLISHED_RECIPE, v8.recipe())
+        for target, files in v8.PUBLISHED.items():
+            self.assertEqual(set(files), {name for _, name in v8.assets(target)})
+            for sha in files.values():
+                self.assertRegex(sha, r"^[0-9a-f]{64}$")
+
     def test_arm_snapshot_uses_host_cpu(self):
         (self.root / "args.gn").write_text('target_cpu = "arm64"\nv8_enable_sandbox = true\n'
                                           'v8_enable_pointer_compression = true\noptimize_for_size = true\n')

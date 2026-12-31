@@ -135,10 +135,22 @@ jobs:
           path: ~/.cache/zeus2
           key: zeus-native-macos-${{ runner.arch }}-${{ steps.v8.outputs.recipe }}-${{ hashFiles('tools/macos_runtime.py') }}
       - name: Prepare sandboxed Apple silicon V8
+        id: mac-v8
         run: |
           test "$(uname -m)" = arm64
           test "$(xcrun --sdk macosx --show-sdk-version | cut -d. -f1)" -ge 27
           python3 tools/build-v8.py --ensure
+      # Keep the expensive compiler output available for diagnosis if the
+      # standalone probe fails. Never restore it as a verified V8 cache.
+      - uses: actions/cache/save@v4
+        if: failure() && steps.mac-v8.outcome == 'failure' && github.event_name == 'push'
+        with:
+          key: zeus-macos-gn-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            ~/zeus-v8-*/target/release/build/gn_out/obj/librusty_v8.a
+            ~/zeus-v8-*/target/release/build/gn_out/src_binding.rs
+            ~/zeus-v8-*/target/release/build/gn_out/args.gn
+            ~/zeus-v8-*/target/release/build/gn_out/**/*.ninja
       - uses: actions/upload-artifact@v4
         if: github.event_name == 'push'
         with:
