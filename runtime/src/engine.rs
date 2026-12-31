@@ -34,7 +34,19 @@ fn prepare_v8_flags() {
     );
 }
 
-fn isolate(wait: bool) -> v8::OwnedIsolate {
+const DEFAULT_HEAP_LIMIT: usize = 256 << 20;
+
+fn instance_heap_limit(kind: Kind, helper: bool) -> usize {
+    // Only the JavaScript entry and Turbo ranks get the larger object heap.
+    // Workers, AudioWorklets and Wasm instances keep their existing limit.
+    if kind == Kind::Js && !helper {
+        1 << 30
+    } else {
+        DEFAULT_HEAP_LIMIT
+    }
+}
+
+fn isolate(wait: bool, max_heap: usize) -> v8::OwnedIsolate {
     static PLATFORM: Once = Once::new();
     PLATFORM.call_once(|| {
         #[cfg(windows)]
@@ -58,7 +70,9 @@ fn isolate(wait: bool) -> v8::OwnedIsolate {
     v8::Isolate::new(
         v8::Isolate::create_params()
             .allow_atomics_wait(wait)
-            .heap_limits(0, 256 << 20),
+            // Zero lets V8 start small. JS checkpoints charge the shared
+            // cartridge budget for the heap as it grows.
+            .heap_limits(0, max_heap),
     )
 }
 
@@ -235,7 +249,7 @@ impl Module {
             budget.take(ty.initial * ranks as u64),
             "not enough memory for {ranks} ranks"
         );
-        let mut isolate = isolate(false);
+        let mut isolate = isolate(false, DEFAULT_HEAP_LIMIT);
         v8::scope!(let scope,&mut isolate);
         let context = v8::Context::new(scope, Default::default());
         let scope = &mut v8::ContextScope::new(scope, context);
@@ -488,7 +502,8 @@ impl Instance {
         let module = shared.program.get().unwrap();
         let rank = cpu.rank;
         let limit;
-        let mut isolate = isolate(child.is_some() && cpu.worklet == 0);
+        let max_heap = instance_heap_limit(shared.game.manifest.kind, cpu.helper);
+        let mut isolate = isolate(child.is_some() && cpu.worklet == 0, max_heap);
         limit = Box::new(HeapLimit {
             handle: shared.cancel.register(&isolate),
             reached: Default::default(),

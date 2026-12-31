@@ -99,6 +99,14 @@ From a checkout with `zeus-cart` on PATH, run `python sdk/js/examples.py --out t
 
 Use [zeus.d.ts](zeus.d.ts) with the DOM, DOM.Iterable and ES2023 libraries and `@webgpu/types`. The DOM declarations include browser features outside the console API. For the additional static constructors in TypeScript, use `(VideoDecoder as ZeusDecoderConstructor).createQueued()` and `(AudioContext as ZeusAudioContextConstructor).createAsync()`. JavaScript calls them directly. The [API inventory](api.json) groups native calls, JavaScript entry points and exercises by capability. The newly added [Three.js scene API](../three.md) is currently native-only and listed separately under `nativeOnly`.
 
+## Memory
+
+The main JavaScript entry and each [Turbo rank](#javascript-turbo) have a **1 GiB maximum V8 heap** for JavaScript objects. V8 starts small and grows the heap on demand. Starting a rank does not set aside 1 GiB of physical RAM. Each Worker and AudioWorklet retains a 256 MiB heap limit.
+
+All ranks, Workers and AudioWorklets draw from the same cartridge budget of **80% of the host’s physical RAM**. Heap growth, binary buffers, Wasm memory and graphics allocations that use host RAM all compete for that budget. A game can run out of memory before any one heap reaches its maximum. Reaching the heap limit on a game rank stops the game.
+
+Allow space for temporary allocations during level changes. Load assets in chunks with `Zeus.fetchRange` and release old scene data as soon as possible. For large binary data, use typed arrays over memory exported by a [declared wasm64 helper](#wasm-helpers). Send smaller slices to device APIs and other ranks.
+
 ## Workers and audio processors
 
 The [Workers example](../examples/js-workers/game) transfers an ArrayBuffer and shares a SharedArrayBuffer. A Worker publishes a value with `Atomics.store` and `Atomics.notify`. The main module uses `Atomics.waitAsync` to keep the frame loop running. Blocking `Atomics.wait` is available in dedicated Workers. Use `worker.postMessage(value, [buffer])` to transfer a regular buffer and detach it from its sender. Each direction holds up to 256 queued messages. Call `worker.terminate()` when finished. Workers cannot launch nested Workers.

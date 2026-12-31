@@ -14,7 +14,7 @@ CART = BIN / "zeus-cart"
 PLAYER = Path(os.getenv("ZEUS_PLAYER", BIN / "zeus2")).resolve()
 
 
-def check(out, options, export=None):
+def check(out, options, export=None, large_heap=False):
     def run(*args):
         subprocess.run(args, cwd=ROOT, check=True, timeout=60)
 
@@ -42,6 +42,20 @@ def check(out, options, export=None):
         report = play(ROOT / "sdk/examples/js-turbo/game", f"Turbo exchange OK {n}", ranks=n)
         assert report["end_reason"] == "game_exit"
     print("JS Turbo passed", flush=True)
+    if large_heap:
+        for ranks in (1, 2):
+            game = out / f"heap{ranks}"
+            game.mkdir()
+            shutil.copyfile(ROOT / "tests/js/heap.js", game / "main.js")
+            manifest = dict(version=3, kind="js", id=f"org.zeus.test.heap{ranks}",
+                            title="JS heap", age=0, entry="main.js", turbo=ranks > 1)
+            (game / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
+            report = play(game, "JS heap OK", frames=100000, ranks=ranks)
+            assert report["end_reason"] == "game_exit" and report["startup"]["ranks"] == ranks
+            for rank in range(ranks):
+                assert f"JS heap OK {rank}" in report["log"], report
+        print("JS large heaps passed", flush=True)
+
     report = play(ROOT / "sdk/examples/js-workers/game", "Worklet running 48000", frames=6000)
     assert report["audio_peak"] > 0.01, report
     print("Worker and AudioWorklet passed", flush=True)
@@ -139,9 +153,11 @@ def check(out, options, export=None):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--software-gpu", action="store_true")
+    parser.add_argument("--large-heap", action="store_true",
+                        help="hold 640 MiB per rank in ordinary and two-rank JS games")
     parser.add_argument("--export", type=Path, help="also save the test cartridges for other targets")
     args = parser.parse_args()
     if args.export:
         args.export.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(dir=ROOT / "target") as tmp:
-        check(Path(tmp), ["--software-gpu"] if args.software_gpu else [], args.export)
+        check(Path(tmp), ["--software-gpu"] if args.software_gpu else [], args.export, args.large_heap)

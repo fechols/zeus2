@@ -612,3 +612,40 @@ pub(super) fn init<'s>(
     checkpoint(scope)?;
     Ok(exports)
 }
+
+#[test]
+fn rank_heap_grows_on_demand_against_the_shared_budget() -> Result<()> {
+    assert_eq!(instance_heap_limit(Kind::Js, true), 256 << 20);
+    for kind in [Kind::Wasm32, Kind::Wasm64] {
+        assert_eq!(instance_heap_limit(kind, false), 256 << 20);
+    }
+
+    let mut rank = isolate(false, instance_heap_limit(Kind::Js, false));
+    v8::scope!(let scope, &mut rank);
+    let context = v8::Context::new(scope, Default::default());
+    let scope = &mut v8::ContextScope::new(scope, context);
+    assert_eq!(scope.get_heap_statistics().heap_size_limit(), 1 << 30);
+
+    // Start with 64 MiB, then let another consumer take the remaining
+    // pages before the rank needs more space.
+    let budget = Budget::new(1024);
+    let mut charge = Charge {
+        room: Some(budget.clone()),
+        pages: 0,
+    };
+    charge.heap(scope)?;
+    let spare = budget.left();
+    assert!((1..1024).contains(&spare));
+    assert!(budget.take(spare));
+    script(scope, "globalThis.live = new Array(1 << 20).fill(7)").unwrap();
+    assert_eq!(
+        charge.heap(scope).unwrap_err().to_string(),
+        "cartridge RAM exhausted"
+    );
+    budget.give(spare);
+    charge.heap(scope)?;
+    assert!(budget.left() < spare);
+    drop(charge);
+    assert_eq!(budget.left(), 1024);
+    Ok(())
+}
