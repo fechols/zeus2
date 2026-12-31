@@ -14,14 +14,13 @@ if [ -z "${WASI_SDK:-}" ] && [ -x "$sdk/bin/clang" ]; then export WASI_SDK="$sdk
 [ "$(sw_vers -productVersion | cut -d. -f1)" -ge 27 ] && [ "$(xcrun --sdk macosx --show-sdk-version | cut -d. -f1)" -ge 27 ] || {
     echo "Use macOS 27 or newer and Xcode 27 or newer." >&2; exit 1;
 }
-for path in opt/vulkan-loader/lib/libvulkan.dylib opt/molten-vk/lib/libMoltenVK.dylib opt/molten-vk/etc/vulkan/icd.d/MoltenVK_icd.json; do
-    [ -r /opt/homebrew/"$path" ] || { echo "Install vulkan-loader and molten-vk with Homebrew." >&2; exit 1; }
-done
 
 build() {
-    python3 tools/build-v8.py --ensure
-    cargo build --locked --release -p zeus2
-    cargo build --locked --release -p zeus-cart --features tool
+    python3 tools/build.py --no-bundle
+    python3 tools/build.py --cart
+    source_dir=target/dist-s/aarch64-apple-darwin/release
+    mkdir -p "$ZEUS_BIN"
+    cp "$source_dir/zeus2" "$source_dir/zeus-cart" "$ZEUS_BIN/"
     python3 tools/macos.py "$@"
     "$ZEUS_BIN/zeus2" --version
     "$ZEUS_BIN/zeus-cart" --version

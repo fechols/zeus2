@@ -40,7 +40,15 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           # Cargo cannot see changes to the SDL toolchain's included CMake file.
-          prefix-key: zeus-${{ hashFiles('tools/sdl*.cmake', 'tools/sdl*.h') }}
+          prefix-key: zeus-${{ hashFiles('tools/sdl*.cmake', 'tools/sdl*.h', 'tools/build-v8.py', 'tools/build_support.py') }}
+      - id: v8
+        shell: bash
+        run: echo "recipe=$(python tools/build-v8.py --cache-key)" >> "$GITHUB_OUTPUT"
+      - uses: actions/cache@v4
+        with:
+          path: ~/.cache/zeus2
+          key: zeus-native-${{ runner.os }}-${{ runner.arch }}-${{ steps.v8.outputs.recipe }}
+      - run: python tools/check-build.py
       - run: python tools/js-gpu.py --check
       - run: python tools/js-api.py --check
       - name: Check JavaScript cartridge declarations
@@ -119,14 +127,35 @@ jobs:
           components: clippy
       - uses: Swatinem/rust-cache@v2
         with:
-          prefix-key: zeus-apple-${{ hashFiles('tools/sdl*.cmake', 'tools/sdl*.h') }}
-      - name: Compile Apple Silicon bridges against the macOS 27 SDK
+          prefix-key: zeus-apple-${{ hashFiles('tools/sdl*.cmake', 'tools/sdl*.h', 'tools/build-v8.py', 'tools/build_support.py') }}
+      - id: v8
+        run: echo "recipe=$(python3 tools/build-v8.py --cache-key)" >> "$GITHUB_OUTPUT"
+      - uses: actions/cache@v4
+        with:
+          path: ~/.cache/zeus2
+          key: zeus-native-macos-${{ runner.arch }}-${{ steps.v8.outputs.recipe }}-${{ hashFiles('tools/macos_runtime.py') }}
+      - name: Prepare sandboxed Apple silicon V8
         run: |
           test "$(uname -m)" = arm64
           test "$(xcrun --sdk macosx --show-sdk-version | cut -d. -f1)" -ge 27
           python3 tools/build-v8.py --ensure
+      - uses: actions/upload-artifact@v4
+        if: github.event_name == 'push'
+        with:
+          name: v8-macos-arm64
+          path: target/zeus-v8/*/*aarch64-apple-darwin*
+          if-no-files-found: error
+          retention-days: 5
+      - name: Compile Apple silicon bridges against the macOS 27 SDK
+        run: |
           cargo clippy --locked --workspace --all-targets --features zeus-cart/tool --no-deps -- -A clippy::all -D deprecated
           cargo build --locked --profile checks -p zeus2
+      - name: Check size-optimized Apple silicon binaries and bundled Vulkan libraries
+        run: |
+          rustup toolchain install nightly-2026-11-09 --profile minimal --component rust-src
+          python3 tools/macos_runtime.py
+          python3 tools/build.py --no-bundle
+          python3 tools/build.py --cart
   # No package with a known vulnerability, and no licence the notices do not cover.
   deny:
     runs-on: ubuntu-24.04
