@@ -134,6 +134,10 @@ def main():
         packed = {k: v["sha256"] for k, v in data["functional"]["results"].items()}
         require(hashes is None or packed == hashes, "Use the same prepacked test cartridges on every machine")
         hashes = packed
+    inventory = HERE.parent / "sdk/js/api.json"
+    require(inventory.is_file(), "Verify the combined reports from the matching source checkout")
+    pending = json.loads(inventory.read_bytes())["nativeOnly"]
+    require(not pending, "Release blocked by native-only SDK APIs in " + ", ".join(sorted(pending)))
     print("Hardware checks passed. Review behavior and publish the paired measurements before release.")
 
 

@@ -35,7 +35,7 @@ jobs:
           sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
       - uses: dtolnay/rust-toolchain@stable
         with:
-          components: rustfmt
+          components: rustfmt, clippy
           targets: wasm32-wasip1-threads
       - uses: Swatinem/rust-cache@v2
         with:
@@ -51,6 +51,8 @@ jobs:
             --lib ES2023,DOM,DOM.Iterable target/parity-types/node_modules/@webgpu/types/dist/index.d.ts \
             sdk/js/zeus.d.ts tests/js/types.ts
       - run: python tools/build-v8.py --ensure
+      - name: Reject deprecated Rust API use in workspace code
+        run: cargo clippy --locked --workspace --all-targets --features zeus-cart/tool --no-deps -- -A clippy::all -D deprecated
       - run: cargo test --locked --profile checks --workspace --features zeus-cart/tool
       - name: Install WASI SDK 35
         shell: bash
@@ -82,6 +84,8 @@ jobs:
             python tools/check-languages.py --build-only
           else
             python3 tools/check-languages.py
+            npm ci --prefix tests/three --ignore-scripts --no-audit --no-fund
+            python3 tools/check-three.py
             python3 tools/check-audio.py
             python3 tools/check-js.py --software-gpu
             python3 sdk/js/examples.py
@@ -101,6 +105,26 @@ jobs:
           for package in walkdir memmap2 tempfile; do
             grep -q "^  $package " THIRD-PARTY-zeus-cart.txt
           done
+  # SDK compile only. Signed XPC and real display tests run on a development Mac.
+  macos-sdk:
+    runs-on: xcode-27
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          submodules: true
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+        with:
+          prefix-key: zeus-apple-${{ hashFiles('tools/sdl*.cmake', 'tools/sdl*.h') }}
+      - name: Compile Apple Silicon bridges against the macOS 27 SDK
+        run: |
+          test "$(uname -m)" = arm64
+          test "$(xcrun --sdk macosx --show-sdk-version | cut -d. -f1)" -ge 27
+          python3 tools/build-v8.py --ensure
+          cargo clippy --locked --workspace --all-targets --features zeus-cart/tool --no-deps -- -A clippy::all -D deprecated
+          cargo build --locked --profile checks -p zeus2
   # No package with a known vulnerability, and no licence the notices do not cover.
   deny:
     runs-on: ubuntu-24.04

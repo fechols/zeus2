@@ -9,7 +9,8 @@ v8 = { version = "=158.1.0", features = ["v8_enable_sandbox"] }
 wasmparser = "=0.263.0"
 wasm-encoder = { version = "=0.263.0", features = ["wasmparser"] }
 serde_json = "1"
-zeus-cart = { path = "../cart" }
+zeus-cart = { path = "../cart", features = ["models"] }
+zeus-three = { path = "../three" }
 zeus-gpu = { path = "../gpu" }
 zeus-audio = { path = "../audio" }
 zeus-video = { path = "../video" }

@@ -2,6 +2,8 @@
 
 ## V8 player sizes
 
+These size and timing results cover the V8 build before the updated boot badge and the integration of Apple silicon and threers. Remeasure the combined player before release.
+
 December 31, 2026. These players embed V8 158.1.0 with pointer compression and the V8 sandbox. The default distribution build uses Rust and native optimization for size, fat LTO and a single Rust codegen unit. UPX 5.3.1 packs a separate copy. The build verifies an exact unpacking round trip. Each result is one executable, excluding licence files and the developer packer.
 
 | Platform | Before packing, bytes | Packed, bytes |
@@ -63,6 +65,82 @@ The [release review](RELEASE_REVIEW.md#javascript-parity) gives the procedure fo
 ## Historical results
 
 The following historical measurements cover prior versions. For the retired compiler, its benchmarks and the commands that use it, see [the source before migration](https://github.com/fechols/zeus2/tree/c3cb54d/zap).
+
+## Chopper 2 on Apple M1
+
+### Signed App Sandbox build
+
+December 31, 2026. Local Apple Development release build on top of `77b70e8` on an M1 with 8 GiB RAM, macOS 27.0 and MoltenVK 1.4.2. The signed CLI launched five fresh playback processes in an unlocked desktop session. The runs used a new Zeus profile and existing system caches. The timer measures the first picture submitted by the player. It excludes process startup and window creation.
+
+| Stage | Median |
+| --- | ---: |
+| Snapshot and verification | 328 ms |
+| WASM compilation | 55.6 ms |
+| Device setup | 26.3 ms |
+| Shader module creation | 11.7 ms |
+| Pipeline creation | 16.2 ms |
+| Game setup after worker ready | 2,152 ms |
+| First picture | **2,290 ms** |
+| Including snapshot and verification | **2,646 ms** |
+
+First pictures took 2,409, 2,318, 2,169, 2,172 and 2,290 ms. Each run shared every submitted image. Each row is an independent median. Pipeline time fell from 1,723 ms with the previous discovery policy to 16.2 ms with the warm service identity. In an earlier series with the checks build, three fresh headless processes took 1,736, 15.8 and 15.8 ms to prepare pipelines. These results are consistent with cache reuse. No OS cache was inspected or cleared. To repeat the windowed series after staging Chopper 2, use `sh tools/macos.sh startup`.
+
+#### Fullscreen results on a 3440 × 1440 desktop at 60 Hz
+
+Chopper 2 `c12b574` passed all five automated groups and both 82-second flights on the unlocked M1. Each flight used seven CPU ranks, a fresh profile and CoreAudio. Zeus kept the desktop at 3440 × 1440 in both runs.
+
+| Flight | Scene | Cartridge picture | Fullscreen drawable | First picture | Rendered / presented FPS | p99 interval | Shared / submitted |
+| --- | --- | --- | --- | ---: | ---: | ---: | ---: |
+| Strict 1080p | 1280 × 720 | 1920 × 1080 | 1920 × 1080 | 2.280 s | 59.97 / 59.97 | 17.01 ms | 4,795 / 4,795 |
+| Automatic ultrawide | 1720 × 720 | 2580 × 1080 | 3440 × 1440 | 2.368 s | 59.97 / 59.97 | 17.03 ms | 4,789 / 4,789 |
+
+Both runs sampled 9,845 input ticks with **zero host misses, input gaps, missed PCM frames or audio underruns**. Each measured minute had 7,200 solves at 120 Hz, a 60 Hz world and a lowest five-second render rate of 59.80 FPS. The player estimated two repeated refreshes in each run. There were no undeclared pipelines. All submitted pictures used IOSurface.
+
+`sh tools/macos.sh benchmark` uses the unmodified `check.py measure --fps 60` test. AppKit centered the 1920 × 1080 drawable. The separate ultrawide run used `--fullscreen --seconds 82` and `check.py measure --fps 60 --desktop` with independent checks for fullscreen at 59–61 Hz, a 1720 × 720 scene, a 2580 × 1080 picture, a full 3440 × 1440 viewport, shared images and CoreAudio.
+
+Zeus's own screenshots confirmed that Automatic filled the screen and `--display-size 1920x1080` drew a centered 2560 × 1440 picture with 440 black pixels on each side. A fixed 32:9 Spin cartridge in a 1280 × 720 window produced 180 black rows above and below the picture. All pixels in those bars were black.
+
+The first locked-screen attempt stayed at 1280 × 720 and failed. An unlocked run before moving playtime checkpoints off the input thread recorded two missed ticks and one underrun. A diagnostic build traced two missed ticks to synchronous 10.4 ms and 16.1 ms checkpoints. The release writes snapshots on a background thread, joins the writer before explicit saves and flushes the final playtime on exit.
+
+### Earlier custom sandbox measurements
+
+December 31, 2026. Local arm64 release build from the macOS changes on top of `c3cb54d`, macOS 27.0, 8 GiB RAM, MoltenVK 1.4.2 and CoreAudio. Chopper 2 at `c12b574` ran with seven CPU ranks and its default adaptive detail. The scene rendered at 1280×720, with FXAA and the HUD composited for 1920×1080 output.
+
+### Startup
+
+Letting Metal locate the cache directory cut median time to the first picture by **9.370 s (68.7%)**. That earlier worker policy kept cache contents inaccessible. Each series started with a fresh Zeus profile and reused it across separate windowed player processes. The macOS caches were left in place.
+
+| Median elapsed time | Original policy, 3 runs | Directory discovery, 5 runs |
+| --- | ---: | ---: |
+| Cartridge snapshot and verification | 0.299 s | 0.292 s |
+| Wasm compilation | 0.053 s | 0.053 s |
+| GPU device setup | 1.506 s | 0.517 s |
+| SPIR-V module setup | 0.012 s | 0.012 s |
+| Pipeline creation | 10.113 s | 1.723 s |
+| Game setup after worker ready | 1.951 s | 1.985 s |
+| First picture (`startup_ms`) | **13.645 s** | **4.275 s** |
+| First picture including snapshot and verification | 13.947 s | 4.571 s |
+
+The new `startup_ms` results in order were 4,563, 4,358, 4,272, 4,239 and 4,275 ms. The timer starts after the cartridge opens. The final row adds the launcher's recorded copy and verification stages to each run before taking the median. It excludes player process startup and window creation. Each row is an independent median.
+
+To reproduce, run `target/release/zeus2 path/to/chopper2.zcart --seconds 3.4 --data path/to/test-profile --report path/to/run.json` five times with a new report name each time. Compare `startup_ms`, `ready_ms` and the microsecond counters under `startup`. All five runs had zero undeclared pipelines.
+
+### Fullscreen flight at 60 Hz
+
+Both policies passed two consecutive 82-second flights on the unlocked Mac. The game rendered at 1280×720 and the player presented at 1920×1080 at 60 Hz. With directory discovery, all 9,610 submitted frames used IOSurface. Neither run created any undeclared pipelines during play.
+
+| Policy and run | First picture | Rendered FPS | Presented FPS | Lowest 5 s render FPS | p99 present interval | Shared / submitted | Input misses | Audio underruns |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Original 1 | 13.653 s | 59.98 | 59.97 | 59.80 | 16.85 ms | 4,799 / 4,799 | 0 | 0 |
+| Original 2 | 13.615 s | 60.00 | 59.99 | 60.00 | 16.90 ms | 4,807 / 4,807 | 0 | 0 |
+| Discovery 1 | 4.684 s | 60.00 | 59.99 | 60.00 | 16.87 ms | 4,804 / 4,804 | 0 | 0 |
+| Discovery 2 | 4.219 s | 60.00 | 59.96 | 60.00 | 16.87 ms | 4,806 / 4,806 | 0 | 0 |
+
+The game's unmodified `zeus2/check.py measure` with `--fps 60` measures rendering and simulation for one minute after ten seconds of warmup. Each minute recorded 7,200 flight solves at 120 Hz, a 60 Hz world, zero input gaps and zero missed PCM frames. The player counted 9,845 input ticks per run, including warmup. Its presentation rate counts fresh frames after its own two-second warmup. It estimated two and one repeated refreshes with the original policy, then one and three with discovery.
+
+Two earlier attempts with directory discovery failed while the Mac was locked. macOS refused the fullscreen mode switch and the player reported 1280×720 output. The first attempt had one missed input tick and no audio underruns. The retry overlapped display wake and had 27 missed ticks and two underruns. Neither qualified for the 1080p output comparison. The test script now holds a temporary display wake assertion during the suite.
+
+To reproduce with a sibling Chopper 2 checkout, follow the [macOS build instructions](README.md#apple-silicon-macos) and run `sh tools/macos.sh chopper`, then `sh tools/macos.sh benchmark`. Each run gets a fresh data directory, JSON report and game log.
 
 ## Speed of the code Zap generates
 
@@ -1252,3 +1330,64 @@ A mote is 48×48 pixels, alpha blended, and all of them overlap in the lower two
 - **Antialiasing costs fill rate too.** With `antialias` 5,000 motes fall to 54.6 FPS. 20,000 small ones still hold 59.98.
 - **The scene costs the game little.** A `Sprite` object for every mote, or the Rust layer, changes the rate by about 2 FPS at 10,000 and nothing below the fill limit. The render thread column is for the sRGB particle runs. Past one batch of about 23,800 sprites the layer records further batches into the same picture.
 
+## Direct glTF loading
+
+On a 2 GB Pi 5 the skinned Automaton rig took **1.84 ms** to load from either GLB or split glTF. The GLB with a 1024 × 1024 PNG took **47.49 ms**. The player now decodes that PNG and generates the mip chain on the asset worker. The textured cartridge shrank by 69% and the worker's peak resident memory fell by about 10 MiB compared with the earlier offline conversion. Load textures before the first frame that needs them.
+
+### Method
+
+[benchmark-three.py](tools/benchmark-three.py) times the await of `GLTFLoader.loadAsync` after renderer initialization. That interval includes reading model resources, parsing, texture preparation and submitting uploads. `startup_ms` measures through receipt of the first picture, including the console's cartridge checks. The worker peak is the process high-water mark sampled every 12 ms over the full run, using Windows peak working set or Linux `VmHWM`. It includes the runtime, graphics driver and shared pages. It excludes the parent process and discrete GPU memory.
+
+Each row uses six fresh release processes, headless at 1280 × 720, 100 frames at a fixed 16.666667 ms simulation step. The first launch is shown separately. Other columns are medians of the following five runs. Filesystem and driver caches were left intact. The earlier rows used the same example, camera and load timer with the pre-change player, SDK and offline model converter. Treat small startup and frame-time differences as run-to-run variation. Linux ran on Mesa software Vulkan in WSL on the same Ryzen 9 5900XT desktop as the Windows RTX 5080 tests. Pi 5 used V3D.
+
+| System | Model | First load / startup (ms) | Load (ms) | Startup (ms) | Worker peak (KiB) | Frame p50 / p95 (µs) |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| Pi 5 | Earlier rig | 1.63 / 760 | 1.54 | 479 | 77,056 | 4,035 / 5,618 |
+| Pi 5 | GLB | 1.71 / 485 | 1.84 | 473 | 70,928 | 4,005 / 5,697 |
+| Pi 5 | glTF + BIN | 1.57 / 484 | 1.84 | 480 | 70,848 | 3,988 / 6,064 |
+| Pi 5 | Earlier textured | 18.22 / 482 | 19.47 | 499 | 88,656 | 4,018 / 5,606 |
+| Pi 5 | Textured GLB | 48.04 / 530 | 47.49 | 525 | 78,304 | 3,808 / 5,249 |
+| Windows | Earlier rig | 1.75 / 478 | 1.70 | 439 | 193,028 | 1,319 / 1,740 |
+| Windows | GLB | 1.37 / 449 | 1.23 | 444 | 193,308 | 1,340 / 1,757 |
+| Windows | glTF + BIN | 1.21 / 474 | 1.24 | 446 | 193,400 | 1,386 / 1,721 |
+| Windows | Earlier textured | 14.58 / 444 | 13.10 | 508 | 199,884 | 1,507 / 1,957 |
+| Windows | Textured GLB | 31.06 / 471 | 31.25 | 482 | 194,568 | 1,378 / 1,728 |
+| Linux | Earlier rig | 2.27 / 943 | 1.46 | 754 | 163,860 | 12,360 / 17,885 |
+| Linux | GLB | 5.25 / 626 | 5.57 | 533 | 166,044 | 8,905 / 13,875 |
+| Linux | glTF + BIN | 5.44 / 532 | 5.40 | 533 | 162,712 | 8,866 / 13,389 |
+| Linux | Earlier textured | 115.56 / 762 | 94.28 | 689 | 185,948 | 10,911 / 16,801 |
+| Linux | Textured GLB | 120.26 / 680 | 110.72 | 644 | 178,168 | 9,223 / 14,168 |
+
+The original GLB is 72,312 bytes. Its final picture matched the split model and earlier rig on each device. [The textured fixture](tests/three/fixtures.py) is 472,344 bytes. Its pixels changed with the sampler and sRGB mip fixes. The texture is synthetic and highly compressible. Other textures will have different compression ratios and decode costs.
+
+| Model | Earlier cartridge (bytes) | Direct cartridge (bytes) | Model GPU allocation (bytes) |
+| --- | ---: | ---: | ---: |
+| GLB | 279,293 | 282,418 | 90,720 |
+| glTF + BIN | — | 282,209 | 90,720 |
+| Textured GLB | 1,003,037 | 312,352 | 5,683,124 |
+
+These are whole C++ cartridges with the load timer, using the default Zstd level 1. An independent libzstd reader verified each frame checksum and recovered the original bytes.
+
+| File in cartridge | Original (bytes) | Zstd frames (bytes) |
+| --- | ---: | ---: |
+| Rig GLB | 72,312 | 3,877 |
+| Split rig glTF | 2,756 | 823 |
+| Split rig BIN | 69,852 | 2,922 |
+| Textured GLB | 472,344 | 33,810 |
+
+GPU figures count 1,080 vertices at 80 bytes each, 1,080 32-bit indices and, where present, 5,592,404 bytes of RGBA8 mip levels. These payload sizes are unchanged by the storage format. They exclude render targets, transient frame buffers, alignment and driver overhead.
+
+| Release player before UPX | Earlier (bytes) | Direct (bytes) |
+| --- | ---: | ---: |
+| Windows x64 | 18,725,888 | 19,521,536 |
+| Linux x64 | 16,394,024 | 17,075,880 |
+| Pi 5 arm64 | 14,356,568 | 14,967,936 |
+
+### Reproducing the direct loads
+
+Use a checkout with the WASI SDK and set `ZEUS_BIN` to the directory containing `zeus-cart`. Windows memory sampling requires `psutil`. To measure on a second device, copy the script and three cartridges to it and run only the second command with its player path. Add `--software-gpu` for a software Vulkan device.
+
+```sh
+python3 tools/benchmark-three.py --build target/bench-three
+python3 tools/benchmark-three.py --prebuilt target/bench-three --player target/release/zeus2
+```

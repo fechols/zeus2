@@ -73,7 +73,13 @@ def inventory():
                     (SDK / f"examples/{test}/game/main.js").is_file()):
                 raise SystemExit(f"Missing exercise for {test}")
         groups[name] = dict(js=entries.split(), exercises=tests.split(), native=[])
+    # Surface native-only additions separately until there are JS bindings
+    # and executable exercises. Never count an empty mapping as coverage.
+    pending = {}
     for path in sorted((SDK / "include").glob("*.h")):
+        if path.stem == "zeus_three":
+            pending[path.name] = header_symbols(path)
+            continue
         for fn in header_symbols(path):
             if fn != "zeus_turbo":  # private raw transport behind the inline calls
                 groups[family(path.stem, fn)]["native"].append(fn)
@@ -102,7 +108,7 @@ def inventory():
             - {"if", "return", "for", "while", "switch", "T", "U", "F"})
     calls = (SDK / "lib/webaudio_calls.h").read_text(encoding="utf8")
     audio = {name: int(num) for name, num in re.findall(r"^#define WA_CALL_(\w+) (\d+)", calls, re.M)}
-    return dict(modules=modules, families=groups, wrapperNames=wrappers, audioOpcodes=audio)
+    return dict(modules=modules, families=groups, nativeOnly=pending, wrapperNames=wrappers, audioOpcodes=audio)
 
 
 if __name__ == "__main__":
@@ -115,4 +121,6 @@ if __name__ == "__main__":
             raise SystemExit("Review changed SDK APIs, update the JS bindings and exercises, then run python tools/js-api.py")
     else:
         OUTPUT.write_text(data, encoding="utf8", newline="\n")
+    for header, names in result["nativeOnly"].items():
+        print(header, len(names), "native-only symbols awaiting JS bindings")
     print(sum(len(g["native"]) for g in result["families"].values()), "native symbols inventoried")

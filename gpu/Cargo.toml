@@ -5,6 +5,7 @@ edition = "2024"
 license = "MIT"
 
 [dependencies]
+zeus-three = { path = "../three" }
 zeus-spirv = { path = "../spirv" }
 zeus-gpu-abi = { path = "../gpu-abi" }
 zeus-vector = { path = "../vector" }
@@ -14,6 +15,9 @@ wgpu = { version = "31", default-features = false, features = ["std", "vulkan", 
 # The same Vulkan bindings wgpu uses, for the pictures shared between processes.
 ash = "0.38"
 pollster = "0.4"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+wgpu = { version = "31", default-features = false, features = ["vulkan-portability"] }
 
 [dev-dependencies]
 # Reference pictures for the vector device.

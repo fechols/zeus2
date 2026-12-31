@@ -7788,6 +7788,261 @@ unsafe extern "C" {
 unsafe extern "C" {
     pub fn zeusVectorFill(color: u32, evenOdd: bool) -> bool;
 }
+pub type ZeusThree = u32;
+#[repr(C)]
+#[derive(Debug)]
+pub struct ZeusThreeRendererImpl {
+    _unused: [u8; 0],
+}
+pub type ZeusThreeRenderer = *mut ZeusThreeRendererImpl;
+pub const ZEUS_THREE_SCENE: _bindgen_ty_7 = 1;
+pub const ZEUS_THREE_GROUP: _bindgen_ty_7 = 2;
+pub const ZEUS_THREE_MESH: _bindgen_ty_7 = 3;
+pub const ZEUS_THREE_PERSPECTIVE: _bindgen_ty_7 = 4;
+pub const ZEUS_THREE_ORTHOGRAPHIC: _bindgen_ty_7 = 5;
+pub const ZEUS_THREE_AMBIENT: _bindgen_ty_7 = 6;
+pub const ZEUS_THREE_DIRECTIONAL: _bindgen_ty_7 = 7;
+pub const ZEUS_THREE_POINT: _bindgen_ty_7 = 8;
+pub const ZEUS_THREE_SPOT: _bindgen_ty_7 = 9;
+pub const ZEUS_THREE_HEMISPHERE: _bindgen_ty_7 = 10;
+pub type _bindgen_ty_7 = ::core::ffi::c_uint;
+pub const ZEUS_THREE_BOX: _bindgen_ty_8 = 1;
+pub const ZEUS_THREE_PLANE: _bindgen_ty_8 = 2;
+pub const ZEUS_THREE_SPHERE: _bindgen_ty_8 = 3;
+pub const ZEUS_THREE_CYLINDER: _bindgen_ty_8 = 4;
+pub const ZEUS_THREE_CONE: _bindgen_ty_8 = 5;
+pub const ZEUS_THREE_TORUS: _bindgen_ty_8 = 6;
+pub type _bindgen_ty_8 = ::core::ffi::c_uint;
+pub const ZEUS_THREE_VISIBLE: _bindgen_ty_9 = 1;
+pub const ZEUS_THREE_CAST: _bindgen_ty_9 = 2;
+pub const ZEUS_THREE_RECEIVE: _bindgen_ty_9 = 4;
+pub const ZEUS_THREE_BASIC: _bindgen_ty_9 = 8;
+pub const ZEUS_THREE_TRANSPARENT: _bindgen_ty_9 = 16;
+pub const ZEUS_THREE_DOUBLE_SIDE: _bindgen_ty_9 = 32;
+pub const ZEUS_THREE_QUATERNION: _bindgen_ty_9 = 64;
+pub const ZEUS_THREE_SHADOWS: _bindgen_ty_9 = 128;
+pub type _bindgen_ty_9 = ::core::ffi::c_uint;
+#[repr(C)]
+#[derive(Debug, Copy, Clone)]
+pub struct ZeusThreeProperties {
+    pub id: ZeusThree,
+    pub flags: u32,
+    pub color: u32,
+    pub secondary: u32,
+    pub maps: [WGPUTexture; 6usize],
+    pub position: [f32; 3usize],
+    pub rotation: [f32; 3usize],
+    pub scale: [f32; 3usize],
+    pub quaternion: [f32; 4usize],
+    pub target: [f32; 3usize],
+    pub params: [f32; 8usize],
+}
+#[allow(clippy::unnecessary_operation, clippy::identity_op)]
+const _: () = {
+    ["Size of ZeusThreeProperties"][::core::mem::size_of::<ZeusThreeProperties>() - 160usize];
+    ["Alignment of ZeusThreeProperties"][::core::mem::align_of::<ZeusThreeProperties>() - 8usize];
+    ["Offset of field: ZeusThreeProperties::id"]
+        [::core::mem::offset_of!(ZeusThreeProperties, id) - 0usize];
+    ["Offset of field: ZeusThreeProperties::flags"]
+        [::core::mem::offset_of!(ZeusThreeProperties, flags) - 4usize];
+    ["Offset of field: ZeusThreeProperties::color"]
+        [::core::mem::offset_of!(ZeusThreeProperties, color) - 8usize];
+    ["Offset of field: ZeusThreeProperties::secondary"]
+        [::core::mem::offset_of!(ZeusThreeProperties, secondary) - 12usize];
+    ["Offset of field: ZeusThreeProperties::maps"]
+        [::core::mem::offset_of!(ZeusThreeProperties, maps) - 16usize];
+    ["Offset of field: ZeusThreeProperties::position"]
+        [::core::mem::offset_of!(ZeusThreeProperties, position) - 64usize];
+    ["Offset of field: ZeusThreeProperties::rotation"]
+        [::core::mem::offset_of!(ZeusThreeProperties, rotation) - 76usize];
+    ["Offset of field: ZeusThreeProperties::scale"]
+        [::core::mem::offset_of!(ZeusThreeProperties, scale) - 88usize];
+    ["Offset of field: ZeusThreeProperties::quaternion"]
+        [::core::mem::offset_of!(ZeusThreeProperties, quaternion) - 100usize];
+    ["Offset of field: ZeusThreeProperties::target"]
+        [::core::mem::offset_of!(ZeusThreeProperties, target) - 116usize];
+    ["Offset of field: ZeusThreeProperties::params"]
+        [::core::mem::offset_of!(ZeusThreeProperties, params) - 128usize];
+};
+impl Default for ZeusThreeProperties {
+    fn default() -> Self {
+        let mut s = ::core::mem::MaybeUninit::<Self>::uninit();
+        unsafe {
+            ::core::ptr::write_bytes(s.as_mut_ptr(), 0, 1);
+            s.assume_init()
+        }
+    }
+}
+unsafe extern "C" {
+    pub fn zeusThreeCreate(type_: u32) -> ZeusThree;
+}
+unsafe extern "C" {
+    pub fn zeusThreePrimitive(type_: u32, a: f32, b: f32, c: f32, d: f32, e: f32) -> ZeusThree;
+}
+unsafe extern "C" {
+    pub fn zeusThreeGeometry(
+        positions: *const f32,
+        vertices: usize,
+        indices: *const u32,
+        indexCount: usize,
+        normals: *const f32,
+        uv: *const f32,
+        colors: *const f32,
+    ) -> ZeusThree;
+}
+unsafe extern "C" {
+    pub fn zeusThreeClone(node: ZeusThree) -> ZeusThree;
+}
+unsafe extern "C" {
+    pub fn zeusThreeRetain(node: ZeusThree) -> ZeusThree;
+}
+unsafe extern "C" {
+    pub fn zeusThreeRelease(node: ZeusThree);
+}
+unsafe extern "C" {
+    pub fn zeusThreeAdd(parent: ZeusThree, child: ZeusThree) -> bool;
+}
+unsafe extern "C" {
+    pub fn zeusThreeRemove(parent: ZeusThree, child: ZeusThree) -> bool;
+}
+unsafe extern "C" {
+    pub fn zeusThreeChild(node: ZeusThree, index: u32) -> ZeusThree;
+}
+unsafe extern "C" {
+    pub fn zeusThreeParent(node: ZeusThree) -> ZeusThree;
+}
+unsafe extern "C" {
+    pub fn zeusThreeGet(node: ZeusThree, properties: *mut ZeusThreeProperties) -> bool;
+}
+unsafe extern "C" {
+    pub fn zeusThreeUpdate(properties: *const ZeusThreeProperties, count: usize) -> bool;
+}
+unsafe extern "C" {
+    pub fn zeusThreeQuaternionFromEuler(rotation: *const f32, quaternion: *mut f32);
+}
+unsafe extern "C" {
+    pub fn zeusThreeEulerFromQuaternion(quaternion: *const f32, rotation: *mut f32);
+}
+unsafe extern "C" {
+    pub fn zeusThreeUpdateTargets(
+        lights: *mut ZeusThreeProperties,
+        targets: *const ZeusThree,
+        count: usize,
+    ) -> bool;
+}
+unsafe extern "C" {
+    pub fn zeusThreeLookAt(node: ZeusThree, x: f32, y: f32, z: f32, quaternion: *mut f32) -> bool;
+}
+unsafe extern "C" {
+    pub fn zeusThreeWorldMatrices(nodes: *const ZeusThree, count: usize, out: *mut f32) -> bool;
+}
+unsafe extern "C" {
+    pub fn zeusThreeMatrixWorld(node: ZeusThree, out: *mut f32) -> bool;
+}
+unsafe extern "C" {
+    pub fn zeusThreeBounds(node: ZeusThree, out: *mut f32) -> bool;
+}
+unsafe extern "C" {
+    pub fn zeusThreeModelMatrix(
+        model: ZeusThree,
+        name: *const ::core::ffi::c_char,
+        out: *mut f32,
+    ) -> bool;
+}
+unsafe extern "C" {
+    pub fn zeusThreeFromBufferAsync(model: WebBuffer) -> WebPromise;
+}
+unsafe extern "C" {
+    pub fn zeusThreeLoadAsync(url: *const ::core::ffi::c_char) -> WebPromise;
+}
+unsafe extern "C" {
+    pub fn webPromiseTakeThreeModel(promise: WebPromise) -> ZeusThree;
+}
+unsafe extern "C" {
+    pub fn zeusThreeClipCount(model: ZeusThree) -> u32;
+}
+unsafe extern "C" {
+    pub fn zeusThreeClipName(
+        model: ZeusThree,
+        index: u32,
+        out: *mut ::core::ffi::c_char,
+        room: usize,
+    ) -> usize;
+}
+pub const ZEUS_THREE_UPDATE: _bindgen_ty_10 = 0;
+pub const ZEUS_THREE_SET_TIME: _bindgen_ty_10 = 1;
+pub const ZEUS_THREE_STOP_ALL: _bindgen_ty_10 = 2;
+pub const ZEUS_THREE_PLAY: _bindgen_ty_10 = 3;
+pub const ZEUS_THREE_STOP: _bindgen_ty_10 = 4;
+pub const ZEUS_THREE_PAUSE: _bindgen_ty_10 = 5;
+pub const ZEUS_THREE_TIME_SCALE: _bindgen_ty_10 = 6;
+pub const ZEUS_THREE_WEIGHT: _bindgen_ty_10 = 7;
+pub const ZEUS_THREE_LOOP: _bindgen_ty_10 = 8;
+pub const ZEUS_THREE_CROSS_FADE: _bindgen_ty_10 = 9;
+pub const ZEUS_THREE_RESET: _bindgen_ty_10 = 10;
+pub type _bindgen_ty_10 = ::core::ffi::c_uint;
+pub const ZEUS_THREE_ONCE: _bindgen_ty_11 = 2200;
+pub const ZEUS_THREE_REPEAT: _bindgen_ty_11 = 2201;
+pub const ZEUS_THREE_PING_PONG: _bindgen_ty_11 = 2202;
+pub type _bindgen_ty_11 = ::core::ffi::c_uint;
+unsafe extern "C" {
+    pub fn zeusThreeAnimate(
+        model: ZeusThree,
+        command: u32,
+        clip: u32,
+        other: u32,
+        value: f64,
+    ) -> bool;
+}
+unsafe extern "C" {
+    pub fn zeusThreeInit() -> WebPromise;
+}
+unsafe extern "C" {
+    pub fn webPromiseTakeThreeRenderer(promise: WebPromise) -> ZeusThreeRenderer;
+}
+unsafe extern "C" {
+    pub fn zeusThreeDispose(renderer: ZeusThreeRenderer);
+}
+unsafe extern "C" {
+    pub fn zeusThreeDevice(renderer: ZeusThreeRenderer) -> WGPUDevice;
+}
+unsafe extern "C" {
+    pub fn zeusThreeTextureAsync(
+        renderer: ZeusThreeRenderer,
+        url: *const ::core::ffi::c_char,
+    ) -> WebPromise;
+}
+unsafe extern "C" {
+    pub fn webPromiseTakeThreeTexture(promise: WebPromise) -> WGPUTexture;
+}
+unsafe extern "C" {
+    pub fn zeusThreeRenderTarget(
+        renderer: ZeusThreeRenderer,
+        width: u32,
+        height: u32,
+    ) -> WGPUTexture;
+}
+unsafe extern "C" {
+    pub fn zeusThreeRender(
+        renderer: ZeusThreeRenderer,
+        scene: ZeusThree,
+        camera: ZeusThree,
+        target: WGPUTexture,
+        load: bool,
+    ) -> bool;
+}
+unsafe extern "C" {
+    pub fn zeusThreePrepare(format: WGPUTextureFormat) -> bool;
+}
+unsafe extern "C" {
+    pub fn zeusThreeEncode(
+        scene: ZeusThree,
+        camera: ZeusThree,
+        encoder: WGPUCommandEncoder,
+        target: WGPUTexture,
+        load: bool,
+    ) -> bool;
+}
 #[repr(C)]
 #[derive(Debug, Default, Copy, Clone)]
 pub struct ZeusSprite {

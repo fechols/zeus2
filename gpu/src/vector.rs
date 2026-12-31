@@ -7,7 +7,7 @@ use std::{collections::HashMap, ops::Range, sync::Arc};
 use zeus_vector::{Mesh, Op, Part, Span, Vertex};
 use wgpu::{BufferUsages as B, TextureFormat as F, TextureUsages as U, util::DeviceExt};
 
-mod render;
+pub(super) mod render;
 use render::{Geometry, Pipelines, Targets};
 
 #[derive(Default)]

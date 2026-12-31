@@ -1,0 +1,11 @@
+[package]
+name = "zeus-three"
+version = "0.2.1"
+edition = "2024"
+license = "MIT"
+
+[dependencies]
+threers = { version = "=0.1.8", default-features = false }
+bytemuck = { version = "1", features = ["derive"] }
+png = "0.18"
+zune-jpeg = "0.5"

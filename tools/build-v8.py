@@ -32,6 +32,7 @@ ICU = "2a51536dfb3b448bdf3dae70c782ea2879c90904"
 WINDOWS = "x86_64-pc-windows-msvc"
 PI = "aarch64-unknown-linux-gnu"
 LINUX = "x86_64-unknown-linux-gnu"
+MACOS = "aarch64-apple-darwin"
 REPOSITORY = "fechols/zeus"
 RELEASE = f"v8-{VERSION}"
 # What the release holds, by the digest of each file as it is installed. A
@@ -231,8 +232,8 @@ def verify_config(gn, target):
     args = (gn / "args.gn").read_text()
     if "v8_enable_sandbox = true" not in args or "v8_enable_pointer_compression = true" not in args:
         raise RuntimeError("V8 must have the sandbox and pointer compression enabled")
-    if target == PI and 'target_cpu = "arm64"' not in args:
-        raise RuntimeError("Wrong V8 target for Pi")
+    if target in (PI, MACOS) and 'target_cpu = "arm64"' not in args:
+        raise RuntimeError(f"Wrong V8 target for {target}")
 
     # Check the engine, compiler and C++ bindings. Checking only GN args
     # misses per-target optimization overrides such as optimize_speed.
@@ -251,8 +252,8 @@ def verify_config(gn, target):
                          if line.startswith(("cflags = ", "cflags_cc = ")))
         if any(flag not in flags for flag in required) or "-O3" in flags:
             raise RuntimeError(f"Unexpected V8 compiler flags in {path}")
-        if target == PI and "-march=x86" in flags:
-            raise RuntimeError(f"x64 flag in Pi build in {path}")
+        if target in (PI, MACOS) and "-march=x86" in flags:
+            raise RuntimeError(f"x64 flag in ARM build in {path}")
         checked.add(path.name)
     if not {"v8_base_without_compiler.ninja", "rusty_v8.ninja"} <= checked:
         raise RuntimeError("Missing V8 engine or bindings compile rules")
@@ -284,7 +285,7 @@ def install(gn, target, out):
 def main():
     host = subprocess.check_output(["rustc", "-vV"], text=True).split("host: ")[1].splitlines()[0]
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--target", default=host, choices=[WINDOWS, LINUX, PI])
+    parser.add_argument("--target", default=host, choices=[WINDOWS, LINUX, PI, MACOS])
     parser.add_argument("--ensure", action="store_true", help="reuse verified cached files when available, else the published ones")
     parser.add_argument("--package", type=Path, metavar="DIR", help="make the release's files in DIR from what is installed, and build nothing")
     parser.add_argument("--jobs", type=int, default=min(os.cpu_count() or 1, 10))
@@ -311,6 +312,9 @@ def main():
     libclang = work / "v8/third_party/llvm-libclang" / ("bin" if host == WINDOWS else "lib")
     env.update(V8_FROM_SOURCE="1", GN_ARGS="symbol_level=0 treat_warnings_as_errors=false",
                LIBCLANG_PATH=str(libclang), PYTHON=sys.executable, CARGO_BUILD_JOBS=str(args.jobs))
+    if host == MACOS:
+        env["LIBCLANG_PATH"] = str(Path(subprocess.check_output(
+            ["xcrun", "--find", "clang"], text=True).strip()).parent.parent / "lib")
     if host == WINDOWS:
         # rusty_v8 downloads the matching libclang into clang/bin here.
         env.pop("LIBCLANG_PATH")

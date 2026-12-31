@@ -1,31 +1,35 @@
-//! Ultrawide desktops stay at their own size. On other displays the
-//! original fullscreen mode is restored when the console leaves.
+//! Keep the desktop's aspect on the wire. Only the player knows the
+//! picture's shape and can fit it without relying on monitor scaling.
 
 use anyhow::{Context, Result, bail};
 use sdl3::video::Window;
 use serde::Deserialize;
 use std::process::Command;
 
-/// The console's picture.
-const SIZE: (u32, u32) = (1920, 1080);
+/// Preferred fullscreen size on a matching desktop.
+pub const SIZE: (u32, u32) = (1920, 1080);
 const RANDR: &str = "wlr-randr";
 
-pub fn wide((w, h): (u32, u32)) -> bool {
-    h > 0 && u64::from(w) * 9 > u64::from(h) * 16
+/// A mode change is safe only when both shapes are known and identical.
+fn can_switch((w, h): (u32, u32)) -> bool {
+    w != 0 && h != 0 && u64::from(w) * u64::from(SIZE.1) == u64::from(h) * u64::from(SIZE.0)
 }
 
 #[test]
 fn desktop_aspect() {
-    for size in [(0, 0), (1080, 1920), (1920, 1080), (3840, 2160)] {
-        assert!(!wide(size));
+    for size in [(1280, 720), SIZE, (2560, 1440), (3840, 2160)] {
+        assert!(can_switch(size));
     }
-    for size in [(2560, 1080), (3440, 1440), (3840, 1600), (5120, 1440)] {
-        assert!(wide(size));
+    for size in [(0, 0), (0, 1080), (1080, 1920), (1024, 768), (1920, 1200),
+                 (1366, 768), (2560, 1080), (3440, 1440), (3840, 1600), (5120, 1440), (u32::MAX, 1)] {
+        assert!(!can_switch(size));
     }
 }
 
-pub fn desktop_wide(window: &Window) -> bool {
-    window.get_display().and_then(|d| d.get_mode()).is_ok_and(|m| wide((m.w.max(0) as u32, m.h.max(0) as u32)))
+/// Recheck a selected exclusive mode when a window moves to a new screen.
+pub fn incompatible(window: &Window) -> bool {
+    window.display_mode().is_some() && !window.get_display().and_then(|d| d.get_mode())
+        .is_ok_and(|m| can_switch((m.w.max(0) as u32, m.h.max(0) as u32)))
 }
 
 #[derive(Deserialize)]
@@ -118,11 +122,15 @@ pub fn asked(video: &sdl3::VideoSubsystem) -> bool {
 /// how to undo it; elsewhere SDL sets the mode and restores it itself.
 /// Where the display has no such mode the desktop's stays.
 pub fn enter(video: &sdl3::VideoSubsystem, window: &mut Window) -> Result<Option<Desktop>> {
+    let display = window.get_display()?;
+    let desktop = display.get_mode()?;
+    if !can_switch((desktop.w.max(0) as u32, desktop.h.max(0) as u32)) {
+        return Ok(None);
+    }
     if asked(video) {
         let out = output()?;
         let mode = *out.modes.iter().find(|m| m.current).context("no current mode")?;
-        if wide((mode.width, mode.height)) {
-            window.set_display_mode(None)?;
+        if !can_switch((mode.width, mode.height)) {
             return Ok(None);
         }
         let near = |m: &&Mode| (m.refresh - 60.).abs();
@@ -135,8 +143,7 @@ pub fn enter(video: &sdl3::VideoSubsystem, window: &mut Window) -> Result<Option
         set(&out.name, ours, 1.)?;
         return Ok(Some(Desktop { name: out.name, mode, scale: out.scale, ours }));
     }
-    let display = window.get_display()?;
-    let hz = display.get_mode()?.refresh_rate;
+    let hz = desktop.refresh_rate;
     let modes = display.get_fullscreen_modes()?;
     let near = |m: &&sdl3::video::DisplayMode| (m.refresh_rate - hz).abs();
     if let Some(mode) = modes.iter().filter(|m| (m.w as u32, m.h as u32) == SIZE).min_by(|a, b| near(a).total_cmp(&near(b))) {

@@ -44,7 +44,18 @@ fn installed(locale: &str) -> Option<(std::path::PathBuf, u32)> {
     files.iter().map(|name| (root.join(name), 0)).find(|(path, _)| path.is_file())
 }
 
-#[cfg(not(windows))]
+#[cfg(target_os = "macos")]
+fn installed(locale: &str) -> Option<(std::path::PathBuf, u32)> {
+    let fonts = std::path::Path::new("/System/Library/Fonts");
+    let names: &[&str] = match locale {
+        "ja" => &["ヒラギノ角ゴシック W3.ttc", "Supplemental/Arial Unicode.ttf"],
+        "zh-Hans" => &["PingFang.ttc", "Hiragino Sans GB.ttc", "Supplemental/Arial Unicode.ttf"],
+        _ => &["Supplemental/Arial.ttf", "Helvetica.ttc"],
+    };
+    names.iter().map(|name| (fonts.join(name), 0)).find(|(path, _)| path.is_file())
+}
+
+#[cfg(target_os = "linux")]
 fn installed(locale: &str) -> Option<(std::path::PathBuf, u32)> {
     let root = std::path::Path::new("/usr/share/fonts");
     let files: &[(&str, u32)] = match locale {

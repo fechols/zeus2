@@ -14,11 +14,25 @@ A live preview runs cartridge code with the same restrictions as play. Windows u
 
 Each Turbo rank owns its isolate. Workers use structured messages and can share buffers within an ordinary cartridge. Rank memories, Wasm growth, device allocations, queued messages and shared buffers draw on one cartridge budget. JS heap and external memory accounting is sampled at microtask checkpoints. The OS worker remains the isolation boundary.
 
+### macOS 27 on Apple silicon
+
+The Finder app runs in App Sandbox. It gets user-selected read/write access and app-scoped bookmarks. Game folder bookmarks are read-only. A selected backup folder needs write access. The terminal host retains normal filesystem access for scripts and tests. Neither host runs cartridge code or has a JIT entitlement.
+
+Both hosts use signed App Sandbox XPC services. Each end requires the peer's signing identifier and its own signing team. A service checks its sandbox entitlement before accepting work. The host passes a read-only snapshot descriptor and a fixed set of pipes. The service gets no game path, user bookmarks or network entitlement. A serial inspector can serve successive metadata requests and has no JIT entitlement or bundled graphics loader. Two playback services let a preview retire while its replacement starts. A playback process takes one job and exits on disconnect. There is no command-line worker or fallback to execution in a host.
+
+App Sandbox permits more native activity than the old custom policy. A service has a writable container, system resources and OS-managed caches. A native compromise could leave data for later sessions of that service or spawn processes subject to the sandbox. The OS alone does not isolate successive cartridges using the same service identity. The cartridge interface exposes no native filesystem, networking or process creation. The save broker, bounded IPC, WASM checks and graphics validation remain essential.
+
+Only the two sandboxed playback services have the hardened runtime’s `cs.allow-jit` entitlement. V8 uses `pthread_jit_write_protect_np` to control JIT page access per thread on Apple silicon. The previous compiler used an allowlisted callback. [Apple documents](https://developer.apple.com/documentation/apple-silicon/porting-just-in-time-compilers-to-apple-silicon) that the callback allowlist entitlement prevents V8’s API from being used. The hosts and inspector receive no JIT entitlement. No component opts out of library validation or allows arbitrary unsigned executable memory.
+
+macOS schedules Turbo ranks using thread quality of service. A service watchdog samples physical footprint every 40 ms and exits above the 80% RAM budget. Sparse reservations do not count as committed memory. Sampling allows transient overshoot. This is an in-process resource check, so it cannot contain a compromised native process. The console independently enforces opening and shutdown deadlines.
+
+### Broker validation
+
 The console treats every worker reply as untrusted, even after startup. It validates metadata, frame order, pixel lengths, audio batches and device commands. The save broker accepts a bounded operation header and a separate byte stream only for writes. The console selects the save location. A preview writes to a private overlay. Only a console-authorized takeover can activate the real save store, once per preview. A protocol failure ends the session. Normal shutdown gives the game time to save.
 
 ## Shared pictures
 
-The console creates a ring of four dedicated RGBA8 Vulkan images, clears them, and exports them to the worker. The worker checks that the console's device and driver identifiers match its own. Windows duplicates handles into the worker. Linux passes descriptors over a private one-way socket. The console never imports a worker-supplied handle or waits on a worker-supplied GPU fence. A frame identifies a ring generation and a slot. The console rejects unknown generations, retired images and reuse of the image still on screen.
+The console creates a ring of four dedicated RGBA8 Vulkan images, clears them, and exports them to the worker. The worker checks that the console's device and driver identifiers match its own. Windows duplicates handles into the worker. Linux passes descriptors over a private one-way socket. On macOS the console sends private IOSurfaces as XPC objects over the authenticated connection. The worker checks ring generation, dimensions, format, row stride and allocation size before importing the images through `VK_EXT_metal_objects`. Each process finishes its own GPU submission before handing off a slot. The console never imports a worker-supplied handle or waits on a worker-supplied GPU fence. A frame identifies a ring generation and a slot. The console rejects unknown generations, retired images and reuse of the image still on screen.
 
 The console charges every exported allocation for the lifetime of the session. Each session can receive up to 32 rings. The total allocation limit is the smaller of 512 MiB and one quarter of the worker memory limit. If sharing is unavailable or the budget runs out, the player can continue by copying pixels. Use `--copy` to disable image sharing from the start. This still uses GPU acceleration.
 

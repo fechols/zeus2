@@ -8,6 +8,8 @@ use std::cell::{Cell, RefCell};
 
 #[path = "vector/tests.rs"]
 mod vector;
+#[path = "three/tests.rs"]
+mod three;
 
 /// A megabyte near the end of guest memory, and where the
 /// next structure put in it goes.
@@ -784,7 +786,7 @@ fn shared_memory_counts_aggregate_pages_and_refunds_releases() {
     }
     let Some((mut e, _, _)) = engine(&Ram::new()) else { return };
     let remaining = Arc::new(Mutex::new(1));
-    e.shared_budget = Some(Box::new(Budget(remaining.clone())));
+    e.shared_budget = Some(Arc::new(Budget(remaining.clone())));
     e.hold(1).unwrap();
     e.hold(PAGE - 1).unwrap();
     assert!(e.hold(1).is_err());

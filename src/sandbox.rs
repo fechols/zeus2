@@ -1,6 +1,9 @@
 //! Every full player starts cartridge code in a restricted copy of itself.
 //! The parent owns the paths, permissions and save files. The worker
 //! gets pipes and one read-only file. Never retry in the parent on failure.
+#[cfg(target_os = "macos")]
+#[path = "sandbox/macos.rs"]
+mod platform;
 #[cfg(target_os = "linux")]
 #[path = "sandbox/linux.rs"]
 mod platform;
@@ -8,6 +11,7 @@ mod platform;
 #[path = "sandbox/windows.rs"]
 mod platform;
 pub use platform::Process;
+#[cfg(not(target_os = "macos"))]
 mod delivery;
 
 use anyhow::{Context, Result, ensure};
@@ -26,8 +30,8 @@ use std::{
 };
 use zeus_cart::Manifest;
 use zeus_runtime::ipc::{self, Frame, Output, Reply, Request};
-/// The hard ceiling on a cartridge's process: 80% of physical RAM, so a
-/// buggy or oversized cart fails on its own and leaves the system standing.
+/// Per-cartridge budget of 80% of physical RAM. On macOS the service
+/// enforces it by sampling physical footprint, including compressed pages.
 pub static MEMORY_LIMIT: LazyLock<u64> = LazyLock::new(|| {
     let mut s = sysinfo::System::new();
     s.refresh_memory();
@@ -80,20 +84,42 @@ fn inherited(n: usize) -> io::Result<File> {
     }
 }
 
+#[cfg(target_os = "macos")]
+pub fn role() -> i32 {
+    extern "C" fn run(inspect: bool, fds: *const i32, count: usize) -> i32 {
+        // SAFETY: the service lends this array for the duration of the callback.
+        let args = unsafe { std::slice::from_raw_parts(fds, count) };
+        let args: Vec<_> = args.iter().map(|&fd| fd as usize).collect();
+        match worker_handles(inspect, &args) {
+            Ok(()) => 0,
+            Err(e) => { eprintln!("{e:#}"); 1 }
+        }
+    }
+    platform::role(run)
+}
+
+#[cfg(not(target_os = "macos"))]
 pub fn worker(inspect: bool) -> Result<()> {
     let args = std::env::args()
         .skip(2)
         .map(|arg| arg.parse::<usize>())
         .collect::<Result<Vec<_>, _>>()?;
-    let play_handles = if cfg!(unix) { 6 } else { 5 };
+    worker_handles(inspect, &args)
+}
+
+fn worker_handles(inspect: bool, args: &[usize]) -> Result<()> {
+    let play_handles = if cfg!(target_os = "linux") { 6 } else { 5 };
     ensure!(args.len() == if inspect { 1 } else { play_handles }, "invalid worker handles");
     let file = inherited(args[0])?;
-    #[cfg(unix)]
+    #[cfg(target_os = "linux")]
     let pictures = (!inspect).then(|| inherited(args[5])).transpose()?;
-    #[cfg(unix)]
+    #[cfg(target_os = "linux")]
     let delivery_fd = pictures.as_ref().map(std::os::fd::AsRawFd::as_raw_fd);
+    #[cfg(target_os = "macos")]
+    let pictures = (!inspect).then_some(platform::Receiver);
     #[cfg(windows)]
     let delivery_fd = None;
+    #[cfg(not(target_os = "macos"))]
     platform::enter(inspect, delivery_fd)?;
     // The whole cartridge is verified here. Say how far that is, a
     // hundredth at a time, to the console that is launching it.
@@ -140,10 +166,15 @@ pub fn worker(inspect: bool) -> Result<()> {
     let rx = inherited(args[2])?;
     let input = inherited(args[3])?;
     let sound = inherited(args[4])?;
-    #[cfg(unix)]
+    #[cfg(target_os = "linux")]
     let receive = {
         let socket = pictures.context("no picture receiver")?;
         move |grant: &ipc::Grant| delivery::receive(&socket, grant)
+    };
+    #[cfg(target_os = "macos")]
+    let receive = {
+        let channel = pictures.context("missing Mach receiver")?;
+        move |grant: &ipc::Grant| channel.receive(grant.generation)
     };
     #[cfg(windows)]
     // SAFETY: the console duplicated a fresh set into this process and
@@ -293,7 +324,7 @@ pub struct Session {
     protocol: Protocol,
     failure: Fault,
     surfaces: Option<DisplayRequests>,
-    #[cfg(unix)]
+    #[cfg(target_os = "linux")]
     delivery: Option<std::os::unix::net::UnixDatagram>,
     devices: Option<(PipeWriter, io::PipeReader)>,
     ticks: Option<crossbeam_channel::Sender<ipc::InputTick>>,
@@ -453,14 +484,14 @@ impl Session {
         if !inspect {
             handles.extend([raw(&send), raw(&receive), raw(&input), raw(&audio)]);
         }
-        #[cfg(unix)]
+        #[cfg(target_os = "linux")]
         let pair = (!inspect).then(delivery::pair).transpose()?;
-        #[cfg(unix)]
+        #[cfg(target_os = "linux")]
         if let Some((_, child)) = &pair { handles.push(raw(child)); }
         let mut process = platform::spawn(&std::env::current_exe()?, &handles, inspect)
             .context("creating restricted player")?;
         drop((stdin, stdout, stderr, send, receive, input, audio));
-        #[cfg(unix)]
+        #[cfg(target_os = "linux")]
         let delivery = pair.map(|(parent, _)| parent);
         let (c, replies) = bounded(1);
         let failure = Fault { reason: Default::default(), wake: c.clone() };
@@ -562,7 +593,7 @@ impl Session {
             protocol: Protocol::default(),
             failure,
             surfaces: None,
-            #[cfg(unix)]
+            #[cfg(target_os = "linux")]
             delivery,
             replies,
             read_reply,
@@ -712,14 +743,17 @@ impl Session {
         let reply = match ring {
             Ok(ring) => {
                 self.protocol.grant(ring.generation, ring.bytes)?;
+                #[cfg_attr(target_os = "macos", allow(unused_mut))]
                 let mut grant = ipc::Grant {
                     generation: ring.generation, bytes: ring.bytes, memory_type: ring.memory_type,
                     #[cfg(windows)]
                     handles: [0; zeus_gpu::share::SLOTS],
                 };
+                #[cfg(target_os = "macos")]
+                self.process.send(&ring.handles, ring.generation)?;
                 #[cfg(windows)]
                 delivery::send(&self.process, &ring.handles, &mut grant)?;
-                #[cfg(unix)]
+                #[cfg(target_os = "linux")]
                 delivery::send(self.delivery.as_ref().context("no image channel")?, &ring.handles, &mut grant)?;
                 Reply::Surface(grant)
             }

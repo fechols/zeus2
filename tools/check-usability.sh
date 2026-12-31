@@ -6,6 +6,26 @@ bin=$(cd "${ZEUS_BIN:-target/release}" && pwd)
 out=$(mktemp -d)
 trap 'rm -rf "$out"' EXIT
 export SDL_VIDEO_DRIVER=dummy SDL_RENDER_DRIVER=software SDL_AUDIO_DRIVER=dummy
+# A fresh sandboxed Metal compiler can take several seconds before the
+# first input. Allow for startup without changing the play-time checks.
+boot=1200
+preview=1800
+update=1600
+approval=1500
+if [ "$(uname -s)" = Darwin ]; then
+    boot=5000
+    preview=5000
+    update=5000
+    approval=5000
+fi
+run_timed() {
+    if command -v timeout >/dev/null; then
+        timeout "$@"
+    else
+        python3 -c 'import subprocess, sys
+sys.exit(subprocess.run(sys.argv[2:], timeout=int(sys.argv[1])).returncode)' "$@"
+    fi
+}
 project="$out/Test Cart"
 cart="$out/game.zcart"
 log="$out/log"
@@ -90,7 +110,7 @@ expect 'log is cut here'
 
 run --copy --seconds 0.2 --dev-saves --shell-script "wait:5000" --report "$out/timed.json"
 expect '"presented": 0,' "$out/timed.json"
-run --copy --dev-saves --shell-script "wait:1200 pause wait:200 pause wait:300"
+run --copy --dev-saves --shell-script "wait:$boot pause wait:200 pause wait:300"
 expect 'visible'
 expect 'saved on pagehide'
 echo "Self-close, pause, save failure, quota, GPU futures and a long log passed"
@@ -106,7 +126,7 @@ expect 'build 2, previous 0'
 # A headless run of a changed file must not suppress this choice.
 run --copy --shell-script "wait:1200 back"
 if grep -q 'build 2' "$log"; then fail "cancel started the game"; fi
-run --copy --shell-script "wait:1200 down ok wait:1500"
+run --copy --shell-script "wait:1200 down ok wait:$approval"
 expect 'build 2, previous 1'
 run --headless --frames 1
 expect 'build 2, previous 2'
@@ -115,7 +135,7 @@ ls "$out"/data/saves/*/*.undo.zst >/dev/null 2>&1 || fail "the earlier saves wer
 echo "Rebuild, separate developer saves, cancel and share passed"
 
 build tools/usability.c -DBUILD=2 -DTEST_KEYBOARD
-run --copy --dev-saves --shell-script "wait:1800 back wait:700"
+run --copy --dev-saves --shell-script "wait:$preview back wait:700"
 expect 'keyboard dismissed'
 [ "$(grep -c 'keyboard open' "$log")" = 2 ] || fail "reopen virtual keyboard"
 echo "Virtual keyboard dismissal and reopening passed"
@@ -124,8 +144,8 @@ echo "Virtual keyboard dismissal and reopening passed"
 # row of the pause menu, must still close it and let it save: at once, and
 # not when the script that outlasts this check runs out.
 build tools/usability.c -DBUILD=2 -DTEST_ASLEEP
-timeout 12 "$bin/zeus2" "$cart" --data "$out/data" --copy --dev-saves \
-    --shell-script "wait:1200 pause wait:300 up ok wait:30000" >"$report" 2>"$log" || fail "quit while asleep"
+run_timed 12 "$bin/zeus2" "$cart" --data "$out/data" --copy --dev-saves \
+    --shell-script "wait:$boot pause wait:300 up ok wait:30000" >"$report" 2>"$log" || fail "quit while asleep"
 expect 'saved on pagehide'
 echo "Quitting a game asleep in its frame passed"
 
@@ -145,7 +165,7 @@ build tools/usability.c -DBUILD=5 -DTEST_SHELF -DTEST_ATTRACT
 cp "$cart" "$out/shelf/test.zcart"
 browse demo "rescan wait:600"
 if grep -q 'Preview requested' "$log"; then fail "automatic launch on scan"; fi
-browse demo "hover:640,540 wait:1800 spectate wait:550 ok wait:600"
+browse demo "hover:640,540 wait:$preview spectate wait:550 ok wait:600"
 expect "Preview ready"
 expect 'attract active'
 if grep -Eq 'control transferred|Preview takeover' "$log"; then fail "wake also played"; fi
@@ -155,24 +175,24 @@ if [ -f "$bin/zeus2.exe" ]; then python_cmd=python; else python_cmd=python3; fi
 expect '"recent": \[\]' "$out/demo.json"
 expect '"seconds": 0' "$out/demo.json"
 expect '"approved": {}' "$out/demo.json"
-browse demo "right wait:1800 up wait:600 ok wait:550 ok wait:1200"
+browse demo "right wait:$preview up wait:600 ok wait:550 ok wait:1200"
 expect 'Preview takeover'
 expect 'control transferred'
 [ "$(grep -c 'build 5, previous' "$log")" = 1 ] || fail "game restarted on takeover"
 check_slot demo 0
 build tools/usability.c -DBUILD=5 -DTEST_SHELF
 cp "$cart" "$out/shelf/test.zcart"
-browse ordinary "hover:640,540 wait:1800 ok wait:1200"
+browse ordinary "hover:640,540 wait:$preview ok wait:1200"
 expect 'Preview takeover'
 check_slot ordinary 5
 
 # An update sees a blank set until sharing is explicitly authorized.
 build tools/usability.c -DBUILD=6 -DTEST_SHELF -DTEST_ATTRACT
 cp "$cart" "$out/shelf/test.zcart"
-browse ordinary "right wait:1600 ok wait:350 back"
+browse ordinary "right wait:$update ok wait:350 back"
 expect 'build 6, previous 0'
 if grep -Eq 'Preview takeover|previous 5' "$log"; then fail "preview bypassed trust prompt"; fi
-browse ordinary "right wait:1600 ok wait:350 down ok wait:1800"
+browse ordinary "right wait:$update ok wait:350 down ok wait:$preview"
 expect 'build 6, previous 0'
 expect 'build 6, previous 5'
 echo "Explicit hover, Spectate, wake, takeover and isolated demo saves passed"
@@ -238,7 +258,7 @@ rm -rf "$project/.zeus"
 ) &
 editor=$!
 trap 'kill "$editor" 2>/dev/null || true; rm -rf "$out"' EXIT
-ZEUS_BIN= CARGO_TARGET_DIR= timeout 60 sh "$wrap/sdk/dev.sh" "$project" -Itools >"$report" 2>"$log" || fail "packaged sdk/dev.sh"
+ZEUS_BIN= CARGO_TARGET_DIR= run_timed 60 sh "$wrap/sdk/dev.sh" "$project" -Itools >"$report" 2>"$log" || fail "packaged sdk/dev.sh"
 wait "$editor" || fail "the development script did not see the edit"
 trap 'rm -rf "$out"' EXIT
 expect 'Build failed'

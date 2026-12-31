@@ -4,6 +4,8 @@ mod cpu;
 mod display;
 mod input;
 mod library;
+#[cfg(target_os = "macos")]
+mod macos;
 mod sandbox;
 mod saves;
 mod storage;
@@ -20,6 +22,7 @@ use zeus_runtime::ipc::{Frame, INPUT_HZ, InputTick};
 const USAGE: &str = "usage: zeus2 [game.zcart] [--games DIR]... [--data DIR] [--software-gpu] [--display-size WIDTHxHEIGHT]
        zeus2 --version | --help | --license
        zeus2 <game.zcart> [--watch] [--fullscreen] [--copy] [--seconds N] [--report FILE.json]
+       zeus2 <game.zcart> --fullscreen-1080p --seconds N [--report FILE.json]  (macOS benchmark)
        zeus2 <game.zcart> [--watch | --headless] --data DIR --dev-saves
        zeus2 <game.zcart> --headless [--frames N [--fixed-step MS] | --seconds N] [--timeout SECONDS] [--ranks N]
                [--screenshot FILE.png] [--report FILE.json] [--record-pipelines FILE]
@@ -34,6 +37,7 @@ struct Options {
     timeout: Option<u64>,
     ranks: Option<u8>,
     fullscreen: bool,
+    benchmark_1080p: bool,
     copy: bool,
     seconds: Option<f64>,
     fixed_step: Option<f64>,
@@ -76,6 +80,11 @@ fn options() -> Result<Options> {
             Some("--test-input") => o.test_input = true,
             Some("--input") => o.input = Some(value()?.to_str().context(USAGE)?.into()),
             Some("--fullscreen") => o.fullscreen = true,
+            #[cfg(target_os = "macos")]
+            Some("--fullscreen-1080p") => {
+                o.fullscreen = true;
+                o.benchmark_1080p = true;
+            }
             Some("--copy") => o.copy = true,
             Some("--software-gpu") => o.software_gpu = true,
             Some("--watch") => o.watch = true,
@@ -98,6 +107,8 @@ fn options() -> Result<Options> {
     // (Also by the environment, for the scripts that run on a machine with no GPU.)
     o.software_gpu |= std::env::var_os("ZEUS_SOFTWARE_GPU").is_some_and(|v| v == "1");
     ensure!(o.ranks.is_none_or(|n| o.headless && (1..=64).contains(&n)), "--ranks requires --headless and 1 to 64");
+    ensure!(!o.benchmark_1080p || (o.cart.is_some() && !o.headless && o.seconds.is_some() && o.display_size.is_none()),
+            "--fullscreen-1080p requires a cartridge and --seconds, without --headless or --display-size");
     ensure!(o.frames > 0, "--frames must be positive");
     ensure!(o.display_size.is_none_or(|(w, h)| w > 0 && h > 0),
             "--display-size requires positive dimensions");
@@ -111,11 +122,19 @@ fn options() -> Result<Options> {
 }
 /// Where the library and the saves are, unless `--data` says.
 fn data_dir() -> Result<PathBuf> {
+    #[cfg(target_os = "macos")]
+    if macos::desktop() { return macos::data_dir() }
+    #[cfg(target_os = "macos")]
+    return Ok(PathBuf::from(std::env::var_os("HOME").context("no home directory")?)
+        .join("Library/Application Support/Zeus 2"));
+    #[cfg(not(target_os = "macos"))]
     let base = if cfg!(windows) { "APPDATA" } else { "XDG_DATA_HOME" };
+    #[cfg(not(target_os = "macos"))]
     let root = match std::env::var_os(base) {
         Some(dir) => PathBuf::from(dir),
         None => PathBuf::from(std::env::var_os("HOME").context("no home directory")?).join(".local/share"),
     };
+    #[cfg(not(target_os = "macos"))]
     Ok(root.join("Zeus 2"))
 }
 
@@ -148,27 +167,47 @@ fn alert(message: &str) {
 }
 
 fn main() -> Result<()> {
-    let role = std::env::args_os().nth(1);
-    let inspect = role.as_deref() == Some(std::ffi::OsStr::new("--zeus-inspect"));
-    let worker = inspect || role.as_deref() == Some(std::ffi::OsStr::new("--zeus-worker"));
-    #[cfg(target_arch = "x86_64")]
-    if !processor_is_v3() {
-        let message = "Zeus 2 needs a 64-bit x86 processor with AVX2 (x86-64-v3: Intel Haswell of 2013, AMD Excavator of 2015, or later).";
-        eprintln!("zeus2: {message}");
-        // (The system's own box: SDL is compiled for the processor this is not.)
-        #[cfg(windows)]
-        if !worker {
-            use windows_sys::Win32::UI::WindowsAndMessaging::{MB_ICONERROR, MessageBoxW};
-            let wide = |s: &str| s.encode_utf16().chain([0]).collect::<Vec<u16>>();
-            // SAFETY: two terminated strings that outlive the call.
-            unsafe { MessageBoxW(std::ptr::null_mut(), wide(message).as_ptr(), wide("Zeus 2").as_ptr(), MB_ICONERROR) };
+    #[cfg(target_os = "macos")]
+    let gui = match sandbox::role() {
+        0 => {
+            use std::os::unix::process::CommandExt;
+            let exe = std::env::current_exe()?;
+            let cli = exe.with_file_name("Zeus 2 CLI.app/Contents/MacOS/zeus2");
+            if cli.is_file() {
+                return Err(std::process::Command::new(cli).args(std::env::args_os().skip(1)).exec().into());
+            }
+            bail!("build the signed macOS bundles with sh tools/macos.sh build");
         }
-        std::process::exit(1);
+        role => role == 1,
+    };
+    #[cfg(target_os = "macos")]
+    let _ = macos::GUI.set(gui);
+    #[cfg(not(target_os = "macos"))]
+    let gui = false;
+    #[cfg(not(target_os = "macos"))]
+    {
+        let role = std::env::args_os().nth(1);
+        let inspect = role.as_deref() == Some(std::ffi::OsStr::new("--zeus-inspect"));
+        let worker = inspect || role.as_deref() == Some(std::ffi::OsStr::new("--zeus-worker"));
+        #[cfg(target_arch = "x86_64")]
+        if !processor_is_v3() {
+            let message = "Zeus 2 needs a 64-bit x86 processor with AVX2 (x86-64-v3: Intel Haswell of 2013, AMD Excavator of 2015, or later).";
+            eprintln!("zeus2: {message}");
+            // (The system's own box: SDL is compiled for the processor this is not.)
+            #[cfg(windows)]
+            if !worker {
+                use windows_sys::Win32::UI::WindowsAndMessaging::{MB_ICONERROR, MessageBoxW};
+                let wide = |s: &str| s.encode_utf16().chain([0]).collect::<Vec<u16>>();
+                // SAFETY: two terminated strings that outlive the call.
+                unsafe { MessageBoxW(std::ptr::null_mut(), wide(message).as_ptr(), wide("Zeus 2").as_ptr(), MB_ICONERROR) };
+            }
+            std::process::exit(1);
+        }
+        if worker {
+            return sandbox::worker(inspect);
+        }
     }
-    if worker {
-        return sandbox::worker(inspect);
-    }
-    let opts = options()?;
+    let opts = if gui { Options::default() } else { options()? };
     let path = opts.report.clone();
     let print = opts.headless || path.is_some();
     // A measured or scripted run has somebody reading its output.
@@ -215,7 +254,11 @@ fn execute(opts: Options, report: &mut serde_json::Value) -> Result<()> {
     if opts.headless {
         return headless(opts, root, settings, report);
     }
-    let bench = shell::Bench { display_size: opts.display_size, copy: opts.copy, fullscreen: opts.fullscreen, seconds: opts.seconds, collect: opts.report.is_some(), watch: opts.watch, dev_saves: opts.dev_saves, software_gpu: opts.software_gpu };
+    let bench = shell::Bench {
+        display_size: opts.display_size, copy: opts.copy, fullscreen: opts.fullscreen,
+        benchmark_1080p: opts.benchmark_1080p, seconds: opts.seconds, collect: opts.report.is_some(),
+        watch: opts.watch, dev_saves: opts.dev_saves, software_gpu: opts.software_gpu,
+    };
     shell::run(opts.cart, opts.games, opts.shell_script, root, settings, bench, report)
 }
 /// Another Zeus 2 has this library open.

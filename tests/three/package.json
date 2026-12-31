@@ -1,0 +1,6 @@
+{
+  "name": "zeus-three-reference",
+  "private": true,
+  "type": "module",
+  "devDependencies": { "three": "0.188.0" }
+}

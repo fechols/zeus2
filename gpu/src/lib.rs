@@ -67,6 +67,7 @@ use pipelines::Compiler;
 pub mod share;
 mod shader;
 mod vector;
+mod three;
 mod vulkan;
 use zeus_spirv as spirv;
 #[cfg(test)]
@@ -131,6 +132,8 @@ pub mod zeus {
     /// style's `ALIASED`, and 0x100 asks for the sprite pipelines too.
     /// Returns 1.
     pub const VECTOR_PREPARE: u32 = 0x100F;
+    /// Three.js device (sdk/lib/three.c). No new cartridge import.
+    pub const THREE: u32 = 0x1010;
     /// The most bytes in a batch.
     pub const VECTOR_BATCH: usize = 1024 * 1024;
     /// A batch's commands, after its ten words of style.
@@ -532,7 +535,7 @@ pub struct Engine {
     held: u64,
     /// The memory allowed the console's own pictures beside a cartridge's budget.
     own: u64,
-    shared_budget: Option<Box<dyn SharedBudget>>,
+    shared_budget: Option<Arc<dyn SharedBudget>>,
     budget: u64,
     surface_held: u64,
     /// The call being refused is refused for want of memory.
@@ -556,6 +559,7 @@ pub struct Engine {
     /// `report_passes`.
     passes: Option<passes::Report>,
     vectors: vector::State,
+    three: three::State,
 }
 
 impl Drop for Engine {
@@ -622,7 +626,10 @@ impl Engine {
     pub fn new(software: bool) -> Result<Engine, String> {
         let mut desc = wgpu::InstanceDescriptor::new_without_display_handle();
         desc.backends = wgpu::Backends::VULKAN;
+        #[cfg(not(target_os = "macos"))]
         let instance = wgpu::Instance::new(desc);
+        #[cfg(target_os = "macos")]
+        let instance = vulkan::instance(desc)?;
         let adapter = vulkan::adapter(&instance, software)?;
         let features = adapter.features() & (wgpu::Features::PIPELINE_CACHE | wgpu::Features::IMMEDIATES | wgpu::Features::PASSTHROUGH_SHADERS | conv::FEATURES);
         let mut limits = console_limits().or_worse_values_from(&adapter.limits());
@@ -684,6 +691,7 @@ impl Engine {
             pipeline_cache: None,
             passes: None,
             vectors: vector::State::default(),
+            three: three::State::default(),
         })
     }
 
@@ -859,6 +867,7 @@ impl Engine {
         let name = match function {
             f if (f as usize) < abi::CALLS.len() => abi::CALLS[f as usize].to_string(),
             spec::REQUEST_ADAPTER => "wgpuInstanceRequestAdapter".into(),
+            spec::THREE => "zeusThree".into(),
             spec::VECTOR_PARSE => "zeusVectorFromSVG".into(),
             spec::VECTOR_MESH => "zeusVectorFromFile".into(),
             spec::VECTOR_PART => "zeusVectorFindPart".into(),
@@ -984,8 +993,10 @@ impl Engine {
     /// Set once before the first allocation.
     pub fn share_budget(&mut self, budget: impl SharedBudget + 'static) {
         assert_eq!(self.held, 0);
+        let budget: Arc<dyn SharedBudget> = Arc::new(budget);
+        self.three.share_budget(budget.clone());
         if !matches!(self.adapter.get_info().device_type, wgpu::DeviceType::DiscreteGpu | wgpu::DeviceType::VirtualGpu) {
-            self.shared_budget = Some(Box::new(budget));
+            self.shared_budget = Some(budget);
         }
     }
 

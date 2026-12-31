@@ -12,11 +12,11 @@ use std::{
 const PENDING: usize = 1024;
 /// Results in all, collected or not.
 const RESULTS: usize = 1 << 16;
-const QUOTA: u64 = 1;
-const MISSING: u64 = 2;
-const INVALID: u64 = 3;
-const REFUSED: u64 = 4;
-const ABORTED: u64 = 5;
+pub(super) const QUOTA: u64 = 1;
+pub(super) const MISSING: u64 = 2;
+pub(super) const INVALID: u64 = 3;
+pub(super) const REFUSED: u64 = 4;
+pub(super) const ABORTED: u64 = 5;
 type Job = Box<dyn FnOnce() + Send>;
 // What is queued for a worker is bounded by what its ranks may have unfinished.
 fn worker(name: &str) -> Result<Sender<Job>> {

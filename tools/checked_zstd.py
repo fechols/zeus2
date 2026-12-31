@@ -4,11 +4,14 @@ import json
 import os
 from pathlib import Path
 import struct
+import sys
 
 CHUNK = 1 << 20
 MAGIC = b"ZCART3\r\n"
 if os.name == "nt":
     default = Path(os.environ["ProgramFiles"]) / "Git/mingw64/bin/libzstd.dll"
+elif sys.platform == "darwin":
+    default = "/opt/homebrew/opt/zstd/lib/libzstd.dylib"
 else:
     default = "libzstd.so.1"
 lib = c.CDLL(os.getenv("ZEUS_LIBZSTD", str(default)))

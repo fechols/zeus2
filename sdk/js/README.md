@@ -97,7 +97,7 @@ The reader indexes IVF, WebM, MP4 and fragmented MP4. `read()` returns an encode
 
 From a checkout with `zeus-cart` on PATH, run `python sdk/js/examples.py --out target/games` to pack all 15 JavaScript examples. Append example names such as `pixi sprites video` to build just those. The script shares the native examples’ assets and pipeline files. The vectors example draws the Ionwake airship scene.
 
-Use [zeus.d.ts](zeus.d.ts) with the DOM, DOM.Iterable and ES2023 libraries and `@webgpu/types`. The DOM declarations include browser features outside the console API. For the additional static constructors in TypeScript, use `(VideoDecoder as ZeusDecoderConstructor).createQueued()` and `(AudioContext as ZeusAudioContextConstructor).createAsync()`. JavaScript calls them directly. The [API inventory](api.json) groups native calls, JavaScript entry points and exercises by capability.
+Use [zeus.d.ts](zeus.d.ts) with the DOM, DOM.Iterable and ES2023 libraries and `@webgpu/types`. The DOM declarations include browser features outside the console API. For the additional static constructors in TypeScript, use `(VideoDecoder as ZeusDecoderConstructor).createQueued()` and `(AudioContext as ZeusAudioContextConstructor).createAsync()`. JavaScript calls them directly. The [API inventory](api.json) groups native calls, JavaScript entry points and exercises by capability. The newly added [Three.js scene API](../three.md) is currently native-only and listed separately under `nativeOnly`.
 
 ## Workers and audio processors
 

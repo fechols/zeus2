@@ -6,6 +6,8 @@ use std::{collections::BTreeMap, sync::Arc};
 use std::{fs::File, path::Path};
 use wasmparser::{Parser, Validator};
 mod archive;
+#[cfg(feature = "models")]
+pub mod model;
 mod display;
 pub use display::{AspectRatio, Scaling};
 #[cfg(feature = "tool")]
@@ -82,8 +84,10 @@ pub struct Manifest {
     pub buffering: Buffering,
     #[serde(default, rename = "renderHeight", skip_serializing_if = "Option::is_none")]
     pub render_height: Option<u32>,
-    #[serde(default, rename = "maxAspectRatio", skip_serializing_if = "AspectRatio::is_default")]
-    pub max_aspect_ratio: AspectRatio,
+    #[serde(default, rename = "aspectRatio", deserialize_with = "AspectRatio::optional", skip_serializing_if = "Option::is_none")]
+    pub aspect_ratio: Option<AspectRatio>,
+    #[serde(default, rename = "maxAspectRatio", deserialize_with = "AspectRatio::optional", skip_serializing_if = "Option::is_none")]
+    pub max_aspect_ratio: Option<AspectRatio>,
     #[serde(default, deserialize_with = "Scaling::from_name", skip_serializing_if = "Scaling::is_default")]
     pub scaling: Scaling,
     #[serde(default = "display::sharpness", rename = "fsrSharpness", skip_serializing_if = "display::default_sharpness")]
@@ -150,6 +154,7 @@ impl Manifest {
                     "only JS cartridges declare additional code");
         }
         ensure!(m.render_height.is_none_or(|h| (1..=2160).contains(&h)), "renderHeight must be 1 to 2160");
+        ensure!(m.aspect_ratio.is_none() || m.max_aspect_ratio.is_none(), "choose either aspectRatio or maxAspectRatio");
         ensure!((0.0..=1.0).contains(&m.fsr_sharpness), "fsrSharpness must be 0 to 1");
         ensure!(
             m.age <= 18
@@ -391,7 +396,7 @@ pub fn pack_with_options(root: &Path, output: &Path, options: PackOptions) -> Re
     temp.persist(&dst).with_context(|| format!("cannot write {}", dst.display()))?;
     Ok(manifest)
 }
-/// Everything the player checks, then each shader in full.
+/// Everything the player checks, then each shader and model in full.
 #[cfg(feature = "tool")]
 pub fn validate(path: &Path) -> Result<Manifest> {
     let f = File::open(path).with_context(|| format!("cannot open {}", path.display()))?;
@@ -399,6 +404,14 @@ pub fn validate(path: &Path) -> Result<Manifest> {
     let cart = Cart::open(unsafe { memmap2::Mmap::map(&f)? })?;
     for name in &cart.manifest.shaders {
         shader::validate(&cart.file(name)?).with_context(|| format!("invalid SPIR-V shader {name}"))?;
+    }
+    for name in cart.archive.names() {
+        if name.rsplit_once('.').is_some_and(|(_, ext)| {
+            ext.eq_ignore_ascii_case("gltf") || ext.eq_ignore_ascii_case("glb")
+        }) {
+            cart.model(model::Input::Path(name), |_| true)
+                .with_context(|| format!("invalid glTF model {name}"))?;
+        }
     }
     Ok(cart.manifest)
 }

@@ -16,6 +16,7 @@ TARGETS = {
     "windows": "x86_64-pc-windows-msvc",
     "linux": "x86_64-unknown-linux-gnu",
     "pi": "aarch64-unknown-linux-gnu",
+    "macos": "aarch64-apple-darwin",
 }
 LIMIT = 69_000_000
 NIGHTLY = "nightly-2026-11-09"
@@ -35,6 +36,12 @@ def native(env, system, opt):
         env["CC_" + key] = env["CXX_" + key] = str(compiler)
         env["CMAKE_GENERATOR_" + key] = "Ninja"
         flags = f"/clang:-march=x86-64-v3 /clang:-O{opt} /MT"
+    elif system == "macos":
+        if sys.platform != "darwin" or platform.machine() != "arm64":
+            sys.exit("Build the macOS player on Apple Silicon.")
+        env.setdefault("CC_" + key, "clang")
+        env.setdefault("CXX_" + key, "clang++")
+        flags = f"-O{opt} -mcpu=apple-m1"
     else:
         cross = system == "pi" and platform.machine() != "aarch64"
         prefix = "aarch64-linux-gnu-" if cross else ""
@@ -92,6 +99,9 @@ def audit(path, system, env):
         unexpected = {lib for lib in libs if lib in forbidden or
                       lib.startswith(("sdl", "vcruntime", "msvcp", "api-ms-win-crt")) or
                       not (lib.startswith("api-ms-win-") or (os_lib / lib).exists())}
+    elif system == "macos":
+        libs = {line.split()[0] for line in output("otool", "-L", path).splitlines()[1:]}
+        unexpected = {lib for lib in libs if not lib.startswith(("/System/Library/", "/usr/lib/"))}
     else:
         libs = set(re.findall(r"NEEDED.*?\[([^]]+)\]", output("readelf", "-d", path)))
         unexpected = {lib for lib in libs if lib.lower().startswith("libsdl")}
@@ -117,7 +127,8 @@ def audit(path, system, env):
 
 
 def main():
-    host = "windows" if os.name == "nt" else "pi" if platform.machine() == "aarch64" else "linux"
+    host = ("macos" if sys.platform == "darwin" else "windows" if os.name == "nt"
+            else "pi" if platform.machine() == "aarch64" else "linux")
     args = argparse.ArgumentParser(description=__doc__)
     args.add_argument("--platform", choices=TARGETS, default=host)
     args.add_argument("--opt", choices=("s", "z", "2"), default="s",
@@ -127,6 +138,8 @@ def main():
     args.add_argument("--no-upx", action="store_true", help="stage an unpacked player for comparison")
     options = args.parse_args()
     system, opt = options.platform, options.opt
+    if system == "macos":
+        options.no_upx = True
     target = TARGETS[system]
     os.chdir(ROOT)
     env = os.environ.copy()
@@ -150,6 +163,11 @@ def main():
     print(f"{path}: {size:,} bytes  Rust -O{opt}  native {env['ZEUS_NATIVE_OPT']}")
     if not options.cart:
         audit(path, system, env)
+        if system == "macos":
+            # Keep the size-optimized build usable with the same signed
+            # hosts and services as the normal local development build.
+            subprocess.run([sys.executable, ROOT / "tools/macos.py", "--out", path.parent],
+                           env=dict(env, RUSTUP_TOOLCHAIN=NIGHTLY), check=True)
     if options.out:
         options.out.mkdir(exist_ok=True, parents=True)
         upx = None
@@ -163,6 +181,13 @@ def main():
                   f"UPX {player_upx.VERSION} {' '.join(settings)}")
         else:
             shutil.copy2(path, options.out)
+            if system == "macos" and not options.cart:
+                for app in ("Zeus 2.app", "Zeus 2 CLI.app"):
+                    dest = options.out / app
+                    if dest.exists():
+                        shutil.rmtree(dest)
+                    subprocess.run(["ditto", path.parent / app, dest], check=True)
+                    subprocess.run(["codesign", "--verify", "--deep", "--strict", dest], check=True)
         shutil.copy2(ROOT / "LICENSE", options.out)
         for project in ("spirv-tools", "spirv-headers"):
             shutil.copy2(ROOT / "vendor" / project / "LICENSE", options.out / (project + "-LICENSE.txt"))

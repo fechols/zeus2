@@ -7,6 +7,8 @@ pub(crate) enum Pin {
     Group(u16, usize),
     #[cfg(target_os = "linux")]
     Logical(usize),
+    #[cfg(target_os = "macos")]
+    Scheduled(usize),
 }
 struct HostCore {
     speed: u64,
@@ -29,7 +31,7 @@ fn choose(mut cores: Vec<HostCore>, allowed: impl Fn(Pin) -> bool, limit: usize)
 pub(crate) fn game(limit: usize) -> Result<Vec<Pin>> {
     #[cfg(windows)]
     let allowed = os::allowed().ok_or_else(|| anyhow::anyhow!("cannot query CPU affinity"))?;
-    #[cfg(target_os = "linux")]
+    #[cfg(unix)]
     let allowed = |_| true;
     let pins = choose(os::host(), allowed, limit);
     ensure!(!pins.is_empty(), "Turbo needs an available physical core");
@@ -308,12 +310,34 @@ mod os {
     }
 }
 
+// macOS schedules work across its performance and efficiency cores. A
+// rank is an independent thread, not a promise of hard CPU affinity.
+#[cfg(target_os = "macos")]
+mod os {
+    use super::*;
+    pub fn host() -> Vec<HostCore> {
+        (0..std::thread::available_parallelism().map_or(1, usize::from))
+            .map(|i| HostCore { speed: 1, pin: Pin::Scheduled(i), siblings: vec![] })
+            .collect()
+    }
+
+    pub fn hold(_: Pin) -> bool {
+        unsafe extern "C" {
+            fn pthread_set_qos_class_self_np(class: u32, priority: i32) -> i32;
+        }
+        // QOS_CLASS_USER_INITIATED, on the calling rank only.
+        unsafe { pthread_set_qos_class_self_np(0x19, 0) == 0 }
+    }
+}
+
 #[test]
 fn one_slot_per_allowed_core_and_one_spare_above_four() {
     #[cfg(windows)]
     let pin = |i| Pin::Group(0, 1usize << i);
     #[cfg(target_os = "linux")]
     let pin = Pin::Logical;
+    #[cfg(target_os = "macos")]
+    let pin = Pin::Scheduled;
     let host = |n: usize| {
         (0..n)
             .map(|i| HostCore {

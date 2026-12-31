@@ -14,7 +14,9 @@ December 31, 2026. The check passed on Windows x64 (RTX 5080, BC7, 15 ranks) and
 
 ## JavaScript parity
 
-**Release blocked pending hardware verification.** Shipping requires equivalent game-facing behavior across the SDK languages, existing cartridge compatibility, real-time smoke tests on all three targets and publication of paired measurements. Resolve behavior differences and crashes before signing off. Review timings, input misses and sound dropouts per workload. There is no fixed percentage target for JavaScript speed.
+**Release blocked pending JavaScript 3D support and hardware verification.** The V8 worktree’s three-platform measurements below precede the merge of Apple silicon and [threers](sdk/three.md). The new Three.js API is native-only. The [inventory](sdk/js/api.json) lists those calls under `nativeOnly`. Implement and test their JavaScript equivalents and verify the signed macOS build before release.
+
+Shipping requires equivalent game-facing behavior across the SDK languages, existing cartridge compatibility, real-time smoke tests on all three targets and publication of paired measurements. Resolve behavior differences and crashes before signing off. Review timings, input misses and sound dropouts per workload. There is no fixed percentage target for JavaScript speed.
 
 The [current results](MEASUREMENTS.md#javascript-and-wasm-on-v8) include Windows and Pi 5 runs with hardware Vulkan and normal presentation, plus WSL software Vulkan. The Windows and Pi players passed the original Chopper 2 check. Six archived wasm32 examples also matched their saved Windows results. Windows and the Pi 5 completed the automated release suite with matching SHA-256 hashes for all 28 test cartridges. The WSL software Vulkan run used the same files. Mesa logged a file-open error with an empty path during the Pi Flight comparisons. All four renders succeeded and matched their expected pair. The Pi took about 90 seconds to stop the earlier demo via the remote app manager before testing. Native Linux x64 hardware and manual device checks remain open.
 
@@ -41,7 +43,7 @@ Copy the same two cartridge directories and `tools/check-js-release.py`, `tools/
 python3 tools/check-js-release.py evidence --collect --player path/to/zeus2 --previous path/to/v0.2.1/zeus2 --chopper path/to/Chopper2-v0.2.2.zcart --tests target/parity-tests --games target/games
 ~~~
 
-Collection runs the API checks, nine C or C++ and JavaScript pairs, fixed-step Flight comparisons, four real-time pairs and the compatibility check above. Gather `windows.json`, `linux.json` and `pi.json` in one directory. Run `python3 tools/check-js-release.py evidence`, review all discrepancies and publish the hardware measurements alongside the release. Retain the reports with the corresponding player builds.
+Collection runs the API checks, nine C or C++ and JavaScript pairs, fixed-step Flight comparisons, four real-time pairs and the compatibility check above. Gather `windows.json`, `linux.json` and `pi.json` in one directory. From the matching source checkout, run `python3 tools/check-js-release.py evidence`, review all discrepancies and publish the hardware measurements alongside the release. Retain the reports with the corresponding player builds.
 
 ## 0.2.1 release
 
