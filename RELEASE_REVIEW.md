@@ -24,6 +24,32 @@ The check pins the published cartridge SHA-256 and checks the digest reported by
 
 December 31, 2026. The check passed on Windows x64 (RTX 5080, BC7, 15 ranks) and Raspberry Pi 5 (2 GB, V3D, ASTC 4×4, four ranks). The Windows player also passed the game's smoke and rank tests at 1, 2, 3, 4, 8 and 15 ranks. Fullscreen flight ran at 1920×1080 on the Pi. At 12.9 minutes a live sample reported 59.74 FPS, 119.48 Hz controls, 27 input gaps and 32 missed PCM frames. Investigate these losses during sustained play before sign-off. Under WSL with llvmpipe, both players finished 45 fixed steps and both timed out during real-time flight. Real-time verification on a hardware-accelerated Linux x64 desktop remains open.
 
+### Sustained fullscreen comparison on a 2 GB Pi 5
+
+Use the packed v0.2.1 and candidate players on the same Pi, the original v0.2.2 cartridge, a 1920×1080 display at about 60 Hz and the same active audio output. Stop other games and leave controls untouched. Keep the usual power governor and cooling. Record the OS, graphics and audio stack and any background load. Avoid profiling or taking screenshots during timed runs. Keep the original demo profile separate.
+
+Build the memory cartridges on a development machine and copy `target/pi-memory` and the scripts `tools/{check-chopper2.py,check-pi-flight.py,check-pi-memory.py,pi_telemetry.py}` to the Pi. Keep the four Python files together.
+
+~~~sh
+python3 tools/check-pi-memory.py pack target/pi-memory --cart target/checks/zeus-cart
+~~~
+
+In the desktop session on the Pi, set `old`, `new` and `cart` to the three paths. Use fresh output directories for every comparison. Allow about an hour for the flights.
+
+~~~sh
+python3 check-pi-flight.py flights --previous "$old" --player "$new" --cart "$cart"
+python3 check-chopper2.py "$new" "$old" "$cart"
+python3 check-pi-memory.py run pi-memory --player "$new" --out memory
+~~~
+
+For quick feedback use `--quick` on the flight command and a separate output directory. This records one 180-second flight per player. Pass the same flag for offline analysis. The shorter run catches startup faults and common losses. Keep the four longer runs for release sign-off.
+
+The four 900-second runs alternate v0.2.1 and the candidate. Use `--run 1` through `--run 4` to collect separately in that order. Run `python3 check-pi-flight.py flights` to reanalyse the logs and reports without replaying the game. If a flight is interrupted, preserve its logs and collect four consecutive complete flights. Odd numbers always select v0.2.1. For example, after an interrupted first run, collect `--run 2` through `--run 5` and analyse with `--first-run 2`. Keep `comparison.json`, each flight's report, log, metadata and telemetry, and the memory reports. Exclude profile data. The script checks completeness, hashes, player order, hardware path and counter continuity. Its `review` list flags worse group measurements for investigation. A completed recording alone does not qualify a release.
+
+Compare both pairs and the totals. Check control, world, flight and rendering rates, presented FPS, frame intervals, input gaps, missed PCM frames and device underruns. Inspect the affected five-second windows for recurring losses even when totals improve. Investigate startup stalls, background pressure, swapping and throttling. Require performance at least as good as the old player and block visible or audible regressions. Fix confirmed player regressions and repeat the affected checks before sign-off. Watch and listen on the actual device. Restore the original demo after testing.
+
+The Pi memory test keeps ordinary arrays live across every requested rank, verifies their contents and records separate peaks for the player and worker. It also checks safe rejection of an over-budget shared buffer, a successful small allocation and a clean relaunch. Run the multi-gigabyte address tests and the two-rank 640 MiB heap test on the larger Linux host.
+
 ## JavaScript parity
 
 **Release blocked pending JavaScript 3D support and hardware verification.** The V8 worktree’s three-platform measurements below precede the merge of Apple silicon and [threers](sdk/three.md). The new Three.js API is native-only. The [inventory](sdk/js/api.json) lists those calls under `nativeOnly`. Implement and test their JavaScript equivalents and verify the signed macOS build before release.

@@ -73,13 +73,13 @@ Zeus 2 is a **retro game console for Windows, Linux, Raspberry Pi 5 and Apple si
 
 ## Player sizes
 
-We measured the standalone V8 players built from `ef68561` on December 31, 2026. Sizes use decimal MB and exclude the SDK and licence files. See [exact byte counts and build settings](MEASUREMENTS.md#v8-player-sizes).
+We measured the standalone V8 players built from `d94886c` on December 31, 2026. Sizes use decimal MB and exclude the SDK and licence files. See [exact byte counts and build settings](MEASUREMENTS.md#v8-player-sizes).
 
 | Platform | CPU target | Unpacked player | UPX packed |
 | --- | --- | ---: | ---: |
-| Windows | x86-64-v3 | 63.66 MB | **21.59 MB** |
+| Windows | x86-64-v3 | 63.67 MB | **21.59 MB** |
 | Linux | x86-64-v3 | 67.37 MB | **21.78 MB** |
-| Raspberry Pi 5 | Cortex-A76, 64-bit Linux | 64.04 MB | **20.32 MB** |
+| Raspberry Pi 5 | Cortex-A76, 64-bit Linux | 63.98 MB | **20.32 MB** |
 
 These three players include SDL3 and need **Vulkan 1.3** for games. Windowed games require synchronized Vulkan presentation (FIFO), including with `--copy`. A software renderer can show the library and settings. For testing games on software Vulkan, such as Mesa’s lavapipe under WSL, opt in with `--software-gpu` or `ZEUS_SOFTWARE_GPU=1`. See [Security](SECURITY.md) for the implications of running game shaders on the CPU.
 

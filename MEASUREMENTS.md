@@ -2,15 +2,15 @@
 
 ## V8 player sizes
 
-December 31, 2026. We built the players from `ef68561` with the [1 GiB JavaScript heap limit](sdk/js/README.md#memory), the updated V8 boot badge and the threers renderer. These players embed V8 158.1.0 with pointer compression and the V8 sandbox. The default distribution build optimizes Rust and native code for size with fat LTO and a single Rust codegen unit. UPX 5.3.1 packs a separate copy. The build verifies an exact unpacking round trip. Each result is one executable, excluding licence files and the developer packer.
+December 31, 2026. We built the players from `d94886c` with the [1 GiB JavaScript heap limit](sdk/js/README.md#memory), the updated V8 boot badge and the threers renderer. These players embed V8 158.1.0 with pointer compression and the V8 sandbox. The default distribution build optimizes Rust and native code for size with fat LTO and a single Rust codegen unit. UPX 5.3.1 packs a separate copy. The build verifies an exact unpacking round trip. Each result is one executable, excluding licence files and the developer packer.
 
 | Platform | Before packing, bytes | Packed, bytes |
 | --- | ---: | ---: |
-| Windows x86-64-v3 | 63,664,640 | 21,594,624 |
-| Linux x86-64-v3 | 67,365,984 | 21,778,892 |
-| Pi 5 AArch64 | 64,043,872 | 20,318,356 |
+| Windows x86-64-v3 | 63,669,760 | 21,593,600 |
+| Linux x86-64-v3 | 67,370,080 | 21,778,236 |
+| Pi 5 AArch64 | 63,978,336 | 20,316,484 |
 
-The Windows limit is 69,000,000 bytes before packing. This build has 5,335,360 bytes of headroom.
+The Windows limit is 69,000,000 bytes before packing. This build has 5,330,240 bytes of headroom.
 
 ~~~sh
 python tools/build.py --out target/dist
