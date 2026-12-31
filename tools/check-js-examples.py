@@ -8,7 +8,7 @@ import tempfile
 
 ROOT = Path(__file__).resolve().parents[1]
 PLAYER = Path(os.getenv("ZEUS_PLAYER", Path(os.getenv("ZEUS_BIN", ROOT / "target/checks")) / "zeus2"))
-PICTURE = {"flight", "fxaa", "pixi", "spin", "sprites", "stress", "texture", "vectors", "video"}
+PICTURE = {"automaton", "orrery", "flight", "fxaa", "pixi", "spin", "sprites", "stress", "texture", "vectors", "video"}
 
 
 def check(args):
@@ -26,6 +26,8 @@ def check(args):
             raise RuntimeError(d)
         if name in PICTURE and not (d["image_sha256"] and d["presented"]):
             raise RuntimeError(f"{name} did not present")
+        if name in ("automaton", "orrery") and d["first_image_sha256"] == d["image_sha256"]:
+            raise RuntimeError(f"{name} animation did not advance")
         if name in ("tone", "orbit", "stress") and d["audio_peak"] <= 0.001:
             raise RuntimeError(f"{name} silent")
         if name in ("hello", "compress") and d["end_reason"] != "game_exit":

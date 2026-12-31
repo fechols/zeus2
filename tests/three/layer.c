@@ -9,7 +9,7 @@ static void report(float a, float b, float c, float d) {
 }
 static void sample(ZeusThree model) {
     float m[16] = {0};
-    zeusThreeModelMatrix(model, "Claw", m);
+    zeusThreeMatrixWorld(zeusThreeFind(model, "Claw"), m);
     report(m[0], m[1], m[12], m[13]);
 }
 static int pending = 5;
@@ -52,6 +52,12 @@ static void loaded(WebPromise promise, void *user) {
         webReady(1);
         return;
     }
+    ZeusThree mesh = zeusThreeFind(model, "Robot");
+    if (zeusThreeKind(model) != ZEUS_THREE_GROUP || zeusThreeKind(mesh) != ZEUS_THREE_SKINNED_MESH ||
+        zeusThreeBone(mesh, 3) != zeusThreeFind(model, "Claw")) {
+        webReady(1);
+        return;
+    }
     float bounds[6];
     if (!zeusThreeBounds(model, bounds) || bounds[4] - bounds[1] < 3.949f || bounds[4] - bounds[1] > 3.951f) {
         webReady(1);
@@ -72,6 +78,26 @@ static void loaded(WebPromise promise, void *user) {
     sample(model);
     zeusThreeAnimate(model, ZEUS_THREE_STOP_ALL, 0, 0, 0);
     sample(model);
+    ZeusThreeProperties claw;
+    if (!zeusThreeGet(zeusThreeBone(mesh, 3), &claw)) {
+        webReady(1);
+        return;
+    }
+    claw.flags &= ~ZEUS_THREE_QUATERNION;
+    claw.rotation[2] = .35f;
+    claw.position[0] += .25f;
+    zeusThreeUpdate(&claw, 1);
+    sample(model);
+    ZeusThreeProperties material;
+    if (!zeusThreeGet(mesh, &material)) {
+        webReady(1);
+        return;
+    }
+    material.params[2] = .375f;
+    if (!zeusThreeUpdate(&material, 1) || !zeusThreeRead(&mesh, 1, &material) || material.params[2] != .375f) {
+        webReady(1);
+        return;
+    }
     zeusThreeRelease(model);
     done();
 }

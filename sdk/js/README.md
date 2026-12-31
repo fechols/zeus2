@@ -24,6 +24,7 @@ The entry is an ES module. It can use top-level `await`. This example declares t
   "modules": ["shared.js"],
   "workers": ["worker.js"],
   "audioWorklets": ["level.js"],
+  "physicsWorklets": ["contact.js"],
   "wasmHelpers": ["filters.wasm", "geometry64.wasm"]
 }
 ```
@@ -50,7 +51,7 @@ Call `Zeus.startup(async () => { ... })` once at module entry before the first s
 
 ## Drawing and built-in modules
 
-The player supplies `zeus:pixi` and `zeus:av1` on first import and caches them in that isolate. Use static imports. Leave these names out of the manifest. Cartridges need only their own game code, assets and shaders.
+The player supplies `three`, `three/webgpu`, `three/addons/loaders/GLTFLoader.js`, `zeus:pixi` and `zeus:av1` on first import and caches them in that isolate. Use static imports. Leave these names out of the manifest. Cartridges need only their own game code, assets and shaders.
 
 ~~~js
 import { Application, Graphics } from "zeus:pixi";
@@ -67,6 +68,24 @@ const app = await Zeus.startup(async () => {
 ~~~
 
 The [Pixi-style scene](../examples/pixi/main.js) and [sprites](../examples/sprites/main.js) examples show containers, graphics, textures, animation, particles and text. Load declared KTX2 assets through `Assets.load`. Use `RenderTexture` for an offscreen target. For direct drawing use `Zeus.texture.info`, `Zeus.texture.image`, `Zeus.texture.load`, `Zeus.sprite.place` and `Zeus.sprite.nineSlice`. WebGPU also provides `configureAsync` on the canvas context and `writeBufferAsync` and `writeTextureAsync` on the queue.
+
+### Three.js r188
+
+Import `* as THREE` from `'three/webgpu'` and `{ GLTFLoader }` from `'three/addons/loaders/GLTFLoader.js'`. Use `await renderer.init()` before rendering. [Orrery](../examples/orrery/main.js) builds a scene with primitives. [Automaton](../examples/automaton/main.js) loads a skinned robot, sets shadow flags on the imported meshes and plays an animation. See the [Three.js guide](../three.md) for the 39 supported types, example code and renderer limits.
+
+## Native physics
+
+Import `R` from `"zeus:rapier2d"` or `"zeus:rapier3d"`. Each
+`new R.World(gravity)` owns the scene and its handles. Use `await world.run(120)`
+for independent simulation, `await world.flush()` to submit edits, or
+`await world.step()` to advance a paused scene. The lower-level
+`Zeus.physics.World` accepts all 50 native commands. The solver runs in
+the player. No Wasm helper or npm package is required.
+
+The [physics guide](../physics.md) covers snapshots, event queues and
+the `physicsWorklets` manifest field. The [Twin Gravity example](../examples/js-physics/game/main.js)
+draws both dimensions side by side. Pack `sdk/examples/js-physics/game`
+directly with `zeus-cart pack`.
 
 ## Reading AV1 video
 
@@ -95,9 +114,9 @@ The reader indexes IVF, WebM, MP4 and fragmented MP4. `read()` returns an encode
 
 ## Examples and types
 
-From a checkout with `zeus-cart` on PATH, run `python sdk/js/examples.py --out target/games` to pack all 15 JavaScript examples. Append example names such as `pixi sprites video` to build just those. The script shares the native examples’ assets and pipeline files. The vectors example draws the Ionwake airship scene.
+From a checkout with `zeus-cart` on PATH, run `python sdk/js/examples.py --out target/games` to pack all 17 JavaScript examples. Append example names such as `pixi sprites video` to build just those. The script shares the native examples’ assets and pipeline files. The vectors example draws the Ionwake airship scene.
 
-Use [zeus.d.ts](zeus.d.ts) with the DOM, DOM.Iterable and ES2023 libraries and `@webgpu/types`. The DOM declarations include browser features outside the console API. For the additional static constructors in TypeScript, use `(VideoDecoder as ZeusDecoderConstructor).createQueued()` and `(AudioContext as ZeusAudioContextConstructor).createAsync()`. JavaScript calls them directly. The [API inventory](api.json) groups native calls, JavaScript entry points and exercises by capability. The newly added [Three.js scene API](../three.md) is currently native-only and listed separately under `nativeOnly`.
+Use [zeus.d.ts](zeus.d.ts) with the DOM, DOM.Iterable and ES2023 libraries and `@webgpu/types`. The DOM declarations include browser features outside the console API. For the additional static constructors in TypeScript, use `(VideoDecoder as ZeusDecoderConstructor).createQueued()` and `(AudioContext as ZeusAudioContextConstructor).createAsync()`. JavaScript calls them directly. The [API inventory](api.json) groups native calls, JavaScript entry points and exercises by capability. The [3D reference](../three.json) lists the shared members and JavaScript constructors.
 
 ## Memory
 

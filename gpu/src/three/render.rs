@@ -50,6 +50,8 @@ pub(super) struct Mesh {
     count: u32,
     pub(super) bounds: Box3,
     pub(super) joint_bounds: Vec<Box3>,
+    pub(super) joints: u32,
+    pub(super) weighted: bool,
 }
 impl Mesh {
     pub(super) fn new(d: &w::Device, g: &Geometry) -> Self {
@@ -73,6 +75,11 @@ impl Mesh {
             count: g.indices.len() as u32,
             bounds,
             joint_bounds,
+            weighted: g
+                .vertices
+                .iter()
+                .all(|v| (v.weights.iter().sum::<f32>() - 1.).abs() < 0.005),
+            joints: g.vertices.iter().flat_map(|v| v.joints).max().unwrap_or(0) + 1,
         }
     }
     fn visible(&self, m: &Matrix4) -> bool {
@@ -128,7 +135,7 @@ pub(super) fn sampler(d: &w::Device, s: Sampling) -> w::Sampler {
         ..Default::default()
     })
 }
-pub(super) fn upload(d: &w::Device, q: &w::Queue, i: &Image) -> w::TextureView {
+pub(super) fn upload(d: &w::Device, q: &w::Queue, i: &Image) -> w::Texture {
     let tex = d.create_texture_with_data(
         q,
         &w::TextureDescriptor {
@@ -149,7 +156,7 @@ pub(super) fn upload(d: &w::Device, q: &w::Queue, i: &Image) -> w::TextureView {
         w::util::TextureDataOrder::LayerMajor,
         &i.pixels,
     );
-    tex.create_view(&Default::default())
+    tex
 }
 pub(super) struct Targets {
     size: [u32; 3],
@@ -321,7 +328,8 @@ impl Gpu {
                 pixels: vec![255; 4],
                 srgb: false,
             },
-        );
+        )
+        .create_view(&Default::default());
         let sampler = sampler(d, Sampling::default());
         let compare = d.create_sampler(&w::SamplerDescriptor {
             compare: Some(w::CompareFunction::LessEqual),
@@ -371,6 +379,41 @@ fn group(d: &w::Device, layout: &w::BindGroupLayout, bindings: &[w::BindingResou
     })
 }
 
+// Same 65 words as three-adapters.js. WASM graphs and V8 snapshots feed
+// the same validated draw list, lighting, skinning and shadow passes.
+#[derive(Default, Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
+#[repr(C)]
+struct Snapshot {
+    p: Props,
+    world: Mat,
+    color: [f32; 3],
+    secondary: [f32; 3],
+    kind: u32,
+    offset: u32,
+    count: u32,
+    sampling: [u32; 6],
+}
+struct Input {
+    records: Vec<Snapshot>,
+    bones: Vec<Mat>,
+}
+fn decode_sampler(bits: u32) -> Sampling {
+    let wrap = |v| match v {
+        0 => Wrap::Repeat,
+        2 => Wrap::Mirror,
+        _ => Wrap::Clamp,
+    };
+    Sampling {
+        wrap: [wrap(bits & 3), wrap((bits >> 2) & 3)],
+        linear_mag: bits & 16 != 0,
+        linear_min: bits & 32 != 0,
+        linear_mip: match (bits >> 6) & 3 {
+            0 => None,
+            1 => Some(false),
+            _ => Some(true),
+        },
+    }
+}
 struct Draw {
     asset: Arc<Asset>,
     mesh: usize,
@@ -389,7 +432,8 @@ struct List {
     env: w::TextureView,
 }
 impl List {
-    fn light(&mut self, kind: u32, p: &Props, pos: Vector3, shadows: bool) -> R<()> {
+    fn light(&mut self, item: &Snapshot, pos: Vector3, shadows: bool) -> R<()> {
+        let (kind, p) = (item.kind, &item.p);
         let i = self.frame.params[0] as usize;
         ensure(i < 16, "at most 16 Three.js lights")?;
         let target = vec3(p.target);
@@ -398,8 +442,8 @@ impl List {
         self.frame.lights[i] = Light {
             position: four(pos.to_array(), kind as f32),
             direction: four(dir.to_array(), range),
-            color: four(rgb(p.color).map(|v| v * power), decay),
-            ground: four(rgb(p.secondary).map(|v| v * power), angle.cos()),
+            color: four(item.color.map(|v| v * power), decay),
+            ground: four(item.secondary.map(|v| v * power), angle.cos()),
         };
         self.frame.params[0] += 1.;
         if shadows && p.flags & CAST != 0 && kind == DIRECTIONAL {
@@ -420,119 +464,107 @@ impl List {
     }
     fn mesh(
         &mut self,
-        n: &Node,
-        world: &Matrix4,
+        item: &Snapshot,
+        state: &State,
+        bones: &[Mat],
         external: &HashMap<u32, (w::TextureView, bool)>,
         gpu: &Gpu,
     ) -> R<()> {
-        let p = &n.data;
-        let a = n.asset.as_ref().ok_or("mesh has no geometry")?;
-        let model = &a.model;
+        let p = &item.p;
+        let n = state.get(p.id)?;
+        let (a, index) = n.geometry()?;
+        let mesh = &a.meshes[index];
         let camera = Matrix4 {
             elements: self.frame.camera,
         };
-        for (index, node) in model.nodes.iter().enumerate() {
-            if node.geometry == NONE {
-                continue;
-            }
-            ensure(self.draws.len() < 65536, "too many Three.js draws")?;
-            let mesh = &a.meshes[node.geometry as usize];
-            let mut m = *world;
-            let mut palette = 0;
-            if let Some(pose) = &n.pose {
-                if node.skin != NONE {
-                    let skin = &model.skins[node.skin as usize];
-                    ensure(
-                        self.bones.len() + skin.bones.len() <= 262144,
-                        "too many animated joints",
-                    )?;
-                    palette = self.bones.len() as u32 + 1;
-                    self.bones.extend(pose.palette(skin).map(|b| b.elements));
-                } else {
-                    m = m.multiply(&pose.matrix(index as u32));
-                }
-            }
-            let visible = palette != 0 || mesh.visible(&camera.multiply(&m));
-            if !visible && p.flags & CAST == 0 {
-                continue;
-            }
-            let material = &model.materials[node.material as usize];
-            // Keep opposite winding instances in the same batch. This bit
-            // belongs to the renderer and is never accepted from the guest.
-            const MIRRORED: u32 = 256;
-            let flags = p.flags
-                | if m.determinant() < 0. { MIRRORED } else { 0 }
-                | if material.basic { BASIC } else { 0 }
-                | if material.transparent { TRANSPARENT } else { 0 }
-                | if material.double_sided { DOUBLE } else { 0 };
-            let mut mask = 0u32;
-            let mut flip = 0u32;
-            let mut samplers = std::array::from_fn(|_| gpu.sampler.clone());
-            let maps = std::array::from_fn(|j| {
-                // WebGPU attachments have a top-left origin. Follow r188's
-                // TextureNode for each map, including cutouts in the depth pass.
-                let v = if let Some((view, render_target)) = external.get(&p.maps[j]) {
-                    if *render_target {
-                        flip |= 1 << j;
-                    }
-                    Some(view)
-                } else {
-                    a.textures.get(material.maps[j] as usize).map(|(view, sampler)| {
-                        samplers[j] = sampler.clone();
-                        view
-                    })
-                };
-                if v.is_some() {
-                    mask |= 1 << j
-                }
-                v.unwrap_or(&gpu.white).clone()
-            });
-            let tint = four(rgb(p.color), p.params[0]);
-            let color = std::array::from_fn(|j| material.color[j] * tint[j]);
-            let emission = rgb(p.secondary);
-            let [rough, metal] = if n.pose.is_some() {
-                [material.roughness, material.metalness]
-            } else {
-                [p.params[2], p.params[1]]
-            };
-            let instance = Instance {
-                model: m.elements,
-                color,
-                emission: four(
-                    std::array::from_fn(|j| material.emissive[j] + emission[j]),
-                    material.ao_intensity,
-                ),
-                surface: [rough, metal, material.cutoff.max(p.params[3]), material.normal_scale],
-                options: [flags, palette, mask, flip],
-            };
-            // Sort using the projected geometry centre. The root of a
-            // skinned mesh can be far from the vertices in the current pose.
-            let depth = if flags & TRANSPARENT == 0 {
-                0.
-            } else {
-                let center = if palette == 0 {
-                    mesh.bounds.center()
-                } else {
-                    let mut bounds = Box3::empty();
-                    for (b, elements) in mesh.joint_bounds.iter().zip(&self.bones[palette as usize - 1..]) {
-                        if !b.is_empty() {
-                            bounds = bounds.union(&b.apply_matrix4(&Matrix4 { elements: *elements }))
-                        }
-                    }
-                    bounds.center()
-                };
-                center.apply_matrix4(&camera.multiply(&m)).z
-            };
-            self.draws.push(Draw {
-                asset: a.clone(),
-                mesh: node.geometry as usize,
-                maps,
-                instance,
-                samplers,
-                depth,
-                visible,
-            });
+        let m = Matrix4 { elements: item.world };
+        let mut palette = 0;
+        if item.count > 0 {
+            ensure(
+                mesh.weighted
+                    && item.count <= 128
+                    && item.count >= mesh.joints
+                    && self.bones.len() + item.count as usize <= 262144,
+                "invalid skin palette",
+            )?;
+            let start = item.offset as usize;
+            let matrices = bones
+                .get(start..start + item.count as usize)
+                .ok_or("invalid skin range")?;
+            palette = self.bones.len() as u32 + 1;
+            self.bones.extend_from_slice(matrices);
         }
+        let visible = palette != 0 || mesh.visible(&camera.multiply(&m));
+        if !visible && p.flags & CAST == 0 {
+            return Ok(());
+        }
+        // Keep opposite winding instances in the same batch. This bit
+        // belongs to the renderer and is never accepted from the guest.
+        const MIRRORED: u32 = 256;
+        let flags = p.flags | if m.determinant() < 0. { MIRRORED } else { 0 };
+        let mut mask = 0u32;
+        let mut flip = 0u32;
+        let mut samplers = std::array::from_fn(|_| gpu.sampler.clone());
+        let maps = std::array::from_fn(|j| {
+            // WebGPU attachments have a top-left origin. Follow r188's
+            // TextureNode for each map, including cutouts in the depth pass.
+            let v = if let Some((view, render_target)) = external.get(&p.maps[j]) {
+                let mode = item.sampling[j];
+                if mode != 0 {
+                    samplers[j] = state.samplers[&decode_sampler(mode)].clone();
+                } else if let Some((_, sampler)) = n
+                    .asset
+                    .as_ref()
+                    .and_then(|owner| owner.textures.iter().find(|t| t.0 == p.maps[j]))
+                {
+                    samplers[j] = sampler.clone();
+                }
+                if *render_target || mode & 512 != 0 {
+                    flip |= 1 << j;
+                }
+                Some(view)
+            } else {
+                None
+            };
+            if v.is_some() {
+                mask |= 1 << j
+            }
+            v.unwrap_or(&gpu.white).clone()
+        });
+        let instance = Instance {
+            model: m.elements,
+            color: four(item.color, p.params[0]),
+            emission: four(item.secondary, p.params[5]),
+            surface: [p.params[2], p.params[1], p.params[3], p.params[4]],
+            options: [flags, palette, mask, flip],
+        };
+        // Sort using the projected geometry centre. The root of a
+        // skinned mesh can be far from the vertices in the current pose.
+        let depth = if flags & TRANSPARENT == 0 {
+            0.
+        } else {
+            let center = if palette == 0 {
+                mesh.bounds.center()
+            } else {
+                let mut bounds = Box3::empty();
+                for (b, elements) in mesh.joint_bounds.iter().zip(&self.bones[palette as usize - 1..]) {
+                    if !b.is_empty() {
+                        bounds = bounds.union(&b.apply_matrix4(&Matrix4 { elements: *elements }))
+                    }
+                }
+                bounds.center()
+            };
+            center.apply_matrix4(&camera.multiply(&m)).z
+        };
+        self.draws.push(Draw {
+            asset: a.clone(),
+            mesh: index,
+            maps,
+            instance,
+            samplers,
+            depth,
+            visible,
+        });
         Ok(())
     }
 }
@@ -556,7 +588,7 @@ impl Engine {
         }
         Ok(())
     }
-    fn list(&mut self, scene: u32, camera: u32, target: u32, srgb: bool) -> R<List> {
+    fn scene_input(&mut self, scene: u32, camera: u32) -> R<Input> {
         let s = self.three.get(scene)?;
         ensure(s.kind == SCENE, "expected scene")?;
         let (root, settings) = (s.object, s.data);
@@ -565,24 +597,103 @@ impl Engine {
         let (id, kind, p) = (c.object, c.kind, c.data);
         self.three.refresh(id);
         let cam = self.three.arena.nodes[id].matrix_world;
-        let eye = Vector3::ZERO.apply_matrix4(&cam);
+
         let [a, b, c, d, e, f, _, _] = p.params;
         let projection = match kind {
             PERSPECTIVE if a > 0. && a < 180. && b > 0. && c > 0. && d > c => {
                 PerspectiveCamera::new(a, b, c, d).projection_matrix()
             }
-            ORTHOGRAPHIC if a != b && c != d && f > e => {
-                OrthographicCamera::new(a, b, c, d, e, f).projection_matrix()
-            }
+            ORTHOGRAPHIC if a != b && c != d && f > e => OrthographicCamera::new(a, b, c, d, e, f).projection_matrix(),
             _ => return Err("invalid Three.js camera".into()),
         };
         let mut nodes = Vec::new();
         self.three
             .arena
             .traverse_visible(root, &mut |i, _| nodes.push(self.three.handles[&i]));
+        let mut records = vec![
+            Snapshot {
+                p: settings,
+                world: projection.elements,
+                ..Default::default()
+            },
+            Snapshot {
+                kind,
+                world: cam.elements,
+                ..Default::default()
+            },
+        ];
+        let mut bones = Vec::new();
+        for id in nodes {
+            let n = self.three.get(id)?;
+            if !matches!(n.kind, MESH | SKINNED | AMBIENT..=HEMISPHERE) {
+                continue;
+            }
+            let p = n.data;
+            let mut item = Snapshot {
+                p,
+                kind: n.kind,
+                world: self.three.arena.nodes[n.object].matrix_world.elements,
+                color: rgb(p.color),
+                secondary: rgb(p.secondary),
+                ..Default::default()
+            };
+            if n.kind == SKINNED {
+                let skin = self.three.skin(n)?;
+                item.kind = MESH;
+                item.world = Matrix4::identity().elements;
+                item.offset = bones.len() as u32;
+                item.count = skin.len() as u32;
+                ensure(bones.len() + skin.len() < 262144, "too many joints")?;
+                bones.extend(skin);
+            }
+            // Keep glTF linear factors exact unless the guest changed them.
+            if let Some(a) = &n.asset {
+                if let Some(mat) = a.model.materials.get(a.model.nodes[n.part].material as usize) {
+                    let c = mat.color[..3].try_into().unwrap();
+                    if p.color == hex(c) {
+                        item.color = c
+                    }
+                    if p.secondary == hex(mat.emissive) {
+                        item.secondary = mat.emissive
+                    }
+                }
+            }
+            records.push(item);
+        }
+        Ok(Input { records, bones })
+    }
+    fn list(&mut self, input: Input, target: u32, srgb: bool) -> R<List> {
+        let settings = input.records[0].p;
+        let projection = Matrix4 {
+            elements: input.records[0].world,
+        };
+        let kind = input.records[1].kind;
+        ensure(matches!(kind, PERSPECTIVE | ORTHOGRAPHIC), "invalid camera")?;
+        let cam = Matrix4 {
+            elements: input.records[1].world,
+        };
+        let eye = Vector3::ZERO.apply_matrix4(&cam);
         let mut external = HashMap::new();
-        for &id in &nodes {
-            for h in self.three.get(id)?.data.maps {
+        for item in &input.records {
+            ensure(
+                item.p.flags <= 255
+                    && finite(&item.world)
+                    && finite(&item.p.target)
+                    && finite(&item.p.params)
+                    && finite(&item.color)
+                    && finite(&item.secondary),
+                "invalid frame record",
+            )?;
+            for bits in item.sampling {
+                if bits != 0 {
+                    let sampling = decode_sampler(bits);
+                    self.three
+                        .samplers
+                        .entry(sampling)
+                        .or_insert_with(|| sampler(&self.device, sampling));
+                }
+            }
+            for h in item.p.maps {
                 if h != 0 && !external.contains_key(&h) {
                     let t = self.texture(h)?;
                     ensure(
@@ -624,24 +735,15 @@ impl Engine {
             shadow: 1,
             env: env.unwrap_or(&gpu.white).clone(),
         };
-        let mut visits = 0;
-        for id in nodes {
-            let n = self.three.get(id)?;
-            let m = &self.three.arena.nodes[n.object].matrix_world;
-            ensure(m.elements.iter().all(|x| x.is_finite()), "invalid world transform")?;
-            match n.kind {
-                MESH => {
-                    visits += n.asset.as_ref().map_or(0, |a| a.model.nodes.len());
-                    ensure(visits <= 131072, "too many Three.js nodes in one frame")?;
-                    list.mesh(n, m, &external, gpu)?
-                }
+        for item in &input.records[2..] {
+            match item.kind {
+                MESH => list.mesh(item, &self.three, &input.bones, &external, gpu)?,
                 AMBIENT..=HEMISPHERE => list.light(
-                    n.kind,
-                    &n.data,
-                    Vector3::ZERO.apply_matrix4(m),
+                    item,
+                    vec3(item.world[12..15].try_into().unwrap()),
                     settings.flags & SHADOWS != 0,
                 )?,
-                _ => {}
+                _ => return Err("invalid frame item".into()),
             }
         }
         list.draws.sort_by(|a, b| {
@@ -656,14 +758,46 @@ impl Engine {
         });
         Ok(list)
     }
-    pub(super) fn three_encode(
+    pub(super) fn three_encode(&mut self, scene: u32, camera: u32, encoder: u32, target: u32, keep: u32) -> R<u64> {
+        let input = self.scene_input(scene, camera)?;
+        self.encode_input(input, encoder, target, keep)
+    }
+    pub(super) fn three_snapshot(
         &mut self,
-        scene: u32,
-        camera: u32,
+        g: &Guest,
+        ptr: u32,
+        count: u32,
+        skin: u32,
+        joints: u32,
         encoder: u32,
         target: u32,
         keep: u32,
     ) -> R<u64> {
+        ensure(
+            (2..=MAX_NODES + 2).contains(&(count as usize)) && joints < 262144,
+            "excessive 3D frame",
+        )?;
+        let n = count as usize * size_of::<Snapshot>();
+        let m = joints as usize * size_of::<Mat>();
+        let _scratch = self.three.reserve((n + m) * 3)?;
+        let records = g
+            .bytes(ptr, n)?
+            .as_chunks::<{ size_of::<Snapshot>() }>()
+            .0
+            .iter()
+            .map(|chunk| bytemuck::pod_read_unaligned(chunk))
+            .collect();
+        let bones: Vec<Mat> = g
+            .bytes(skin, m)?
+            .as_chunks::<{ size_of::<Mat>() }>()
+            .0
+            .iter()
+            .map(|chunk| bytemuck::pod_read_unaligned(chunk))
+            .collect();
+        ensure(bones.iter().all(|m| finite(m)), "invalid skin matrix")?;
+        self.encode_input(Input { records, bones }, encoder, target, keep)
+    }
+    fn encode_input(&mut self, input: Input, encoder: u32, target: u32, keep: u32) -> R<u64> {
         let enc = encoder as u64;
         self.encoder(enc)?;
         let dst = self.texture(target)?;
@@ -676,7 +810,7 @@ impl Engine {
         )?;
         let fmt = dst.format();
         self.three_prepare(fmt)?;
-        let list = self.list(scene, camera, target, fmt != fmt.remove_srgb_suffix())?;
+        let list = self.list(input, target, fmt != fmt.remove_srgb_suffix())?;
         let size = [dst.width(), dst.height(), list.shadow];
         if self.three.targets.as_ref().is_none_or(|t| t.size != size) {
             let bytes = Targets::bytes(size);

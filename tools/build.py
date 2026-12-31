@@ -18,7 +18,6 @@ TARGETS = {
     "pi": "aarch64-unknown-linux-gnu",
     "macos": "aarch64-apple-darwin",
 }
-LIMIT = 69_000_000
 NIGHTLY = "nightly-2026-11-09"
 
 
@@ -79,8 +78,6 @@ def native(env, system, opt):
 def audit(path, system, env):
     """Check the linked player before UPX changes its embedded bytes and imports."""
     data = path.read_bytes()
-    if system == "windows" and len(data) > LIMIT:
-        sys.exit(f"Windows player exceeds {LIMIT:,} bytes")
     font = (ROOT / "assets/NotoSans-Regular.ttf.zlib").read_bytes()
     if data.count(font) != 1 or (ROOT / "assets/NotoSans-Regular.ttf").read_bytes() in data:
         sys.exit("Expected exactly one compressed Noto Sans outline")

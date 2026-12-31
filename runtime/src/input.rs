@@ -260,6 +260,7 @@ impl Feed {
                     {
                         let mut state = shared.input.state.lock().unwrap();
                         if !state.closed {
+                            shared.physics.pause(sample.hidden);
                             state.publish(sample)
                         }
                         shared.input.changed.notify_all();

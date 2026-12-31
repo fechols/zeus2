@@ -34,6 +34,12 @@ WORKSPACE_TEXTS = {
     "lyon_geom 1.0.20": [APACHE],
     "lyon_path 1.0.19": [APACHE],
     "lyon_tessellation 1.0.23": [APACHE],
+    "parry2d 0.31.1": [APACHE],
+    "parry3d 0.31.1": [APACHE],
+    "rapier2d 0.36.1": [APACHE],
+    "rapier3d 0.36.1": [APACHE],
+    "rstar 0.13.1": [APACHE],
+    "profiling-procmacros 1.0.18": [APACHE],
     # https://github.com/RustAudio/dasp/tree/97c3bb9b2363c0b46ac1633858bf1054fd02a980
     "dasp_sample 0.11.0": [ROOT / "assets/dasp_sample-LICENSE-MIT.txt",
                            ROOT / "assets/dasp_sample-LICENSE-APACHE.txt", APACHE],
@@ -44,6 +50,7 @@ WORKSPACE_TEXTS = {
 }
 # Compiled in from source that is not a Cargo package's own.
 NATIVE = [
+    ("Three.js r188", "MIT", ROOT / "assets/three-LICENSE.txt"),
     ("V8", "BSD-3-Clause", ROOT / "assets/v8-LICENSE.txt"),
     ("V8 notices", "see text", ROOT / "assets/v8-LICENSE.v8.txt"),
     ("V8 Strongtalk", "see text", ROOT / "assets/v8-LICENSE.strongtalk.txt"),
@@ -57,7 +64,7 @@ NATIVE = [
     ("Opus (built by opusic-sys)", "BSD-3-Clause", ROOT / "assets/opus-COPYING.txt"),
 ]
 # Those only the player has: the packer has no window, font or sound.
-PLAYER = ("V8", "SDL", "Noto Sans", "web-audio-api", "Opus", "AMD FidelityFX")
+PLAYER = ("Three.js", "V8", "SDL", "Noto Sans", "web-audio-api", "Opus", "AMD FidelityFX")
 TEXTS = re.compile(r"^(licen[sc]e|copying|notice|unlicense)", re.I)
 
 

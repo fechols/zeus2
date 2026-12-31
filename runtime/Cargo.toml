@@ -13,6 +13,8 @@ zeus-cart = { path = "../cart", features = ["models"] }
 zeus-three = { path = "../three" }
 zeus-gpu = { path = "../gpu" }
 zeus-audio = { path = "../audio" }
+zeus-physics = { path = "../physics" }
+bytemuck = "1"
 zeus-video = { path = "../video" }
 anyhow = "1"
 serde = { version = "1", features = ["derive"] }

@@ -1,6 +1,8 @@
 """Measure direct glTF loads, process startup and the worker's peak resident memory.
 
 Set ZEUS_BIN to the packer directory and use --build DIR to make three carts.
+Use --js for JavaScript or omit it for C++. JS uploads geometry on first render.
+The load interval measures the loader await. Startup includes the renderer.
 Copy the carts and this script to another device and use --prebuilt DIR to
 measure there. Supply --player to run the measurements. Windows needs psutil.
 """
@@ -19,7 +21,7 @@ ROOT = Path(__file__).resolve().parents[1]
 CASES = ("robot", "split", "textured")
 
 
-def build(folder):
+def build(folder, js=False):
     sys.path.insert(0, str(ROOT / "tests/three"))
     from fixtures import split, textured
 
@@ -45,6 +47,13 @@ def build(folder):
     source = "#include <cstdio>\n" + source.replace(
         load, '    auto start = performanceNow();\n' + load +
         '\n    char msg[80]; snprintf(msg, sizeof msg, "load_ms %.4f", performanceNow()-start); consoleLog(msg);')
+    if js:
+        source = (demo / "main.js").read_text()
+        load = "const gltf = await new GLTFLoader().loadAsync('robot.glb');"
+        assert source.count(load) == 1
+        source = source.replace("const renderer =", "await Zeus.startup(async()=>{\nconst renderer =", 1)
+        source = source.replace(load, "const start=performance.now();\n" + load +
+                                "\nconsole.log('load_ms',performance.now()-start);") + "\n});\n"
     with tempfile.TemporaryDirectory() as tmp:
         for name, files in models.items():
             game = Path(tmp) / name
@@ -52,9 +61,17 @@ def build(folder):
             (game / "manifest.json").write_bytes((demo / "game/manifest.json").read_bytes())
             for filename, contents in files.items():
                 (game / filename).write_bytes(contents)
-            src = Path(tmp) / "main.cpp"
-            src.write_text(source.replace("robot.glb", next(iter(files))))
-            subprocess.run([shell, ROOT / "sdk/build.sh", "-o", game / "main.wasm", src], check=True)
+            code = source.replace("robot.glb", next(iter(files)))
+            if js:
+                meta = game / "manifest.json"
+                manifest = json.loads(meta.read_bytes())
+                manifest.update(kind="js", entry="main.js")
+                meta.write_text(json.dumps(manifest))
+                (game / "main.js").write_text(code)
+            else:
+                src = Path(tmp) / "main.cpp"
+                src.write_text(code)
+                subprocess.run([shell, ROOT / "sdk/build.sh", "-o", game / "main.wasm", src], check=True)
             subprocess.run([packer, "pack", game, "-o", folder / (name + ".zcart")], check=True)
 
 
@@ -109,21 +126,25 @@ def main():
     folders.add_argument("--prebuilt", type=Path)
     parser.add_argument("--player", type=Path)
     parser.add_argument("--software-gpu", action="store_true")
+    parser.add_argument("--js", action="store_true", help="build the JavaScript editions")
+    parser.add_argument("--runs", type=int, default=5, help="warm runs after the first sample")
     args = parser.parse_args()
+    if args.runs < 1:
+        parser.error("Need at least one warm run")
     if args.build:
-        build(args.build)
+        build(args.build, args.js)
         if not args.player:
             return
     if not args.player:
         parser.error("--prebuilt requires --player")
     folder = args.build or args.prebuilt
-    print("case, cart bytes, first then median of five [load ms, startup ms, peak KiB, frame p50 us, p95 us], image")
+    print("case, cart bytes, first then median of warm runs [load ms, startup ms, peak KiB, frame p50 us, p95 us], image")
     with tempfile.TemporaryDirectory() as tmp:
         images = {}
         for name in CASES:
             cart = folder / (name + ".zcart")
             rows = []
-            for _ in range(6):
+            for _ in range(1 + args.runs):
                 row, digest = run(args.player.resolve(), cart, Path(tmp), args.software_gpu)
                 assert images.setdefault(name, digest) == digest
                 rows.append(row)

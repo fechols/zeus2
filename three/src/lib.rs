@@ -4,7 +4,8 @@ use threers::{core::BufferGeometry, math::Vector3};
 mod pose;
 pub use pose::Pose;
 mod import;
-pub use import::{Source, load};
+pub use import::{Source, load, texture};
+mod transfer;
 
 pub type Result<T> = std::result::Result<T, String>;
 pub const MAX_BYTES: usize = 128 << 20;
@@ -27,6 +28,7 @@ pub struct Vertex {
 
 #[derive(Default)]
 pub struct Geometry {
+    pub attributes: u32,
     pub vertices: Vec<Vertex>,
     pub indices: Vec<u32>,
 }
@@ -94,6 +96,7 @@ impl Default for Material {
     }
 }
 pub struct Node {
+    pub kind: u32,
     pub name: String,
     pub parent: u32,
     pub transform: [f32; 16],
@@ -119,6 +122,7 @@ pub struct Clip {
 pub struct Model {
     pub geometry: Vec<Geometry>,
     pub materials: Vec<Material>,
+    pub material_names: Vec<String>,
     pub images: Vec<Image>,
     pub nodes: Vec<Node>,
     pub skins: Vec<Skin>,
@@ -139,7 +143,15 @@ impl Geometry {
             b.index.as_ref().is_none_or(|indices| indices.len() <= MAX_INDICES),
             "too many triangle indices",
         )?;
+        // Preserve the original attribute layout for the JavaScript geometry.
+        // Native vertices always have generated normals, RGBA and indices.
+        let mut attributes = u32::from(b.index.is_some()) << 5;
+        attributes |= u32::from(get("color").is_some_and(|a| a.item_size == 3)) << 6;
+        for (bit, name) in ["normal", "uv", "color", "skinIndex", "skinWeight"].iter().enumerate() {
+            attributes |= u32::from(get(name).is_some()) << bit;
+        }
         let mut out = Self {
+            attributes,
             vertices: Vec::with_capacity(n),
             indices: b.index.clone().unwrap_or_else(|| (0..n as u32).collect()),
         };
@@ -239,6 +251,7 @@ impl Model {
             geometry: vec![g],
             materials: vec![Material::default()],
             nodes: vec![Node {
+                kind: 3,
                 name: String::new(),
                 parent: NONE,
                 transform: threers::math::Matrix4::identity().elements,

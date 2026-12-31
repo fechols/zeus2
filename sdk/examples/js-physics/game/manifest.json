@@ -1,0 +1,9 @@
+{
+    "version": 3,
+    "kind": "js",
+    "entry": "main.js",
+    "id": "org.zeus.example.physics",
+    "title": "Twin Gravity",
+    "renderHeight": 720,
+    "age": 0
+}

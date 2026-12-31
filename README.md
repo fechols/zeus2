@@ -64,7 +64,7 @@ Zeus 2 is a **retro game console for Windows, Linux, Raspberry Pi 5 and Apple si
 - **Memory per rank.** Each wasm32 rank can address 4 GiB and each wasm64 rank up to 16 GiB. Ordinary pthreads share one linear memory. The JavaScript entry and each Turbo rank start with a small V8 heap that grows on demand up to [1 GiB per rank](sdk/js/README.md#memory). For binary data larger than 4 GiB, JavaScript can use a typed array over memory exported by a [declared wasm64 helper](sdk/js/README.md#wasm-helpers). [Memory limits and tests](MEASUREMENTS.md#turbo-memory) cover both paths.
 - **WebGPU over Vulkan 1.3.** Custom vertex, fragment and compute shaders must be precompiled as **SPIR-V 1.6** and declared in the cartridge.
 - **Web Audio, KTX2 textures and compression** are built into the player.
-- **[Three.js scenes](sdk/three.md)** are available to C, C++23 and Rust games. Load animated `.gltf` and `.glb` models or build a scene in code. Try [Orrery](sdk/examples/orrery) and [Automaton](sdk/examples/automaton). JavaScript games can render 3D directly with WebGPU. See the [API inventory](sdk/js/api.json) for current bindings.
+- **[Three.js r188 scenes](sdk/three.md)** for JavaScript, C, C++23 and Rust cartridges. Import `three/webgpu` in JavaScript or use the native SDKs. Build scenes in code or edit meshes, materials and bones in animated `.gltf` and `.glb` files. Try [Orrery](sdk/examples/orrery) and [Automaton](sdk/examples/automaton).
 - **[Vector graphics](sdk/README.md#vector-graphics) and [sprites](sdk/README.md#pixijs).** SVG artwork and textured sprites are drawn by the console on the GPU, with a Pixi-style API for C++23, Rust and [JavaScript](sdk/js/README.md#drawing-and-built-in-modules) games.
 - **[Tiled AV1 video](sdk/README.md#av1-video)** with asynchronous WebCodecs callbacks, 8-bit SDR up to 4K and direct uploads to WebGPU textures.
 - **Sandboxed games.** Each game runs in its own restricted process. The console manages saves and file access.
@@ -72,6 +72,10 @@ Zeus 2 is a **retro game console for Windows, Linux, Raspberry Pi 5 and Apple si
 - **Runtime text rendering.** Menus draw glyphs from installed fonts. A compact Noto Sans outline serves as the menu fallback and the shared font for games.
 
 ## Player sizes
+
+With native Rapier 2D and 3D, the [Windows build](MEASUREMENTS.md#native-rapier-on-windows)
+measured **23.29 MB packed** and 68.55 MB unpacked. The table below
+records earlier builds before Rapier.
 
 We measured the standalone V8 players built from `d94886c` on December 31, 2026. Sizes use decimal MB and exclude the SDK and licence files. See [exact byte counts and build settings](MEASUREMENTS.md#v8-player-sizes).
 
@@ -186,6 +190,12 @@ The launcher hides languages that lack a supported font and falls back to Englis
 
 ## Making a game
 
+[Native Rapier physics](sdk/physics.md) runs on a separate Rust thread.
+C, C++, Rust and JavaScript cartridges can submit batches, run 2D and 3D
+worlds at fixed rates, and read the latest poses without waiting. Try
+[Twin Gravity](sdk/examples/js-physics/game/main.js) to see both dimensions
+running together.
+
 [Build the player and packer](#building) from the same checkout and put `zeus2` and `zeus-cart` on your `PATH`. The [v0.2.1 SDK](https://github.com/fechols/zeus2/releases/tag/v0.2.1) targets the earlier wasm32 player.
 
 To start a [JavaScript game](sdk/js/README.md), run the following commands, then edit `mygame/game/main.js`. The player reloads your changes when you save. You only need the two Zeus tools.
@@ -195,7 +205,7 @@ zeus-cart new --lang js mygame
 zeus-cart dev mygame
 ```
 
-Import `Sprite` from [`zeus:pixi`](sdk/js/README.md#drawing-and-built-in-modules) or `AV1Reader` from [`zeus:av1`](sdk/js/README.md#reading-av1-video). The player loads these built-in modules on demand. See the [JavaScript examples](sdk/js/README.md#examples-and-types) and [TypeScript declarations](sdk/js/zeus.d.ts).
+Import `WebGPURenderer` from [`three/webgpu`](sdk/three.md), `Sprite` from [`zeus:pixi`](sdk/js/README.md#drawing-and-built-in-modules) or `AV1Reader` from [`zeus:av1`](sdk/js/README.md#reading-av1-video). The player loads these built-in modules on demand. See the [JavaScript examples](sdk/js/README.md#examples-and-types) and [TypeScript declarations](sdk/js/zeus.d.ts).
 
 For **C17, C++23 or Rust**, install the [SDK prerequisites](sdk/README.md#what-you-need) and choose a [starter](sdk/README.md#a-first-picture). The default target is wasm32. For [native wasm64](sdk/README.md#native-wasm64), set up the threaded toolchain on x86-64 Linux or WSL and set `ZEUS_TARGET=wasm64` before creating and building the project.
 
@@ -282,7 +292,7 @@ On first use the build downloads the official UPX archive for the **build host**
 
 Native Pi builds automatically select Cortex-A76. For a Pi 5 cross-build on x64 Linux, prepare the sysroot described in [the cross-build script](tools/build-pi-cross.sh) and run `sh tools/build-pi-cross.sh --out target/dist/pi`.
 
-The pinned nightly rebuilds the Rust standard library with the target CPU and optimization flags. [The build script](tools/build.py) uses one codegen unit, fat LTO, symbol stripping and panic unwinding. It checks direct imports, the embedded outline and the active player dependency tree. It enforces a **69,000,000-byte unpacked limit** on the Windows player.
+The pinned nightly rebuilds the Rust standard library with the target CPU and optimization flags. [The build script](tools/build.py) uses one codegen unit, fat LTO, symbol stripping and panic unwinding. It checks direct imports, the embedded outline and the active player dependency tree. The build reports player sizes before and after UPX packing.
 
 For the checks below, build the player and packer in `target/release` as shown above. Install the [SDK prerequisites](sdk/README.md#what-you-need), FFmpeg and Node.js with npm. Node.js runs the Three.js reference tests. JavaScript cartridges run on the player’s own V8 engine. Use a POSIX shell such as Git Bash on Windows.
 
@@ -302,14 +312,16 @@ python tools/check-js.py
 python sdk/js/examples.py
 python tools/check-js-examples.py
 npm ci --prefix tests/three --ignore-scripts
+node tests/three/node_modules/playwright/cli.js install chromium --only-shell
 python tools/check-three.py
+python tools/check-three-js.py
 ```
 
 The [Linux CI job](.github/workflows/ci.yml) checks the generated Rust bindings, pthreads, Turbo and Three.js property transfers at both guest widths on every push and pull request. To reproduce it on Linux or WSL, install the [wasm64 toolchain](sdk/README.md#native-wasm64) and run `python3 tools/check-widths.py --widths 32 64`.
 
 Nightly and manual CI runs also exercise large memories. On a host with sufficient RAM, add `--high` to the width check to address more than 4 GiB per rank in native wasm64 and JavaScript Turbo games. Add `--large-heap` to `python3 tools/check-js.py` to hold 640 MiB of ordinary arrays in a single game and then in each of two ranks.
 
-The [Three.js checks](sdk/three.md#checking-parity) compare C, C++ and Rust cartridges against the pinned Three.js r188 package. Run [the glTF benchmark](MEASUREMENTS.md#direct-gltf-loading) to measure model loading, startup and worker memory on the target machine.
+The [Three.js checks](sdk/three.md#checking-parity) compare C, C++ and Rust against the pinned r188 package, run the same JavaScript scene in Chromium and Zeus V8, and compare native and JavaScript render samples. Run [the glTF benchmark](MEASUREMENTS.md#direct-gltf-loading) to measure model loading, startup and worker memory on the target machine.
 
 The video check requires FFmpeg. It remuxes the bundled example into IVF and ordinary and fragmented MP4, runs ordinary and Turbo cartridges, checks seeking and single-tile rejection and compares texture readback with CPU copies. Add `--threads 1 4 --tiles 2x2` to measure decoding with libaom test clips. Run again with `--tiles 2x1` for comparison.
 

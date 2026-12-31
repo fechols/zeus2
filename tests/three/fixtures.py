@@ -103,3 +103,28 @@ def swatches(folder):
                buffers=[dict(byteLength=len(data), uri="squares.bin")], bufferViews=views, accessors=accessors)
     (folder / "squares.bin").write_bytes(data)
     (folder / "swatches.gltf").write_text(json.dumps(doc))
+
+
+def animated_variants(folder, glb):
+    """One STEP channel, one quaternion spline, duplicate names and two primitives."""
+    doc, data = split(glb)
+    blob = bytearray(data)
+    clip = doc["animations"][0]
+    clip["samplers"][0]["interpolation"] = "STEP"
+    spline = clip["samplers"][1]
+    spline["interpolation"] = "CUBICSPLINE"
+    accessor = doc["accessors"][spline["output"]]
+    view = doc["bufferViews"][accessor["bufferView"]]
+    values = data[view["byteOffset"]:view["byteOffset"] + view["byteLength"]]
+    accessor["bufferView"] = len(doc["bufferViews"])
+    accessor["count"] *= 3
+    doc["bufferViews"].append(dict(buffer=0, byteOffset=len(blob), byteLength=3 * len(values)))
+    for pos in range(0, len(values), 16):
+        blob.extend(bytes(16) + values[pos:pos + 16] + bytes(16))
+    primitives = doc["meshes"][0]["primitives"]
+    primitives.append(primitives[0].copy())
+    doc["scenes"][0]["nodes"].append(len(doc["nodes"]))
+    doc["nodes"].append(dict(name="Arm"))
+    doc["buffers"][0].update(byteLength=len(blob), uri="variants.bin")
+    (folder / "variants.bin").write_bytes(blob)
+    (folder / "variants.gltf").write_text(json.dumps(doc))

@@ -1,0 +1,15 @@
+import {rapier} from "zeus:rapier";
+const RAPIER = rapier(2);
+export default RAPIER;
+export const World = RAPIER.World;
+export const RigidBodyDesc = RAPIER.RigidBodyDesc;
+export const RigidBody = RAPIER.RigidBody;
+export const ColliderDesc = RAPIER.ColliderDesc;
+export const Collider = RAPIER.Collider;
+export const Ray = RAPIER.Ray;
+export const EventQueue = RAPIER.EventQueue;
+export const ActiveEvents = RAPIER.ActiveEvents;
+export const kind = RAPIER.kind;
+export const flag = RAPIER.flag;
+export const op = RAPIER.op;
+export const status = RAPIER.status;

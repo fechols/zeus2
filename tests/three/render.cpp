@@ -21,8 +21,9 @@ static zeus::Task test() {
     right->scale.x = -1;
     scene.add(left).add(right);
 
-    auto band = make<Mesh>(make<PlaneGeometry>(7.8f, 1.f),
-                           make<MeshStandardMaterial>(Material{.color = 0x808080, .metalness = 1, .roughness = .5f}));
+    auto band =
+        make<Mesh>(plane, make<MeshStandardMaterial>(Material{.color = 0x808080, .metalness = 1, .roughness = .5f}));
+    band->geometry = make<PlaneGeometry>(7.8f, 1.f);
     auto sun = make<DirectionalLight>(0xffffff, .85f);
     sun->position.set(3, 0, 3);
     auto parent = make<Group>();

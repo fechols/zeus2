@@ -5,7 +5,6 @@
 use crate::{Error, Promise, Result, gpu, sys::*};
 use std::{
     cell::{Cell, RefCell},
-    ffi::CString,
     ops::Deref,
     ptr::null_mut,
     rc::{Rc, Weak},
@@ -116,8 +115,7 @@ impl Default for Matrix4 {
 impl Matrix4 {
     pub fn multiply(&mut self, rhs: &Self) -> &mut Self {
         let a = self.elements;
-        self.elements =
-            std::array::from_fn(|i| (0..4).map(|j| a[i % 4 + j * 4] * rhs.elements[i / 4 * 4 + j]).sum());
+        self.elements = std::array::from_fn(|i| (0..4).map(|j| a[i % 4 + j * 4] * rhs.elements[i / 4 * 4 + j]).sum());
         self
     }
 }
@@ -224,6 +222,8 @@ pub struct Node {
     children: RefCell<Vec<Object3D>>,
     parent: RefCell<Weak<Node>>,
     maps: RefCell<[Option<Texture>; 6]>,
+    material: RefCell<Option<Rc<RefCell<Material>>>>,
+    pub skeleton: Skeleton,
     pub name: RefCell<String>,
     pub position: Vector3,
     pub scale: Vector3,
@@ -271,6 +271,8 @@ impl Object3D {
             parent: RefCell::default(),
             children: RefCell::default(),
             maps: RefCell::default(),
+            material: RefCell::default(),
+            skeleton: Skeleton::default(),
             name: RefCell::default(),
             position: Vector3(Cell::new(p.position)),
             scale: Vector3(Cell::new(p.scale)),
@@ -345,6 +347,8 @@ impl Object3D {
         }
         copy.name.replace(self.name.borrow().clone());
         copy.maps.replace(self.maps.borrow().clone());
+        copy.material.replace(self.material.borrow().clone());
+        copy.skeleton.bones.replace(self.skeleton.bones.borrow().clone());
         if recursive {
             for c in self.children.borrow().iter() {
                 copy.add(&c.clone(true)?);
@@ -379,8 +383,7 @@ impl Object3D {
         }
         let mut q = Quaternion::default();
         if unsafe {
-            zeusThreeUpdate(ancestors.as_ptr(), ancestors.len())
-                && zeusThreeLookAt(self.id, x, y, z, q.0.as_mut_ptr())
+            zeusThreeUpdate(ancestors.as_ptr(), ancestors.len()) && zeusThreeLookAt(self.id, x, y, z, q.0.as_mut_ptr())
         } {
             self.quaternion.set(q);
         }
@@ -409,8 +412,81 @@ impl Object3D {
         for (i, t) in self.maps.borrow().iter().enumerate() {
             p.maps[i] = t.as_ref().map_or(null_mut(), |v| v.raw());
         }
+        if let Some(material) = self.material() {
+            let m = material.borrow();
+            p.color = m.color;
+            p.secondary = m.emissive;
+            p.flags &= !(ZEUS_THREE_TRANSPARENT | ZEUS_THREE_DOUBLE_SIDE);
+            if m.transparent {
+                p.flags |= ZEUS_THREE_TRANSPARENT
+            }
+            if m.side == DoubleSide {
+                p.flags |= ZEUS_THREE_DOUBLE_SIDE
+            }
+            p.params[..6].copy_from_slice(&[
+                m.opacity,
+                m.metalness,
+                m.roughness,
+                m.alphaTest,
+                m.normalScale,
+                m.aoMapIntensity,
+            ]);
+            p.maps = [
+                &m.map,
+                &m.normalMap,
+                &m.roughnessMap,
+                &m.metalnessMap,
+                &m.emissiveMap,
+                &m.aoMap,
+            ]
+            .map(|t| t.as_ref().map_or(null_mut(), |v| v.raw()));
+        }
         self.data.set(p);
         p
+    }
+    pub fn setGeometry(&self, geometry: &BufferGeometry) -> Result<()> {
+        let source = geometry.instantiate()?;
+        check(unsafe { zeusThreeSetGeometry(self.id, source.id) })
+    }
+    pub fn isMesh(&self) -> bool {
+        matches!(self.kind, ZEUS_THREE_MESH | ZEUS_THREE_SKINNED_MESH)
+    }
+    pub fn isSkinnedMesh(&self) -> bool {
+        self.kind == ZEUS_THREE_SKINNED_MESH
+    }
+    pub fn isBone(&self) -> bool {
+        self.kind == ZEUS_THREE_BONE
+    }
+    pub fn material(&self) -> Option<Rc<RefCell<Material>>> {
+        self.material.borrow().clone()
+    }
+    pub fn setMaterial(&self, material: &impl Shading) {
+        let (m, basic) = material.surface();
+        self.change(|p| {
+            p.flags &= !ZEUS_THREE_BASIC;
+            if basic {
+                p.flags |= ZEUS_THREE_BASIC
+            }
+        });
+        self.material.replace(Some(Rc::new(RefCell::new(m.clone()))));
+    }
+    fn animate(&self, op: u32, clip: u32, other: u32, value: f64) {
+        let mut props = Vec::new();
+        self.collect(&mut props);
+        let ids: Vec<_> = props.iter().map(|p| p.id).collect();
+        if unsafe {
+            zeusThreeUpdate(props.as_ptr(), props.len())
+                && zeusThreeAnimate(self.id, op, clip, other, value)
+                && zeusThreeRead(ids.as_ptr(), ids.len(), props.as_mut_ptr())
+        } {
+            let mut values = props.into_iter();
+            self.traverse(|obj| {
+                let p = values.next().unwrap();
+                obj.position.0.set(p.position);
+                obj.scale.0.set(p.scale);
+                obj.quaternion.set(Quaternion(p.quaternion));
+            });
+        }
     }
     fn collect(&self, out: &mut Vec<ZeusThreeProperties>) {
         out.push(self.properties());
@@ -466,9 +542,7 @@ impl Box3 {
         let mut data = Vec::new();
         root.collect(&mut data);
         let mut out = [0.; 6];
-        check(unsafe {
-            zeusThreeUpdate(data.as_ptr(), data.len()) && zeusThreeBounds(node.id, out.as_mut_ptr())
-        })?;
+        check(unsafe { zeusThreeUpdate(data.as_ptr(), data.len()) && zeusThreeBounds(node.id, out.as_mut_ptr()) })?;
         self.min.set(out[0], out[1], out[2]);
         self.max.set(out[3], out[4], out[5]);
         Ok(self)
@@ -733,6 +807,9 @@ geometry!(
 );
 #[derive(Clone)]
 pub struct Material {
+    pub name: String,
+    pub normalScale: f32,
+    pub aoMapIntensity: f32,
     pub color: Color,
     pub emissive: Color,
     pub metalness: f32,
@@ -751,6 +828,9 @@ pub struct Material {
 impl Default for Material {
     fn default() -> Self {
         Self {
+            name: String::new(),
+            normalScale: 1.,
+            aoMapIntensity: 1.,
             color: 0xffffff,
             emissive: 0,
             metalness: 0.,
@@ -799,61 +879,120 @@ impl Mesh {
         mesh.setMaterial(material);
         Ok(mesh)
     }
-    pub fn setMaterial(&self, material: &impl Shading) {
-        let (m, basic) = material.surface();
-        self.change(|p| {
-            p.color = m.color;
-            p.secondary = m.emissive;
-            p.flags &= !(ZEUS_THREE_BASIC | ZEUS_THREE_TRANSPARENT | ZEUS_THREE_DOUBLE_SIDE);
-            if basic {
-                p.flags |= ZEUS_THREE_BASIC
-            }
-            if m.transparent {
-                p.flags |= ZEUS_THREE_TRANSPARENT
-            }
-            if m.side == DoubleSide {
-                p.flags |= ZEUS_THREE_DOUBLE_SIDE
-            }
-            p.params[..4].copy_from_slice(&[m.opacity, m.metalness, m.roughness, m.alphaTest]);
-        });
-        self.maps.replace([
-            m.map.clone(),
-            m.normalMap.clone(),
-            m.roughnessMap.clone(),
-            m.metalnessMap.clone(),
-            m.emissiveMap.clone(),
-            m.aoMap.clone(),
-        ]);
-    }
 }
 
-pub struct Bone {
-    pub name: String,
-    pub matrixWorld: Matrix4,
+pub type Bone = Object3D;
+#[derive(Default)]
+pub struct Skeleton {
+    bones: RefCell<Vec<Weak<Node>>>,
 }
-pub struct Skeleton(Object3D);
 impl Skeleton {
+    pub fn bones(&self) -> Vec<Bone> {
+        self.bones
+            .borrow()
+            .iter()
+            .filter_map(Weak::upgrade)
+            .map(Object3D)
+            .collect()
+    }
     pub fn getBoneByName(&self, key: &str) -> Option<Bone> {
-        let name = CString::new(key).ok()?;
-        let mut m = Matrix4::default();
-        unsafe { zeusThreeModelMatrix(self.0.id, name.as_ptr(), m.elements.as_mut_ptr()) }.then(|| Bone {
-            name: key.into(),
-            matrixWorld: m,
-        })
+        self.bones().into_iter().find(|bone| *bone.name.borrow() == key)
     }
 }
-pub struct SkinnedMesh {
-    pub skeleton: Skeleton,
+pub type SkinnedMesh = Object3D;
+
+#[derive(Default)]
+struct Import {
+    bones: std::collections::HashMap<u32, Weak<Node>>,
+    materials: std::collections::HashMap<u32, Rc<RefCell<Material>>>,
 }
-impl AsRef<Object3D> for SkinnedMesh {
-    fn as_ref(&self) -> &Object3D {
-        self
+impl Import {
+    fn name(id: u32, material: bool) -> Result<String> {
+        let mut bytes = vec![0u8; 1025];
+        let n = unsafe {
+            if material {
+                zeusThreeMaterialName(id, bytes.as_mut_ptr().cast(), bytes.len())
+            } else {
+                zeusThreeName(id, bytes.as_mut_ptr().cast(), bytes.len())
+            }
+        };
+        bytes.truncate(n.saturating_sub(1));
+        String::from_utf8(bytes).map_err(|_| Error(WEB_INVALID))
     }
-}
-impl Deref for SkinnedMesh {
-    type Target = Object3D;
-    fn deref(&self) -> &Object3D {
-        &self.skeleton.0
+    fn material(&mut self, id: u32, p: ZeusThreeProperties) -> Result<Rc<RefCell<Material>>> {
+        let key = unsafe { zeusThreeMaterialIndex(id) };
+        if let Some(m) = self.materials.get(&key) {
+            return Ok(m.clone());
+        }
+        let mut maps = p.maps.into_iter().map(|t| unsafe {
+            if t.is_null() {
+                return Ok(None);
+            }
+            wgpuTextureAddRef(t);
+            gpu::Texture::adopt(t).map(|t| Some(Rc::new(t)))
+        });
+        let m = Rc::new(RefCell::new(Material {
+            name: Self::name(id, true)?,
+            color: p.color,
+            emissive: p.secondary,
+            opacity: p.params[0],
+            metalness: p.params[1],
+            roughness: p.params[2],
+            alphaTest: p.params[3],
+            normalScale: p.params[4],
+            aoMapIntensity: p.params[5],
+            side: if p.flags & ZEUS_THREE_DOUBLE_SIDE != 0 {
+                DoubleSide
+            } else {
+                FrontSide
+            },
+            transparent: p.flags & ZEUS_THREE_TRANSPARENT != 0,
+            map: maps.next().unwrap()?,
+            normalMap: maps.next().unwrap()?,
+            roughnessMap: maps.next().unwrap()?,
+            metalnessMap: maps.next().unwrap()?,
+            emissiveMap: maps.next().unwrap()?,
+            aoMap: maps.next().unwrap()?,
+        }));
+        self.materials.insert(key, m.clone());
+        Ok(m)
+    }
+    fn node(&mut self, id: u32) -> Result<Object3D> {
+        check(id != 0)?;
+        let obj = Object3D::adopt(unsafe { zeusThreeKind(id) }, id)?;
+        obj.name.replace(Self::name(id, false)?);
+        if obj.isBone() {
+            self.bones.insert(id, Rc::downgrade(&obj.0));
+        }
+        if obj.isMesh() {
+            obj.material.replace(Some(self.material(id, obj.data.get())?));
+        }
+        for i in 0.. {
+            let child = unsafe { zeusThreeChild(id, i) };
+            if child == 0 {
+                break;
+            }
+            let next = self.node(unsafe { zeusThreeRetain(child) })?;
+            next.parent.replace(Rc::downgrade(&obj.0));
+            obj.children.borrow_mut().push(next);
+        }
+        Ok(obj)
+    }
+    fn scene(&mut self, id: u32) -> Result<Group> {
+        let root = self.node(id)?;
+        root.traverse(|node| {
+            if node.isSkinnedMesh() {
+                for i in 0.. {
+                    let id = unsafe { zeusThreeBone(node.id, i) };
+                    if id == 0 {
+                        break;
+                    }
+                    node.skeleton.bones.borrow_mut().push(self.bones[&id].clone());
+                }
+            }
+        });
+        root.updateMatrixWorld()?;
+        Ok(root)
     }
 }
 pub struct AnimationClip {
@@ -861,7 +1000,7 @@ pub struct AnimationClip {
     index: u32,
 }
 pub struct GLTF {
-    pub scene: SkinnedMesh,
+    pub scene: Group,
     pub animations: Vec<AnimationClip>,
 }
 pub struct GLTFLoader;
@@ -870,10 +1009,7 @@ impl GLTFLoader {
         crate::path(url, |path| {
             Promise::wrap(unsafe { zeusThreeLoadAsync(path) }, |p| {
                 let id = unsafe { webPromiseTakeThreeModel(p) };
-                let root = Object3D::adopt(ZEUS_THREE_MESH, id)?;
-                let scene = SkinnedMesh {
-                    skeleton: Skeleton(root),
-                };
+                let scene = Import::default().scene(id)?;
                 let mut animations = Vec::new();
                 for index in 0..unsafe { zeusThreeClipCount(id) } {
                     let n = unsafe { zeusThreeClipName(id, index, null_mut(), 0) };
@@ -897,7 +1033,7 @@ pub struct AnimationAction {
 }
 impl AnimationAction {
     fn command(&self, op: u32, value: f64, other: u32) -> &Self {
-        unsafe { zeusThreeAnimate(self.root.id, op, self.index, other, value) };
+        self.root.animate(op, self.index, other, value);
         self
     }
     pub fn play(&self) -> &Self {
@@ -956,15 +1092,15 @@ impl AnimationMixer {
             .clone()
     }
     pub fn update(&self, dt: f64) -> &Self {
-        unsafe { zeusThreeAnimate(self.root.id, ZEUS_THREE_UPDATE, 0, 0, dt) };
+        self.root.animate(ZEUS_THREE_UPDATE, 0, 0, dt);
         self
     }
     pub fn setTime(&self, t: f64) -> &Self {
-        unsafe { zeusThreeAnimate(self.root.id, ZEUS_THREE_SET_TIME, 0, 0, t) };
+        self.root.animate(ZEUS_THREE_SET_TIME, 0, 0, t);
         self
     }
     pub fn stopAllAction(&self) -> &Self {
-        unsafe { zeusThreeAnimate(self.root.id, ZEUS_THREE_STOP_ALL, 0, 0, 0.) };
+        self.root.animate(ZEUS_THREE_STOP_ALL, 0, 0, 0.);
         self
     }
 }

@@ -23,6 +23,7 @@ FAMILIES = {
                  "Zeus.canvas.requestPointerLock document.exitPointerLock addEventListener removeEventListener",
                  "input services flight"),
     "promises": ("Promise AbortController GPUDevice.lost Zeus.startup Zeus.Buffer Zeus.BufferBuilder", "services gpu"),
+    "physics": ("Zeus.physics zeus:rapier2d zeus:rapier3d", "physics js-physics"),
     "turbo": ("Zeus.mpi", "turbo flight js-turbo"),
     "workers": ("Worker SharedArrayBuffer Atomics AudioWorkletNode", "js-workers stress"),
     "graphics": ("navigator.gpu GPUDevice GPUBuffer GPUTexture GPUCommandEncoder GPUCanvasContext "
@@ -36,8 +37,10 @@ FAMILIES = {
     "vectors": ("Zeus.vector", "gpu vectors"),
     "sprites": ("Zeus.sprite Zeus.vector zeus:pixi", "gpu scene sprites"),
     "scenes": ("zeus:pixi", "scene pixi sprites"),
+    "three": ("WebGPURenderer GLTFLoader TextureLoader AnimationMixer", "orrery automaton"),
 }
-HEADERS = {"av1": "container", "webpromise": "promises", "turbo": "turbo", "webaudio": "audio",
+HEADERS = {**dict.fromkeys(("rapier", "rapier_math", "zeus_physics", "rapier2d", "rapier3d"), "physics"),
+           "zeus_three": "three", "av1": "container", "webpromise": "promises", "turbo": "turbo", "webaudio": "audio",
            "webcodecs": "codecs", "webgpu_ext": "graphics", "zeus_sprite": "sprites", "zeus_vector": "vectors"}
 
 
@@ -61,7 +64,7 @@ def family(stem, fn):
 
 def inventory():
     groups = {}
-    source = "\n".join(p.read_text(encoding="utf8") for p in sorted(JS.glob("*.js")))
+    source = "\n".join(p.read_text(encoding="utf8") for p in sorted(JS.glob("*.js")) if p.name != "three-bundle.js")
     for name, (entries, tests) in FAMILIES.items():
         for entry in entries.split():
             symbol = entry.split(".")[-1]
@@ -73,13 +76,7 @@ def inventory():
                     (SDK / f"examples/{test}/game/main.js").is_file()):
                 raise SystemExit(f"Missing exercise for {test}")
         groups[name] = dict(js=entries.split(), exercises=tests.split(), native=[])
-    # Surface native-only additions separately until there are JS bindings
-    # and executable exercises. Never count an empty mapping as coverage.
-    pending = {}
-    for path in sorted((SDK / "include").glob("*.h")):
-        if path.stem == "zeus_three":
-            pending[path.name] = header_symbols(path)
-            continue
+    for path in sorted([*(SDK / "include").glob("*.h"), *(SDK / "include/rapier").glob("*.h")]):
         for fn in header_symbols(path):
             if fn != "zeus_turbo":  # private raw transport behind the inline calls
                 groups[family(path.stem, fn)]["native"].append(fn)
@@ -89,12 +86,33 @@ def inventory():
         group["native"].sort()
     modules = {}
     types = (SDK / "js/zeus.d.ts").read_text(encoding="utf8")
-    for module in ("pixi", "av1"):
+    for k, body in re.findall(r"(\w+): Object.freeze\(\{([^}]+)", (JS / "physics-abi.js").read_text()):
+        for field in re.findall(r"(\w+: \d+),", body):
+            if field + ";" not in types:
+                raise SystemExit(f"Missing physics type for {k}.{field}")
+    for module in ("pixi", "av1", "rapier", "rapier2d", "rapier3d"):
         exported = re.findall(r"^export (?:class|const|function) (\w+)", (JS / f"{module}.js").read_text(encoding="utf8"), re.M)
         for name in exported:
             if not re.search(r"\bexport (?:class|const|function) " + name + r"\b", types):
                 raise SystemExit(f"No type declaration for {module}.{name}")
         modules["zeus:" + module] = sorted(exported)
+    spec = json.loads((SDK / "three.json").read_text(encoding="utf8"))
+    # Keep new, unmapped 3D calls in the release review until included in
+    # the cross-language contract and its executable exercises.
+    pending = {}
+    mapped = {name for value in spec["c"].values() for name in (value if isinstance(value, list) else [value])}
+    if missing := sorted(set(groups["three"]["native"]) - mapped):
+        pending["zeus_three.h"] = missing
+    for name in spec["js"]["constants"]:
+        if not re.search(r"\b" + name + r"\s*:", types):
+            raise SystemExit(f"No Three.js declaration for {name}")
+    core = (set(spec["classes"]) - {"GLTFLoader", "WebGPURenderer"}) | set(spec["constants"]) | set(spec["js"]["constants"])
+    modules[spec["coreModule"]] = sorted(core)
+    modules[spec["module"]] = sorted(core | {"WebGPURenderer"})
+    modules[spec["addon"]["GLTFLoader"]] = ["GLTFLoader"]
+    for name in spec["classes"]:
+        if not re.search(r"\bexport class " + name + r"\b", types):
+            raise SystemExit(f"No Three.js declaration for {name}")
     wrappers = {}
     for path in sorted((SDK / "rust/src").glob("*.rs")):
         wrappers[path.name] = sorted(set(re.findall(
