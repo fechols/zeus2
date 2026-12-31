@@ -70,7 +70,7 @@ EOF
 )
 objects=$cache/${key%% *}
 mkdir -p "$objects"
-for part in promise web webgpu webgpu_stubs webaudio webaudio_stubs webcodecs av1 vector sprite three; do
+for part in promise web webgpu webgpu_stubs webaudio webaudio_stubs webcodecs av1 vector sprite three physics; do
     obj=$objects/$part.o
     if [ ! -s "$obj" ]; then
         # Builds at the same time see the whole object or none.

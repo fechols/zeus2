@@ -41,6 +41,9 @@ def indexed():
                  "runtime/src/engine/js/three-bundle.js", "runtime/src/engine/js/three-adapters.js",
                  "runtime/src/engine/js/three-core.js", "runtime/src/engine/js/three-bridge.js",
                  "assets/three-LICENSE.txt", "tests/three/bundle.mjs", "sdk/three.json",
+                 "physics/Cargo.toml", "physics-abi/Cargo.toml", "runtime/src/physics.rs",
+                 "sdk/physics.md", "sdk/physics/fall.rs", "sdk/physics/fall.c", "sdk/physics/fall.cpp",
+                 "runtime/src/engine/js/physics.js", "sdk/lib/physics.c", "sdk/include/rapier/records.h",
                  "runtime/src/engine/js/sprite.js", "sdk/js/zeus.d.ts", "sdk/js/api.json"):
         if path not in entries:
             raise SystemExit(f"Missing source {path}. Check submodules and stage new files.")

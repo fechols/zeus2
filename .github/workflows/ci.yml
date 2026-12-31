@@ -93,6 +93,7 @@ jobs:
             python3 sdk/js/examples.py
             python3 tools/check-js-examples.py --software-gpu
             python3 tools/check-widths.py --widths 32 --software-gpu
+            python3 tools/check-physics.py --widths 32 --software-gpu
           fi
       - name: Packed player and worker isolation
         run: python tools/check-upx.py

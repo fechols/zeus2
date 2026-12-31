@@ -1,4 +1,5 @@
 #include <web.h>
+#include <rapier/zeus_physics.h>
 #include <webaudio.h>
 #include <webcodecs.h>
 #include <av1.h>

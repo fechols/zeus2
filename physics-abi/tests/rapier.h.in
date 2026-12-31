@@ -1,0 +1,347 @@
+#pragma once
+#include <rapier/zeus_physics.h>
+#include <string.h>
+#define R@_DIMENSION @
+#ifndef RAPIER_CALL
+#define RAPIER_CALL
+#endif
+typedef float R@Real;
+typedef uint32_t R@Bool;
+typedef uint32_t R@Status;
+typedef struct R@World R@World;
+typedef struct R@PhysicsHooks R@PhysicsHooks;
+typedef struct R@EventCollector R@EventCollector;
+typedef struct R@RigidBodyHandle { R@World *world; uint32_t index, generation; } R@RigidBodyHandle;
+typedef struct R@ColliderHandle { R@World *world; uint32_t index, generation; } R@ColliderHandle;
+enum { R@_OK = 0, R@_DYNAMIC = 0, R@_FIXED = 1, R@_KINEMATIC_POSITION_BASED = 2,
+       R@_KINEMATIC_VELOCITY_BASED = 3, R@_COLLISION_EVENTS = 1, R@_CONTACT_FORCE_EVENTS = 2,
+       R@_SHAPE_DESC_BALL = 0, R@_SHAPE_DESC_CUBOID = 1 };
+#if @ == 2
+typedef struct R@Vector { float x,y; } R@Vector;
+typedef struct R@Rotation { float angle; } R@Rotation;
+typedef float R@AngVector;
+static inline R@Vector r@Vector(float x, float y) { R@Vector ret = {x,y}; return ret; }
+#else
+typedef struct R@Vector { float x,y,z; } R@Vector;
+typedef struct R@Rotation { float x,y,z,w; } R@Rotation;
+typedef R@Vector R@AngVector;
+static inline R@Vector r@Vector(float x, float y, float z) { R@Vector ret = {x,y,z}; return ret; }
+#endif
+typedef struct R@Pose { R@Vector translation; R@Rotation rotation; } R@Pose;
+typedef struct R@RigidBodyDesc {
+    R@Pose position;
+    R@Vector linvel;
+    R@AngVector angvel;
+    uint32_t bodyType;
+    float gravityScale, linearDamping, angularDamping, additionalMass;
+    R@Bool canSleep, sleeping, ccdEnabled;
+} R@RigidBodyDesc;
+typedef struct R@ShapeDesc { uint32_t kind; R@Vector a; float radius; } R@ShapeDesc;
+typedef struct R@ColliderDesc {
+    R@ShapeDesc shape;
+    R@Pose position;
+    float density, friction, restitution;
+    R@Bool isSensor;
+    uint32_t activeHooks, activeEvents;
+    float contactForceEventThreshold;
+} R@ColliderDesc;
+
+static inline R@World *r@NewWorld(void) {
+    return (R@World *)(uintptr_t)zeusPhysicsValue(@, ZP_CALL_NEW, NULL, 0);
+}
+static inline R@Status r@FreeWorld(R@World *world) {
+    if (!world) return R@_OK;
+    uint64_t arg = (uintptr_t)world;
+    zeusPhysicsValue(@, ZP_CALL_FREE, &arg, 1);
+    return zeusPhysicsStatus();
+}
+static inline ZpTicket r@ZeusSubmit(R@World *world, const ZpCommand *cmd, uint32_t count,
+                                    const float *data, uint32_t floats, uint32_t steps) {
+    const uint64_t a[] = {(uintptr_t)world, (uintptr_t)cmd, count, (uintptr_t)data, floats, steps};
+    return zeusPhysicsValue(@, ZP_CALL_SUBMIT, a, 6);
+}
+static inline ZpTicket r@ZeusTicks(R@World *world, uint32_t steps) {
+    return r@ZeusSubmit(world, NULL, 0, NULL, 0, steps);
+}
+static inline ZpTicket r@ZeusRun(R@World *world, uint32_t hz) {
+    ZpCommand cmd;
+    memset(&cmd, 0, sizeof cmd);
+    cmd.op = hz ? ZP_OP_RUN : ZP_OP_PAUSE;
+    cmd.a = hz;
+    return r@ZeusSubmit(world, &cmd, 1, NULL, 0, 0);
+}
+static inline ZpTicket r@ZeusSetHook(R@World *world, ZpHook fn, void *userdata) {
+    return zeusPhysicsSetHook(@, (uint32_t)(uintptr_t)world, fn, userdata);
+}
+static inline ZpTicket r@ZeusCapture(R@World *world) {
+    uint64_t arg = (uintptr_t)world;
+    return zeusPhysicsValue(@, ZP_CALL_CAPTURE, &arg, 1);
+}
+static inline R@World *r@ZeusRestore(ZpTicket ticket) {
+    uint64_t arg = ticket;
+    return (R@World *)(uintptr_t)zeusPhysicsValue(@, ZP_CALL_RESTORE, &arg, 1);
+}
+static inline R@Status r@ZeusPoll(ZpTicket ticket) {
+    uint64_t arg = ticket;
+    R@Status result = zeusPhysicsValue(@, ZP_CALL_POLL, &arg, 1);
+    return zeusPhysicsStatus() ? zeusPhysicsStatus() : result;
+}
+static inline WebPromise r@ZeusPromise(ZpTicket ticket) { return zeusPhysicsPromise(@, ticket); }
+static inline ZpTicket r@ZeusTakeTicket(WebPromise p) { return zeusPhysicsTakeTicket(p, @); }
+static inline R@Status r@ZeusWait(ZpTicket ticket) { return zeusPhysicsWait(@, ticket); }
+static inline R@Status r@ZeusRelease(ZpTicket ticket) {
+    uint64_t arg = ticket;
+    zeusPhysicsValue(@, ZP_CALL_RELEASE, &arg, 1);
+    return zeusPhysicsStatus();
+}
+static inline uint32_t r@ZeusResults(ZpTicket ticket, ZpResultRecord *to, uint32_t room) {
+    const uint64_t a[] = {ticket, (uintptr_t)to, room};
+    return zeusPhysicsValue(@, ZP_CALL_RESULTS, a, 3);
+}
+static inline uint32_t r@ZeusEvents(R@World *world, ZpEvent *to, uint32_t room) {
+    const uint64_t a[] = {(uintptr_t)world, (uintptr_t)to, room};
+    return zeusPhysicsValue(@, ZP_CALL_EVENTS, a, 3);
+}
+static inline uint32_t r@ZeusRead(R@World *world, ZpFrame *frame, ZpBodyState *to, uint32_t room) {
+    const uint64_t a[] = {(uintptr_t)world, (uintptr_t)frame, (uintptr_t)to, room};
+    return zeusPhysicsValue(@, ZP_CALL_READ, a, 4);
+}
+static inline uint32_t r@ZeusParticles(R@World *world, ZpFrame *frame, ZpParticle *to, uint32_t room) {
+    const uint64_t a[] = {(uintptr_t)world, (uintptr_t)frame, (uintptr_t)to, room};
+    return zeusPhysicsValue(@, ZP_CALL_PARTICLES, a, 4);
+}
+static inline uint32_t r@ZeusLines(R@World *world, ZpFrame *frame, ZpLine *to, uint32_t room) {
+    const uint64_t a[] = {(uintptr_t)world, (uintptr_t)frame, (uintptr_t)to, room};
+    return zeusPhysicsValue(@, ZP_CALL_LINES, a, 4);
+}
+static inline void r@ZeusInterpolate(const ZpBodyState *s, float alpha, float p[4], float q[4]) {
+    zeusPhysicsInterpolate(@, s, alpha, p, q);
+}
+
+/* Blocking compatibility helpers. Use the batched API in gameplay loops. */
+static inline ZpResultRecord r@ZeusOne(R@World *world, ZpCommand *cmd) {
+    ZpResultRecord result;
+    memset(&result, 0, sizeof result);
+    ZpTicket t = r@ZeusSubmit(world, cmd, 1, NULL, 0, 0);
+    if (!t) { result.status = zeusPhysicsStatus(); return result; }
+    result.status = r@ZeusWait(t);
+    if (!result.status && r@ZeusResults(t, &result, 1) != 1) result.status = zeusPhysicsStatus();
+    r@ZeusRelease(t);
+    return result;
+}
+static inline R@Status r@SetGravity(R@World *world, R@Vector g) {
+    ZpCommand c;
+    memset(&c, 0, sizeof c);
+    c.op = ZP_OP_GRAVITY;
+    memcpy(c.p, &g, sizeof g);
+    return r@ZeusOne(world, &c).status;
+}
+static inline R@Status r@SetTimeStep(R@World *world, float dt) {
+    ZpCommand c;
+    memset(&c, 0, sizeof c);
+    c.op = ZP_OP_TIMESTEP;
+    c.params[0] = dt;
+    return r@ZeusOne(world, &c).status;
+}
+static inline R@Status r@Step(R@World *world, const R@PhysicsHooks *hooks, const R@EventCollector *events) {
+    if (hooks || events) return ZP_STATUS_UNSUPPORTED;
+    ZpTicket t = r@ZeusTicks(world, 1);
+    if (!t) return zeusPhysicsStatus();
+    R@Status result = r@ZeusWait(t);
+    r@ZeusRelease(t);
+    return result;
+}
+static inline R@RigidBodyDesc r@ZeusBodyDesc(uint32_t type) {
+    R@RigidBodyDesc d;
+    memset(&d, 0, sizeof d);
+    d.canSleep = 1;
+    d.gravityScale = 1;
+    d.bodyType = type;
+#if @ == 3
+    d.position.rotation.w = 1;
+#endif
+    return d;
+}
+static inline R@RigidBodyDesc r@DynamicRigidBodyDesc(void) { return r@ZeusBodyDesc(0); }
+static inline R@RigidBodyDesc r@FixedRigidBodyDesc(void) { return r@ZeusBodyDesc(1); }
+static inline R@RigidBodyDesc r@KinematicPositionBasedRigidBodyDesc(void) { return r@ZeusBodyDesc(2); }
+static inline R@RigidBodyDesc r@KinematicVelocityBasedRigidBodyDesc(void) { return r@ZeusBodyDesc(3); }
+static inline R@RigidBodyHandle r@InsertRigidBody(R@World *world, const R@RigidBodyDesc *d) {
+    ZpCommand c;
+    memset(&c, 0, sizeof c);
+    c.op = ZP_OP_BODY;
+    c.kind = d->bodyType;
+    c.flags = (d->ccdEnabled ? ZP_FLAG_CCD : 0) | (d->canSleep ? 0 : ZP_FLAG_NO_SLEEP);
+    c.params[0] = d->linearDamping;
+    c.params[1] = d->angularDamping;
+    c.params[2] = d->additionalMass;
+    c.a = 1;
+    c.params[3] = d->gravityScale;
+    if (d->sleeping) c.flags |= ZP_FLAG_SLEEPING;
+    memcpy(c.p, &d->position.translation, sizeof d->position.translation);
+    memcpy(c.q, &d->position.rotation, sizeof d->position.rotation);
+    memcpy(c.v, &d->linvel, sizeof d->linvel);
+    memcpy(c.w, &d->angvel, sizeof d->angvel);
+    ZpResultRecord r = r@ZeusOne(world, &c);
+    R@RigidBodyHandle h = {world, r.status ? 0 : r.id, (uint32_t)(uintptr_t)world};
+    return h;
+}
+static inline R@ColliderDesc r@BallColliderDesc(float radius) {
+    R@ColliderDesc d;
+    memset(&d, 0, sizeof d);
+    d.shape.radius = radius;
+    d.density = 1;
+    d.friction = 0.5f;
+#if @ == 3
+    d.position.rotation.w = 1;
+#endif
+    return d;
+}
+static inline R@ColliderDesc r@CuboidColliderDesc(R@Vector half) {
+    R@ColliderDesc d = r@BallColliderDesc(0);
+    d.shape.kind = R@_SHAPE_DESC_CUBOID;
+    d.shape.a = half;
+    return d;
+}
+static inline R@ColliderHandle r@ZeusInsert(R@World *world, uint32_t parent, const R@ColliderDesc *d) {
+    ZpCommand c;
+    memset(&c, 0, sizeof c);
+    c.op = ZP_OP_COLLIDER;
+    c.kind = d->shape.kind == R@_SHAPE_DESC_CUBOID ? ZP_KIND_BOX : ZP_KIND_BALL;
+    c.a = parent;
+    if (c.kind == ZP_KIND_BOX) memcpy(c.params, &d->shape.a, sizeof d->shape.a);
+    else c.params[0] = d->shape.radius;
+    c.params[3] = d->friction;
+    c.params[4] = d->restitution;
+    c.params[5] = d->density;
+    c.params[6] = d->contactForceEventThreshold;
+    c.flags = (d->isSensor ? ZP_FLAG_SENSOR : 0) | (d->activeHooks ? ZP_FLAG_HOOKS : 0)
+        | (d->activeEvents & 1 ? ZP_FLAG_EVENTS : 0) | (d->activeEvents & 2 ? ZP_FLAG_FORCES : 0);
+    memcpy(c.p, &d->position.translation, sizeof d->position.translation);
+    memcpy(c.q, &d->position.rotation, sizeof d->position.rotation);
+    ZpResultRecord r = r@ZeusOne(world, &c);
+    R@ColliderHandle h = {world, r.status ? 0 : r.id, (uint32_t)(uintptr_t)world};
+    return h;
+}
+static inline R@ColliderHandle r@InsertCollider(R@RigidBodyHandle body, const R@ColliderDesc *d) {
+    if (!body.index || body.generation != (uint32_t)(uintptr_t)body.world) {
+        R@ColliderHandle none = {NULL, 0, 0};
+        return none;
+    }
+    return r@ZeusInsert(body.world, body.index, d);
+}
+static inline R@ColliderHandle r@InsertColliderWithoutParent(R@World *world, const R@ColliderDesc *d) {
+    return r@ZeusInsert(world, 0, d);
+}
+static inline ZpCommand r@ZeusBodyCommand(R@RigidBodyHandle h, uint32_t op) {
+    ZpCommand c;
+    memset(&c, 0, sizeof c);
+    c.op = op;
+    c.id = h.generation == (uint32_t)(uintptr_t)h.world ? h.index : 0;
+    return c;
+}
+static inline ZpResultRecord r@ZeusGet(R@RigidBodyHandle h) {
+    ZpCommand c = r@ZeusBodyCommand(h, ZP_OP_GET);
+    return r@ZeusOne(h.world, &c);
+}
+static inline R@Status r@RigidBody_ValidateHandle(R@RigidBodyHandle h) { return r@ZeusGet(h).status; }
+static inline R@Bool r@RigidBody_IsSleeping(R@RigidBodyHandle h) { return r@ZeusGet(h).a; }
+static inline R@Pose r@RigidBody_Position(R@RigidBodyHandle h) {
+    ZpResultRecord r = r@ZeusGet(h);
+    R@Pose value;
+    memcpy(&value.translation, r.p, sizeof value.translation);
+    memcpy(&value.rotation, r.q, sizeof value.rotation);
+    return value;
+}
+static inline R@Vector r@RigidBody_Translation(R@RigidBodyHandle h) { return r@RigidBody_Position(h).translation; }
+static inline R@Rotation r@RigidBody_Rotation(R@RigidBodyHandle h) { return r@RigidBody_Position(h).rotation; }
+static inline R@Vector r@RigidBody_Linvel(R@RigidBodyHandle h) {
+    ZpResultRecord r = r@ZeusGet(h);
+    R@Vector value;
+    memcpy(&value, r.v, sizeof value);
+    return value;
+}
+static inline R@AngVector r@RigidBody_Angvel(R@RigidBodyHandle h) {
+    ZpResultRecord r = r@ZeusGet(h);
+    R@AngVector value;
+    memcpy(&value, r.w, sizeof value);
+    return value;
+}
+static inline R@Status r@RigidBody_SetPosition(R@RigidBodyHandle h, R@Pose pose, R@Bool wake) {
+    ZpCommand c = r@ZeusBodyCommand(h, ZP_OP_POSE);
+    c.b = !wake;
+    memcpy(c.p, &pose.translation, sizeof pose.translation);
+    memcpy(c.q, &pose.rotation, sizeof pose.rotation);
+    return r@ZeusOne(h.world, &c).status;
+}
+static inline R@Status r@RigidBody_SetNextKinematicPosition(R@RigidBodyHandle h, R@Pose pose) {
+    ZpCommand c = r@ZeusBodyCommand(h, ZP_OP_KINEMATIC);
+    memcpy(c.p, &pose.translation, sizeof pose.translation);
+    memcpy(c.q, &pose.rotation, sizeof pose.rotation);
+    return r@ZeusOne(h.world, &c).status;
+}
+static inline R@Status r@RigidBody_SetTranslation(R@RigidBodyHandle h, R@Vector v, R@Bool wake) {
+    ZpCommand c = r@ZeusBodyCommand(h, ZP_OP_POSE);
+    c.a = 1;
+    c.b = !wake;
+    memcpy(c.p, &v, sizeof v);
+    return r@ZeusOne(h.world, &c).status;
+}
+static inline R@Status r@RigidBody_SetRotation(R@RigidBodyHandle h, R@Rotation v, R@Bool wake) {
+    ZpCommand c = r@ZeusBodyCommand(h, ZP_OP_POSE);
+    c.a = 2;
+    c.b = !wake;
+    memcpy(c.q, &v, sizeof v);
+    return r@ZeusOne(h.world, &c).status;
+}
+static inline R@Status r@RigidBody_SetLinvel(R@RigidBodyHandle h, R@Vector v, R@Bool wake) {
+    ZpCommand c = r@ZeusBodyCommand(h, ZP_OP_VELOCITY);
+    c.a = 1;
+    c.b = !wake;
+    memcpy(c.v, &v, sizeof v);
+    return r@ZeusOne(h.world, &c).status;
+}
+static inline R@Status r@RigidBody_SetAngvel(R@RigidBodyHandle h, R@AngVector v, R@Bool wake) {
+    ZpCommand c = r@ZeusBodyCommand(h, ZP_OP_VELOCITY);
+    c.a = 2;
+    c.b = !wake;
+    memcpy(c.w, &v, sizeof v);
+    return r@ZeusOne(h.world, &c).status;
+}
+static inline R@Status r@RigidBody_ApplyImpulse(R@RigidBodyHandle h, R@Vector v, R@Bool wake) {
+    ZpCommand c = r@ZeusBodyCommand(h, ZP_OP_IMPULSE);
+    c.a = 0;
+    c.b = !wake;
+    memcpy(c.v, &v, sizeof v);
+    return r@ZeusOne(h.world, &c).status;
+}
+static inline R@Status r@RigidBody_AddForce(R@RigidBodyHandle h, R@Vector v, R@Bool wake) {
+    ZpCommand c = r@ZeusBodyCommand(h, ZP_OP_FORCE);
+    c.a = 0;
+    c.b = !wake;
+    memcpy(c.v, &v, sizeof v);
+    return r@ZeusOne(h.world, &c).status;
+}
+static inline R@Status r@RigidBody_ApplyImpulseAtPoint(R@RigidBodyHandle h, R@Vector v, R@Vector point, R@Bool wake) {
+    ZpCommand c = r@ZeusBodyCommand(h, ZP_OP_IMPULSE);
+    c.b = !wake;
+    c.flags = ZP_FLAG_AT_POINT;
+    memcpy(c.v, &v, sizeof v);
+    memcpy(c.p, &point, sizeof point);
+    return r@ZeusOne(h.world, &c).status;
+}
+static inline R@Status r@RigidBody_Sleep(R@RigidBodyHandle h) {
+    ZpCommand c = r@ZeusBodyCommand(h, ZP_OP_SLEEP);
+    c.a = 1;
+    return r@ZeusOne(h.world, &c).status;
+}
+static inline R@Status r@RigidBody_WakeUp(R@RigidBodyHandle h, R@Bool strong) {
+    ZpCommand c = r@ZeusBodyCommand(h, ZP_OP_SLEEP);
+    c.b = !strong;
+    return r@ZeusOne(h.world, &c).status;
+}
+static inline R@Status r@RemoveRigidBody(R@RigidBodyHandle h, R@Bool removeAttachedColliders) {
+    if (!removeAttachedColliders) return ZP_STATUS_UNSUPPORTED;
+    ZpCommand c = r@ZeusBodyCommand(h, ZP_OP_REMOVE);
+    return r@ZeusOne(h.world, &c).status;
+}

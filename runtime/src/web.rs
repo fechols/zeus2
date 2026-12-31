@@ -35,6 +35,11 @@ pub(crate) fn import(ns: &str, name: &str) -> Option<Host> {
         ("web.v2", "audio") => audio,
         ("web.v2", "codecs") => codecs,
         ("web.v2", "demux") => demux,
+        ("zeus", "rapier2d_call") => |c,a| super::physics::call(c,a,zeus_physics::Dimension::Two),
+        ("zeus", "rapier3d_call") => |c,a| super::physics::call(c,a,zeus_physics::Dimension::Three),
+        ("zeus", "physics_next") => super::physics::next,
+        ("zeus", "physics_wait") => super::physics::wait,
+        ("zeus", "physics_module") => super::physics::module,
         ("zeus", "attract") => |c, _| Ok(c.data.preview.load(Acquire) as u64),
         ("zeus", "loading") => loading,
         ("zeus", "scaling") => |c, a| {

@@ -75,6 +75,8 @@ pub struct Manifest {
     pub workers: Vec<String>,
     #[serde(default, rename = "audioWorklets", skip_serializing_if = "Vec::is_empty")]
     pub audio_worklets: Vec<String>,
+    #[serde(default, rename = "physicsWorklets", skip_serializing_if = "Vec::is_empty")]
+    pub physics_worklets: Vec<String>,
     #[serde(default, rename = "wasmHelpers", skip_serializing_if = "Vec::is_empty")]
     pub wasm_helpers: Vec<String>,
     pub entry: String,
@@ -142,7 +144,7 @@ impl Manifest {
         if m.kind == Kind::Js {
             ensure!(js(&m.entry), "expected a JS module entry");
             ensure!(!m.turbo || m.workers.is_empty(), "Turbo ranks cannot start Workers");
-            for path in m.modules.iter().chain(&m.workers).chain(&m.audio_worklets) {
+            for path in m.modules.iter().chain(&m.workers).chain(&m.audio_worklets).chain(&m.physics_worklets) {
                 ensure!(js(path) && names.insert(path), "invalid or duplicate script {path}");
             }
             for path in &m.wasm_helpers {
@@ -150,7 +152,7 @@ impl Manifest {
             }
         } else {
             ensure!(m.entry.ends_with(".wasm"), "expected a .wasm entry");
-            ensure!(m.modules.is_empty() && m.workers.is_empty() && m.audio_worklets.is_empty() && m.wasm_helpers.is_empty(),
+            ensure!(m.modules.is_empty() && m.workers.is_empty() && m.audio_worklets.is_empty() && m.physics_worklets.is_empty() && m.wasm_helpers.is_empty(),
                     "only JS cartridges declare additional code");
         }
         ensure!(m.render_height.is_none_or(|h| (1..=2160).contains(&h)), "renderHeight must be 1 to 2160");
@@ -286,7 +288,7 @@ impl<B: AsRef<[u8]>> Cart<B> {
         let m: Manifest = serde_json::from_slice(&json).context("invalid manifest.json")?;
         m.check()?;
         let memory = if m.kind == Kind::Js {
-            for path in std::iter::once(&m.entry).chain(&m.modules).chain(&m.workers).chain(&m.audio_worklets) {
+            for path in std::iter::once(&m.entry).chain(&m.modules).chain(&m.workers).chain(&m.audio_worklets).chain(&m.physics_worklets) {
                 ensure!(archive.len(path).context("missing script")? <= 64 << 20, "script too large");
                 std::str::from_utf8(&get(path)?).with_context(|| format!("invalid UTF-8 script {path}"))?;
             }
@@ -486,6 +488,20 @@ mod tests {
         assert!(valid_path("assets/世界.png"));
     }
     #[test]
+    fn physics_imports_use_the_guest_pointer_width() {
+        for (memory, ptr, wrong) in [("1 2 shared", "i32", "i64"), ("i64 1 2 shared", "i64", "i32")] {
+            for name in ["rapier2d_call", "rapier3d_call"] {
+                let module = |p| wat::parse_str(format!(r#"(module
+                    (import "env" "memory" (memory {memory}))
+                    (import "zeus" "{name}" (func (param i32 {p} i32) (result i64)))
+                    (func (export "main")))"#)).unwrap();
+                assert!(program(&module(ptr)).is_ok());
+                assert!(program(&module(wrong)).is_err());
+            }
+        }
+    }
+
+    #[test]
     fn pointer_width_is_checked_on_both_sides_of_the_abi() {
         let code = |ptr, thread| wat::parse_str(format!(r#"(module
             (import "env" "memory" (memory i64 1 16 shared))
@@ -527,6 +543,8 @@ mod tests {
         build("js","main.js",declared.clone()).unwrap();
         for extra in [
             serde_json::json!({"workers":["absent.js"]}),
+            serde_json::json!({"physicsWorklets":["absent.js"]}),
+            serde_json::json!({"physicsWorklets":["a.js"]}),
             serde_json::json!({"modules":["../a.js"]}),
             serde_json::json!({"audioWorklets":["a.js"]}),
             serde_json::json!({"workers":["w.js"],"turbo":true}),

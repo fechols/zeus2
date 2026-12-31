@@ -85,7 +85,99 @@ interface ZeusInputTick {
     sensors:{x:number, y:number, z:number, timestamp:number}[];
     events:Event[];
 }
+interface ZeusPhysicsCommand {
+    op: number; id?: number; a?: number; b?: number; kind?: number;
+    flags?: number; offset?: number; len?: number;
+    p?: number[]; q?: number[]; v?: number[]; w?: number[]; params?: number[];
+}
+interface ZeusPhysicsResult {
+    status: number; id: number; a: number; b: number;
+    p: Float32Array; q: Float32Array; v: Float32Array; w: Float32Array;
+}
+interface ZeusPhysicsFrame {
+    tick: number; time: number; dropped: number; step: number; count: number;
+    particles: number; lines: number; hz: number; queue: number; lostEvents: number;
+    error: number; active: number;
+}
+interface ZeusPhysicsWorld {
+    readonly id: number;
+    readonly dimension: 2 | 3;
+    run(hz: number): Promise<ZeusPhysicsResult[]>;
+    flush(): Promise<ZeusPhysicsResult[]>;
+    pause(): Promise<ZeusPhysicsResult[]>;
+    setContactHook(module: string | null): Promise<void>;
+    submit(commands: ZeusPhysicsCommand[], steps?: number, data?: Float32Array): Promise<ZeusPhysicsResult[]>;
+    step(count?: number): Promise<ZeusPhysicsResult[]>;
+    read(room?: number): ZeusPhysicsFrame & { bodies: {
+        id: number; flags: number; position: Float32Array;
+        rotation: Float32Array; velocity: Float32Array; angularVelocity: Float32Array;
+        previous: Float32Array; rotation0: Float32Array;
+    }[] };
+    lines(room?: number): ZeusPhysicsFrame & { segments: {
+        from: Float32Array; to: Float32Array; color: Float32Array;
+    }[] };
+    particles(room?: number): ZeusPhysicsFrame & { points: {
+        id: number; index: number; position: Float32Array;
+    }[] };
+    events(room?: number): {
+        tick: number; kind: number; a: number; b: number; flags: number; value: Float32Array;
+    }[];
+    snapshot(): Promise<{restore(): ZeusPhysicsWorld; free(): void}>;
+    close(): void;
+}
+interface ZeusContact {
+    readonly kind: number; readonly a: number; readonly b: number;
+    readonly bodyA: number; readonly bodyB: number;
+    readonly normal: number[]; readonly point: number[];
+    tangent: number[]; friction: number; restitution: number; accept: 0 | 1 | 2;
+}
 declare const Zeus: {
+    readonly physics: {
+        World: new (dimension: 2 | 3) => ZeusPhysicsWorld;
+        readonly call: Readonly<{
+            NEW: 1; FREE: 2; SUBMIT: 3; POLL: 4;
+            RESULTS: 5; RELEASE: 6; READ: 7; EVENTS: 8;
+            CAPTURE: 9; RESTORE: 10; LINES: 11; PARTICLES: 12;
+            HOOK: 13;
+        }>;
+        readonly status: Readonly<{
+            OK: 0; PENDING: 1; INVALID: 2; STALE: 3;
+            FULL: 4; MEMORY: 5; BUSY: 6; FAILED: 7;
+            CLOSED: 8; NOT_FOUND: 9; HOOK_FAILED: 10; UNSUPPORTED: 11;
+        }>;
+        readonly op: Readonly<{
+            GRAVITY: 1; RUN: 2; PAUSE: 3; TIMESTEP: 4;
+            BODY: 5; COLLIDER: 6; REMOVE: 7; POSE: 8;
+            VELOCITY: 9; IMPULSE: 10; FORCE: 11; KINEMATIC: 12;
+            SLEEP: 13; GET: 14; JOINT: 15; MOTOR: 16;
+            IK: 17; DETECT: 18; RAY: 19; PROJECT: 20;
+            SHAPE_CAST: 21; INTERSECT: 22; CONTACT: 23; SOFT: 24;
+            PIN: 25; TEAR: 26; PARTICLE: 27; CHARACTER: 28;
+            MOVE: 29; PID: 30; CORRECT: 31; VEHICLE: 32;
+            WHEEL: 33; DRIVE: 34; DEBUG: 35; TUNE: 36;
+            SOFT_TARGET: 37; SOFT_IMPULSE: 38; ATTACH: 39; TORQUE: 40;
+            RESET: 41; WHEEL_STATE: 42; LIMITS: 43; SET_FLAGS: 44;
+            SHAPE: 45; CUT: 46; MATERIAL: 47; AABB: 48;
+            VOLUME: 49; GROUPS: 50;
+        }>;
+        readonly kind: Readonly<{
+            DYNAMIC: 0; FIXED: 1; POSITION: 2; VELOCITY: 3;
+            BALL: 1; BOX: 2; CAPSULE: 3; CYLINDER: 4;
+            CONE: 5; HULL: 6; MESH: 7; HEIGHTFIELD: 8;
+            VOXELS: 9; COMPOUND: 10; LINE: 11; HALFSPACE: 12;
+            HINGE: 1; SLIDER: 2; WELD: 3; SPRING: 4;
+            ROPE: 5; SPHERICAL: 6; SOFT_ROPE: 1; GRID: 2;
+            CLOTH: 3; VOLUME: 4; START: 1; STOP: 2;
+            FORCE: 3; TEAR: 4; FILTER: 5; SENSOR: 6;
+            MODIFY: 7;
+        }>;
+        readonly flag: Readonly<{
+            CCD: 1; NO_SLEEP: 2; LOCK_ROTATION: 4; SENSOR: 8;
+            EVENTS: 16; FORCES: 32; HOOKS: 64; MULTIBODY: 128;
+            LIMITS: 256; FEM: 512; STREAM: 1024; AT_POINT: 2048;
+            EXCLUDE_SENSORS: 4096; PD: 8192; SLEEPING: 16384;
+        }>;
+    };
     canvas:HTMLCanvasElement;
     loading(fraction:number):void;
     attract():boolean;
@@ -596,4 +688,256 @@ declare module "three/addons/loaders/GLTFLoader.js" {
         parseAsync(data:ArrayBuffer|string,path?:string):Promise<GLTF>;
         load(path:string,onLoad:(model:GLTF)=>void,onProgress?:(e:ProgressEvent)=>void,onError?:(e:unknown)=>void):void;
     }
+}
+
+/** Bindings to the player's native 2D and 3D solvers. */
+declare namespace ZeusRapier {
+    type Vec2 = { x: number; y: number };
+    type Vec3 = Vec2 & { z: number };
+    type Quat = Vec3 & { w: number };
+    type Vec<D> = D extends 2 ? Vec2 : Vec3;
+    type Rot<D> = D extends 2 ? number : Quat;
+    type Ang<D> = D extends 2 ? number : Vec3;
+    type Coords<D> = D extends 2 ? [number,number] : [number,number,number];
+
+    interface BodyDesc<D> {
+        setTranslation(...p: Coords<D>): this;
+        setRotation(q: Rot<D>): this;
+        setLinvel(...v: Coords<D>): this;
+        setAngvel(w: Ang<D>): this;
+        setLinearDamping(x: number): this;
+        setAngularDamping(x: number): this;
+        setAdditionalMass(x: number): this;
+        setGravityScale(x: number): this;
+        setCcdEnabled(on: boolean): this;
+        setSleeping(on: boolean): this;
+        setCanSleep(on: boolean): this;
+        lockRotations(): this;
+    }
+    interface Handle<D> {
+        readonly handle: number;
+        readonly world: World<D>;
+        isValid(): boolean;
+    }
+    interface Filter<D> {exclude?: Body<D>; excludeSensors?: boolean}
+    interface Body<D> extends Handle<D> {
+        setFlags(options: {ccd?: boolean; lockRotation?: boolean; gravityScale?: number}): void;
+        readonly handle: number;
+        isValid(): boolean;
+        isFixed(): boolean;
+        isDynamic(): boolean;
+        isKinematic(): boolean;
+        isSleeping(): boolean;
+        numColliders(): number;
+        collider(i: number): Collider<D> | undefined;
+        translation(): Vec<D>;
+        rotation(): Rot<D>;
+        linvel(): Vec<D>;
+        angvel(): Ang<D>;
+        setTranslation(t: Vec<D>, wake?: boolean): void;
+        setRotation(q: Rot<D>, wake?: boolean): void;
+        setLinvel(v: Vec<D>, wake?: boolean): void;
+        setAngvel(w: Ang<D>, wake?: boolean): void;
+        setNextKinematicTranslation(t: Vec<D>): void;
+        setNextKinematicRotation(q: Rot<D>): void;
+        applyImpulse(v: Vec<D>, wake?: boolean): void;
+        applyImpulseAtPoint(v: Vec<D>, p: Vec<D>, wake?: boolean): void;
+        addForce(v: Vec<D>, wake?: boolean): void;
+        addForceAtPoint(v: Vec<D>, p: Vec<D>, wake?: boolean): void;
+        applyTorqueImpulse(w: Ang<D>): void;
+        addTorque(w: Ang<D>): void;
+        resetForces(): void;
+        sleep(): void;
+        wakeUp(): void;
+    }
+    interface ColliderDesc<D> {
+        setTranslation(...p: Coords<D>): this;
+        setRotation(q: Rot<D>): this;
+        setFriction(x: number): this;
+        setRestitution(x: number): this;
+        setDensity(x: number): this;
+        setSensor(on: boolean): this;
+        setActiveHooks(on: boolean): this;
+        setActiveEvents(events: number): this;
+        setContactForceEventThreshold(x: number): this;
+    }
+    interface Collider<D> extends Handle<D> {
+        readonly handle: number;
+        isValid(): boolean;
+        parent(): Body<D> | null;
+        friction(): number;
+        restitution(): number;
+        isSensor(): boolean;
+        setFriction(n: number): void;
+        setRestitution(n: number): void;
+        setSensor(on: boolean): void;
+        setCollisionGroups(groups: number): void;
+    }
+    interface Ray<D> {
+        origin: Vec<D>;
+        dir: Vec<D>;
+        pointAt(time: number): Vec<D>;
+    }
+    interface Hit<D> {
+        collider: Collider<D>;
+        inside: boolean;
+        point: Vec<D>;
+        timeOfImpact: number;
+        normal: Vec<D>;
+    }
+    interface Queue<D> {
+        autoDrain: boolean;
+        drainCollisionEvents(fn: (a: number, b: number, started: boolean) => void): void;
+        drainContactForceEvents(fn: (event: {
+            collider1(): number; collider2(): number;
+            totalForce(): Vec<D>; totalForceMagnitude(): number;
+        }) => void): void;
+        clear(): void;
+        free(): void;
+    }
+    interface World<D> {
+        readonly hz: number;
+        readonly error?: Error;
+        run(hz?: number): Promise<void>;
+        pause(): Promise<void>;
+        setContactHook(module: string | null): Promise<void>;
+        snapshot(): Promise<{ restore(): Promise<World<D>>; free(): void }>;
+        getObject(id: number): Handle<D> | null;
+        remove(object: Handle<D>): void;
+        read(room?: number): ReturnType<ZeusPhysicsWorld["read"]>;
+        events(room?: number): ReturnType<ZeusPhysicsWorld["events"]>;
+        particles(room?: number): ReturnType<ZeusPhysicsWorld["particles"]>;
+        debugRender(room?: number): ReturnType<ZeusPhysicsWorld["lines"]>;
+        setDebug(on: boolean): void;
+        tune(iterations: number, ccdSubsteps: number, lengthUnit?: number): void;
+        detect(): Promise<void>;
+        contactPair(first: Collider<D>, second: Collider<D>): Promise<{active: boolean; impulse: Vec<D>}>;
+        projectPoint(point: Vec<D>, maxDistance: number, filter?: Filter<D>): Promise<Hit<D> | null>;
+        castShape(shape: Handle<D>, p: Vec<D>, q: Rot<D>, v: Vec<D>, maxToi: number,
+                  filter?: Filter<D>): Promise<Hit<D> | null>;
+        intersectionWithShape(shape: Handle<D>, p: Vec<D>, q: Rot<D>, filter?: Filter<D>): Promise<Hit<D> | null>;
+        intersectionWithAabb(min: Vec<D>, max: Vec<D>, filter?: Filter<D>): Promise<Hit<D> | null>;
+        createShape(desc: ColliderDesc<D>): Handle<D>;
+        createJoint(kind: number, a: Body<D>, b: Body<D>, options?: {
+            anchor1?: Vec<D>; anchor2?: Vec<D>; axis?: Vec<D>; limits?: [number, number];
+            multibody?: boolean; length?: number; stiffness?: number; damping?: number;
+        }): Handle<D>;
+        setMotor(joint: Handle<D>, position: number, velocity: number, stiffness: number,
+                 damping: number, maxForce?: number, linear?: boolean): void;
+        setLimits(joint: Handle<D>, min: number, max: number, linear?: boolean): void;
+        solveIK(joint: Handle<D>, position: Vec<D>, rotation: Rot<D>): void;
+        createCharacterController(offset?: number, up?: Vec<D>): Handle<D>;
+        moveCharacter(controller: Handle<D>, shape: Handle<D>, position: Vec<D>,
+                      rotation: Rot<D>, delta: Vec<D>, exclude?: Body<D>):
+                      Promise<{translation: Vec<D>; grounded: boolean; collisions: number}>;
+        createPidController(kp: number, ki: number, kd: number): Handle<D>;
+        correct(controller: Handle<D>, body: Body<D>, position: Vec<D>, rotation: Rot<D>,
+                velocity?: Vec<D>, angularVelocity?: Ang<D>): Promise<{linvel: Vec<D>; angvel: Ang<D>}>;
+        createVehicleController(body: D extends 3 ? Body<3> : never): Handle<3>;
+        addWheel(vehicle: Handle<3>, point: Vec3, direction: Vec3, axle: Vec3,
+                 rest: number, radius: number, stiffness?: number): Promise<number>;
+        drive(vehicle: Handle<3>, index: number, force: number, steering: number, brake: number): void;
+        wheelState(vehicle: Handle<3>, index: number):
+            Promise<{center: Vec3; rotation: number; speed: number; inContact: boolean}>;
+        createSoftBody(kind: number, options: {
+            origin: Vec<D>; span: Vec<D>; span2?: Vec<D>; columns: number; rows?: number;
+            layers?: number; tearStrain?: number; tearForce?: number; fem?: boolean; stream?: boolean;
+        }): Handle<D>;
+        pinParticle(soft: Handle<D>, index: number, pinned?: boolean): void;
+        attachParticle(soft: Handle<D>, index: number, body: Body<D>): void;
+        setParticleTarget(soft: Handle<D>, index: number, position: Vec<D>): void;
+        applyParticleImpulse(soft: Handle<D>, index: number, impulse: Vec<D>): void;
+        tear(soft: Handle<D>, edge: number): void;
+        cut(soft: Handle<D>, a: Vec<D>, b: Vec<D>, ...c: D extends 2 ? [] : [Vec3]): void;
+        volume(soft: Handle<D>, factor?: number): Promise<number>;
+        particle(soft: Handle<D>, index: number): Promise<{position: Vec<D>; velocity: Vec<D>; count: number}>;
+        gravity: Vec<D>;
+        timestep: number;
+        readonly tick: number;
+        readonly lostEvents: number;
+        createRigidBody(desc: BodyDesc<D>): Body<D>;
+        createCollider(desc: ColliderDesc<D> | Handle<D>, parent?: Body<D> | null): Collider<D>;
+        getRigidBody(handle: number): Body<D> | null;
+        getCollider(handle: number): Collider<D> | null;
+        removeRigidBody(body: Body<D>): void;
+        removeCollider(collider: Collider<D>): void;
+        /** Publish edits and advance one timestep. Await before editing the same world. */
+        step(queue?: Queue<D>, count?: number): Promise<void>;
+        /** Publish pending edits without advancing time. */
+        flush(): Promise<void>;
+        castRay(ray: Ray<D>, maxToi: number, solid?: true, filter?: Filter<D>): Promise<Hit<D> | null>;
+        castRayAndGetNormal(ray: Ray<D>, maxToi: number, solid?: true, filter?: Filter<D>): Promise<Hit<D> | null>;
+        free(): void;
+    }
+    interface API<D> {
+        readonly flag: typeof Zeus.physics.flag;
+        readonly status: typeof Zeus.physics.status;
+        readonly kind: typeof Zeus.physics.kind;
+        readonly op: typeof Zeus.physics.op;
+        World: new (gravity: Vec<D>) => World<D>;
+        RigidBody: { prototype: Body<D> };
+        RigidBodyDesc: {
+            dynamic(): BodyDesc<D>;
+            fixed(): BodyDesc<D>;
+            kinematicPositionBased(): BodyDesc<D>;
+            kinematicVelocityBased(): BodyDesc<D>;
+        };
+        Collider: { prototype: Collider<D> };
+        ColliderDesc: {
+            compound(children: ColliderDesc<D>[]): ColliderDesc<D>;
+            halfspace(normal: Vec<D>): ColliderDesc<D>;
+            heightfield(heights: Float32Array | number[], scale: Vec<D>, rows?: number): ColliderDesc<D>;
+            voxels(cellSize: Vec<D>, points: Float32Array | number[]): ColliderDesc<D>;
+            ball(radius: number): ColliderDesc<D>;
+            cuboid(...halfExtents: Coords<D>): ColliderDesc<D>;
+            capsule(halfHeight: number, radius: number): ColliderDesc<D>;
+            convexHull(vertices: Float32Array | number[]): ColliderDesc<D>;
+            polyline(vertices: Float32Array | number[]): ColliderDesc<D>;
+            trimesh(vertices: Float32Array | number[], indices: Uint32Array | number[]): ColliderDesc<D>;
+        } & (D extends 3 ? {
+            cylinder(halfHeight: number, radius: number): ColliderDesc<3>;
+            cone(halfHeight: number, radius: number): ColliderDesc<3>;
+        } : {});
+        Ray: new (origin: Vec<D>, dir: Vec<D>) => Ray<D>;
+        EventQueue: new (autoDrain?: boolean) => Queue<D>;
+        ActiveEvents: Readonly<{ NONE: 0; COLLISION_EVENTS: 1; CONTACT_FORCE_EVENTS: 2 }>;
+    }
+}
+
+declare module "zeus:rapier2d" {
+    const RAPIER: ZeusRapier.API<2>;
+    export default RAPIER;
+    export const flag: typeof RAPIER.flag;
+    export const status: typeof RAPIER.status;
+    export const kind: typeof RAPIER.kind;
+    export const op: typeof RAPIER.op;
+    export const World: typeof RAPIER.World;
+    export const RigidBody: typeof RAPIER.RigidBody;
+    export const RigidBodyDesc: typeof RAPIER.RigidBodyDesc;
+    export const Collider: typeof RAPIER.Collider;
+    export const ColliderDesc: typeof RAPIER.ColliderDesc;
+    export const Ray: typeof RAPIER.Ray;
+    export const EventQueue: typeof RAPIER.EventQueue;
+    export const ActiveEvents: typeof RAPIER.ActiveEvents;
+}
+
+declare module "zeus:rapier3d" {
+    const RAPIER: ZeusRapier.API<3>;
+    export default RAPIER;
+    export const flag: typeof RAPIER.flag;
+    export const status: typeof RAPIER.status;
+    export const kind: typeof RAPIER.kind;
+    export const op: typeof RAPIER.op;
+    export const World: typeof RAPIER.World;
+    export const RigidBody: typeof RAPIER.RigidBody;
+    export const RigidBodyDesc: typeof RAPIER.RigidBodyDesc;
+    export const Collider: typeof RAPIER.Collider;
+    export const ColliderDesc: typeof RAPIER.ColliderDesc;
+    export const Ray: typeof RAPIER.Ray;
+    export const EventQueue: typeof RAPIER.EventQueue;
+    export const ActiveEvents: typeof RAPIER.ActiveEvents;
+}
+
+declare module "zeus:rapier" {
+    export function rapier<D extends 2 | 3>(dimension: D): ZeusRapier.API<D>;
 }

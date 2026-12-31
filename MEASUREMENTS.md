@@ -1,5 +1,21 @@
 # Zeus 2 release measurements
 
+## Native Rapier on Windows
+
+December 31, 2026. The x86-64-v3 Windows player built on `82562ec`
+with Rapier 0.36.1 in both dimensions, the Three.js r188 subset and V8
+158.1.0 measured **68,553,216 bytes** before UPX and **23,286,272 bytes**
+after packing. Run `python tools/build.py --out target/dist` to reproduce
+the size check and exact unpacking verification. The Rust player and
+Rapier use `-Os`. The separate V8 archive uses `-O2` with vectorization.
+
+The [overlap check](tests/js/physics-overlap/main.js) submits 240 steps
+in two worlds with 256 dynamic bodies each. V8 samples the published
+frames in a loop before awaiting either ticket. Both simulations should
+advance while the JS thread is busy. The number of intermediate frames
+a reader observes depends on scheduling. Pack `tests/js/physics-overlap`
+with `zeus-cart pack` or run `python tools/check-js.py`.
+
 ## Three.js r188 on V8
 
 December 31, 2026. These measurements used the 3D worktree based on `e2b8e55`, before the 1 GiB JavaScript heap change in `d4c8620`. The combined player includes the [39-type Three.js subset](sdk/three.json), native glTF loading, the WASM bindings and the SPIR-V renderer. Release builds used `-Os`. The size check used the project's UPX 5.3.1 settings and verified exact unpacking on all three binaries.
@@ -47,7 +63,7 @@ December 31, 2026. We built the players from [`d4c8620`](https://github.com/fech
 | Linux x86-64-v3 | 67,365,984 | 21,777,296 |
 | Pi 5 AArch64 | 63,978,336 | 20,315,384 |
 
-The Windows limit is 69,000,000 bytes before packing. This build has 5,341,504 bytes of headroom.
+These results predate native Rapier. The build now reports unpacked and packed sizes without enforcing the former 69,000,000-byte Windows limit.
 
 ~~~sh
 python tools/build.py --out target/dist

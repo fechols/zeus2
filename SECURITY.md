@@ -30,6 +30,16 @@ macOS schedules Turbo ranks using thread quality of service. A service watchdog 
 
 The console treats every worker reply as untrusted, even after startup. It validates metadata, frame order, pixel lengths, audio batches and device commands. The save broker accepts a bounded operation header and a separate byte stream only for writes. The console selects the save location. A preview writes to a private overlay. Only a console-authorized takeover can activate the real save store, once per preview. A protocol failure ends the session. Normal shutdown gives the game time to save.
 
+### Physics
+
+Rapier runs in the cartridge worker process. Submissions copy bounded
+command and geometry arrays. Native worlds and tickets are scoped to
+the guest address space and dimension. Contact callbacks run in a
+separate isolate with a 100 ms response deadline. JS callbacks use a
+declared module without the device bootstrap. WASM callbacks share guest
+memory and have access to the contact transport only. World reservations
+estimate solver storage. Dense collision sets can use more native memory.
+
 ## Shared pictures
 
 The console creates a ring of four dedicated RGBA8 Vulkan images, clears them, and exports them to the worker. The worker checks that the console's device and driver identifiers match its own. Windows duplicates handles into the worker. Linux passes descriptors over a private one-way socket. On macOS the console sends private IOSurfaces as XPC objects over the authenticated connection. The worker checks ring generation, dimensions, format, row stride and allocation size before importing the images through `VK_EXT_metal_objects`. Each process finishes its own GPU submission before handing off a slot. The console never imports a worker-supplied handle or waits on a worker-supplied GPU fence. A frame identifies a ring generation and a slot. The console rejects unknown generations, retired images and reuse of the image still on screen.

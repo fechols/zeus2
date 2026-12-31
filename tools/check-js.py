@@ -60,6 +60,14 @@ def check(out, options, export=None, large_heap=False):
     assert report["audio_peak"] > 0.01, report
     print("Worker and AudioWorklet passed", flush=True)
 
+    report = play(ROOT / "sdk/examples/js-physics/game", frames=240)
+    assert report["presented"] and report["first_image_sha256"] != report["image_sha256"]
+    print("Twin Gravity passed", flush=True)
+    report = play(ROOT / "tests/js/physics-overlap", "Physics 2 bodies 256 tick 240", frames=100000)
+    assert "Physics 3 bodies 256 tick 240" in report["log"]
+    assert report["end_reason"] == "game_exit"
+    print("Concurrent physics passed", flush=True)
+
     for name in ("graphics", "media", "helpers"):
         game = out / name
         game.mkdir()
@@ -89,7 +97,7 @@ def check(out, options, export=None, large_heap=False):
             assert play(game, "Wasm helpers + saves OK")["end_reason"] == "game_exit"
         print(f"JS {name} passed", flush=True)
 
-    for name in ("gpu", "audio", "services", "turbo", "reader", "scene"):
+    for name in ("gpu", "audio", "services", "turbo", "reader", "scene", "physics"):
         game = out / name
         game.mkdir()
         manifest = dict(version=3, kind="js", id="org.zeus.test." + name,
@@ -100,6 +108,16 @@ def check(out, options, export=None, large_heap=False):
             manifest["textures"] = json.loads((assets / "manifest.json").read_text())["textures"]
             for path in [*manifest["textures"], "sheet.json", "font.fnt"]:
                 shutil.copyfile(assets / path, game / path)
+        if name == "physics":
+            manifest["physicsWorklets"] = ["hook.js", "slow.js"]
+            manifest["workers"] = ["worker.js"]
+            (game / "slow.js").write_text("export default function() { for(;;) {} }")
+            (game / "worker.js").write_text("""
+                const w = new Zeus.physics.World(3);
+                await w.step(17);
+                postMessage(w.read(0).tick);
+            """)
+            shutil.copyfile(ROOT / "tests/js/physics-hook.js", game / "hook.js")
         if name == "turbo":
             manifest["turbo"] = True
         if name == "reader":
@@ -113,6 +131,9 @@ def check(out, options, export=None, large_heap=False):
         assert report["end_reason"] == "game_exit", report
         if name in ("gpu", "scene"):
             assert report["image_sha256"] and report["presented"] >= (3 if name == "scene" else 1)
+        if name == "physics":
+            for dim in (2, 3):
+                assert f"Physics sample {dim} -1.02083" in report["log"]
         if name == "audio":
             assert report["audio_peak"] > 0.01
         if name == "turbo":

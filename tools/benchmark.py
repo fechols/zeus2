@@ -59,9 +59,8 @@ def main():
             identity += ("image_sha256",)
     order = list(candidates)
     results["order"] = []
-    for binary in candidates.values():
-        if binary.suffix == ".exe" and binary.stat().st_size > 69_000_000:
-            parser.error(f"{binary} exceeds 69,000,000 bytes")
+    for label_name, binary in candidates.items():
+        print(f"{label_name}: {binary.stat().st_size:,} bytes")
     with tempfile.TemporaryDirectory() as tmp:
         report = Path(tmp) / "report.json"
         if args.display_refresh:

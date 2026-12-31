@@ -34,6 +34,12 @@ WORKSPACE_TEXTS = {
     "lyon_geom 1.0.20": [APACHE],
     "lyon_path 1.0.19": [APACHE],
     "lyon_tessellation 1.0.23": [APACHE],
+    "parry2d 0.31.1": [APACHE],
+    "parry3d 0.31.1": [APACHE],
+    "rapier2d 0.36.1": [APACHE],
+    "rapier3d 0.36.1": [APACHE],
+    "rstar 0.13.1": [APACHE],
+    "profiling-procmacros 1.0.18": [APACHE],
     # https://github.com/RustAudio/dasp/tree/97c3bb9b2363c0b46ac1633858bf1054fd02a980
     "dasp_sample 0.11.0": [ROOT / "assets/dasp_sample-LICENSE-MIT.txt",
                            ROOT / "assets/dasp_sample-LICENSE-APACHE.txt", APACHE],

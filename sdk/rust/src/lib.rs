@@ -14,6 +14,8 @@ pub use zeus_sys as sys;
 pub mod gpu;
 pub mod media;
 pub mod pixi;
+pub mod physics;
+pub use physics::{rapier2d, rapier3d};
 pub mod three;
 pub mod turbo;
 pub mod vector;

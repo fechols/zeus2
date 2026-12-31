@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Native Rapier 2D and 3D physics runs asynchronously for JS, C, C++ and Rust. The [physics guide](sdk/physics.md) covers stepping, snapshots, queries, contact hooks, controllers, joints and deformables. Try [Twin Gravity](sdk/examples/js-physics/game/main.js).
+
 - V8 replaces Zap in the standalone player. Existing ZCART3 wasm32 cartridges still run. Native wasm64 cartridges use a 64-bit host ABI with threaded C, C++ and Rust SDKs.
 - JavaScript cartridges use ES modules, local assets and saves, WebGPU with declared SPIR-V, native drawings, audio and AV1. They can load approved Wasm helpers of either width, pass shared buffers to Workers and run audio processors in isolated worklets.
 - Turbo supports JavaScript, wasm32 and wasm64 with a private isolate per rank. The SDK includes a JS starter, Worker and Turbo examples, and setup scripts for the memory64 toolchain.

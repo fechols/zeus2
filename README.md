@@ -73,6 +73,10 @@ Zeus 2 is a **retro game console for Windows, Linux, Raspberry Pi 5 and Apple si
 
 ## Player sizes
 
+With native Rapier 2D and 3D, the [Windows build](MEASUREMENTS.md#native-rapier-on-windows)
+measured **23.29 MB packed** and 68.55 MB unpacked. The table below
+records earlier builds before Rapier.
+
 We measured the standalone V8 players built from [`d4c8620`](https://github.com/fechols/zeus2/commit/d4c8620fa5f1abc286beee02fb98fdc51d764a8d) on December 31, 2026. Sizes use decimal MB and exclude the SDK and licence files. See [exact byte counts and build settings](MEASUREMENTS.md#v8-player-sizes).
 
 | Platform | CPU target | Unpacked player | UPX packed |
@@ -186,6 +190,12 @@ The launcher hides languages that lack a supported font and falls back to Englis
 
 ## Making a game
 
+[Native Rapier physics](sdk/physics.md) runs on a separate Rust thread.
+C, C++, Rust and JavaScript cartridges can submit batches, run 2D and 3D
+worlds at fixed rates, and read the latest poses without waiting. Try
+[Twin Gravity](sdk/examples/js-physics/game/main.js) to see both dimensions
+running together.
+
 [Build the player and packer](#building) from the same checkout and put `zeus2` and `zeus-cart` on your `PATH`. The [v0.2.1 SDK](https://github.com/fechols/zeus2/releases/tag/v0.2.1) targets the earlier wasm32 player.
 
 To start a [JavaScript game](sdk/js/README.md), run the following commands, then edit `mygame/game/main.js`. The player reloads your changes when you save. You only need the two Zeus tools.
@@ -284,7 +294,7 @@ On first use the build downloads the official UPX archive for the **build host**
 
 Native Pi builds automatically select Cortex-A76. For a Pi 5 cross-build on x64 Linux, prepare the sysroot described in [the cross-build script](tools/build-pi-cross.sh) and run `sh tools/build-pi-cross.sh --out target/dist/pi`.
 
-The pinned nightly rebuilds the Rust standard library with the target CPU and optimization flags. [The build script](tools/build.py) uses one codegen unit, fat LTO, symbol stripping and panic unwinding. It checks direct imports, the embedded outline and the active player dependency tree. It enforces a **69,000,000-byte unpacked limit** on the Windows player.
+The pinned nightly rebuilds the Rust standard library with the target CPU and optimization flags. [The build script](tools/build.py) uses one codegen unit, fat LTO, symbol stripping and panic unwinding. It checks direct imports, the embedded outline and the active player dependency tree. The build reports player sizes before and after UPX packing.
 
 For the checks below, build the player and packer in `target/release` as shown above. Install the [SDK prerequisites](sdk/README.md#what-you-need), FFmpeg and Node.js with npm. Node.js runs the Three.js reference tests. JavaScript cartridges run on the player’s own V8 engine. Use a POSIX shell such as Git Bash on Windows.
 
