@@ -396,7 +396,9 @@ def main():
         prepare_macos(work / "v8")
         # The standalone probe also links PartitionAlloc's checks for
         # Apple JIT entitlements. Zeus links the same system frameworks.
-        env["MACOSX_DEPLOYMENT_TARGET"] = "27.0"
+        # Match Chromium's minimum for its internal host tools. The Zeus
+        # application sets its own deployment target when it links the archive.
+        env["MACOSX_DEPLOYMENT_TARGET"] = "13.0"
         env["RUSTFLAGS"] = "-Ctarget-cpu=apple-m1 -lframework=CoreFoundation -lframework=Security"
         env["LIBCLANG_PATH"] = str(Path(subprocess.check_output(
             ["xcrun", "--find", "clang"], text=True).strip()).parent.parent / "lib")
