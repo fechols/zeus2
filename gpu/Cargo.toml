@@ -15,6 +15,9 @@ wgpu = { version = "31", default-features = false, features = ["std", "vulkan", 
 ash = "0.38"
 pollster = "0.4"
 
+[target.'cfg(target_os = "macos")'.dependencies]
+wgpu = { version = "31", default-features = false, features = ["vulkan-portability"] }
+
 [dev-dependencies]
 # Reference pictures for the vector device.
 resvg = { version = "0.45", default-features = false }

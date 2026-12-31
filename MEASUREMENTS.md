@@ -1,5 +1,45 @@
 # Zeus 2 release measurements
 
+## Chopper 2 on Apple M1
+
+December 31, 2026. Local arm64 release build from the macOS changes on top of `c3cb54d`, macOS 27.0, 8 GiB RAM, MoltenVK 1.4.2 and CoreAudio. Chopper 2 at `c12b574` ran with seven CPU ranks and its default adaptive detail. The scene rendered at 1280×720, with FXAA and the HUD composited for 1920×1080 output.
+
+### Startup
+
+Letting Metal locate the cache directory cut median time to the first picture by **9.370 s (68.7%)**. The [worker policy](SECURITY.md#where-the-checks-run) keeps cache contents inaccessible. Each series started with a fresh Zeus profile and reused it across separate windowed player processes. The macOS caches were left in place.
+
+| Median elapsed time | Original policy, 3 runs | Directory discovery, 5 runs |
+| --- | ---: | ---: |
+| Cartridge snapshot and verification | 0.299 s | 0.292 s |
+| Wasm compilation | 0.053 s | 0.053 s |
+| GPU device setup | 1.506 s | 0.517 s |
+| SPIR-V module setup | 0.012 s | 0.012 s |
+| Pipeline creation | 10.113 s | 1.723 s |
+| Game setup after worker ready | 1.951 s | 1.985 s |
+| First picture (`startup_ms`) | **13.645 s** | **4.275 s** |
+| First picture including snapshot and verification | 13.947 s | 4.571 s |
+
+The new `startup_ms` results in order were 4,563, 4,358, 4,272, 4,239 and 4,275 ms. The timer starts after the cartridge opens. The final row adds the launcher's recorded copy and verification stages to each run before taking the median. It excludes player process startup and window creation. Each row is an independent median.
+
+To reproduce, run `target/release/zeus2 path/to/chopper2.zcart --seconds 3.4 --data path/to/test-profile --report path/to/run.json` five times with a new report name each time. Compare `startup_ms`, `ready_ms` and the microsecond counters under `startup`. All five runs had zero undeclared pipelines.
+
+### Fullscreen flight at 60 Hz
+
+Both policies passed two consecutive 82-second flights on the unlocked Mac. The game rendered at 1280×720 and the player presented at 1920×1080 at 60 Hz. With directory discovery, all 9,610 submitted frames used IOSurface. Neither run created any undeclared pipelines during play.
+
+| Policy and run | First picture | Rendered FPS | Presented FPS | Lowest 5 s render FPS | p99 present interval | Shared / submitted | Input misses | Audio underruns |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Original 1 | 13.653 s | 59.98 | 59.97 | 59.80 | 16.85 ms | 4,799 / 4,799 | 0 | 0 |
+| Original 2 | 13.615 s | 60.00 | 59.99 | 60.00 | 16.90 ms | 4,807 / 4,807 | 0 | 0 |
+| Discovery 1 | 4.684 s | 60.00 | 59.99 | 60.00 | 16.87 ms | 4,804 / 4,804 | 0 | 0 |
+| Discovery 2 | 4.219 s | 60.00 | 59.96 | 60.00 | 16.87 ms | 4,806 / 4,806 | 0 | 0 |
+
+The game's unmodified `zeus2/check.py measure` with `--fps 60` measures rendering and simulation for one minute after ten seconds of warmup. Each minute recorded 7,200 flight solves at 120 Hz, a 60 Hz world, zero input gaps and zero missed PCM frames. The player counted 9,845 input ticks per run, including warmup. Its presentation rate counts fresh frames after its own two-second warmup. It estimated two and one repeated refreshes with the original policy, then one and three with discovery.
+
+Two earlier attempts with directory discovery failed while the Mac was locked. macOS refused the fullscreen mode switch and the player reported 1280×720 output. The first attempt had one missed input tick and no audio underruns. The retry overlapped display wake and had 27 missed ticks and two underruns. Neither qualified for the 1080p output comparison. The test script now holds a temporary display wake assertion during the suite.
+
+To reproduce with a sibling Chopper 2 checkout, follow the [macOS build instructions](README.md#apple-silicon-macos) and run `sh tools/macos.sh chopper`, then `sh tools/macos.sh benchmark`. Each run gets a fresh data directory, JSON report and game log.
+
 ## Speed of the code Zap generates
 
 December 27, 2026. Working tree on top of `8bf3904`, compared with that commit. Ten CPU-bound kernels in [zap/bench/kernels](zap/bench/kernels/src/lib.rs) are built once for wasm32 with `+simd128` and once for the host, and [the runner](zap/examples/bench.rs) times both and requires equal checksums. Each figure is the best of five calls in one process. The host build on x86-64 uses `x86-64-v2`, so both sides have 128-bit SIMD.

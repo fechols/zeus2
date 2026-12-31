@@ -11,7 +11,7 @@ pub(crate) const LIMIT32: usize = 1 << 32;
 #[path = "rom/windows.rs"]
 mod os;
 #[cfg(unix)]
-#[path = "rom/linux.rs"]
+#[path = "rom/unix.rs"]
 mod os;
 pub(crate) use os::Arena;
 use os::Section;

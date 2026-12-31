@@ -1,6 +1,6 @@
 #!/bin/sh
 # Build, pack and play a game, and again whenever a file of it is saved.
-# Run in a POSIX shell with GNU find (Git Bash on Windows).
+# Run in a POSIX shell with GNU find or macOS stat (Git Bash on Windows).
 #   sdk/dev.sh mygame [extra sources or compiler flags ...]
 # ZEUS_BIN overrides the packaged tools or the source tree's target/release.
 # The SDK download keeps each platform's zeus-cart in ../bin/PLATFORM; the
@@ -16,6 +16,7 @@ if [ -z "${ZEUS_BIN:-}" ] && [ -z "${CARGO_TARGET_DIR:-}" ] &&
     bin=$here/..
 fi
 case $(uname -s)-$(uname -m) in
+    Darwin-arm64) platform=macos-arm64 ;;
     Linux-aarch64|Linux-arm64) platform=pi5-arm64 ;;
     Linux-*) platform=linux-x64 ;;
     *) platform=windows-x64 ;;
@@ -42,6 +43,12 @@ build() {
 }
 snapshot() {
     # Files added, removed and renamed count, as well as files saved.
+    if [ "$platform" = macos-arm64 ]; then
+        find "$project" "$here/build.sh" "$here/include" "$here/lib" \
+            \( -name .git -o -name .zeus -o -name target \) -prune -o \
+            -type f ! -path "$project/game/main.wasm" -exec stat -f '%Fm %z %N' {} + | LC_ALL=C sort
+        return
+    fi
     find "$project" "$here/build.sh" "$here/include" "$here/lib" \
         \( -name .git -o -name .zeus -o -name target \) -prune -o \
         -type f ! -path "$project/game/main.wasm" -printf '%T@ %s %p\n' | LC_ALL=C sort

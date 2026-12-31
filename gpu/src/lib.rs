@@ -612,7 +612,10 @@ impl Engine {
     pub fn new(software: bool) -> Result<Engine, String> {
         let mut desc = wgpu::InstanceDescriptor::new_without_display_handle();
         desc.backends = wgpu::Backends::VULKAN;
+        #[cfg(not(target_os = "macos"))]
         let instance = wgpu::Instance::new(desc);
+        #[cfg(target_os = "macos")]
+        let instance = vulkan::instance(desc)?;
         let adapter = vulkan::adapter(&instance, software)?;
         let features = adapter.features() & (wgpu::Features::PIPELINE_CACHE | wgpu::Features::IMMEDIATES | wgpu::Features::PASSTHROUGH_SHADERS | conv::FEATURES);
         let mut limits = console_limits().or_worse_values_from(&adapter.limits());

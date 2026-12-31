@@ -521,7 +521,16 @@ fn stack_limit() -> Result<usize> {
         windows_sys::Win32::System::Threading::GetCurrentThreadStackLimits(&mut low, &mut high);
         (low, high - low)
     };
-    #[cfg(unix)]
+    #[cfg(target_os = "macos")]
+    let (low, size) = unsafe {
+        // Darwin returns the high end of the current downward-growing stack.
+        let thread = libc::pthread_self();
+        let top = libc::pthread_get_stackaddr_np(thread) as usize;
+        let size = libc::pthread_get_stacksize_np(thread);
+        ensure!(size != 0 && top >= size, "stack unavailable");
+        (top - size, size)
+    };
+    #[cfg(target_os = "linux")]
     let (low, size) = unsafe {
         let mut attr = std::mem::MaybeUninit::uninit();
         ensure!(

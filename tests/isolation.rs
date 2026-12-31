@@ -9,6 +9,11 @@ mod platform;
 #[allow(dead_code)]
 mod platform;
 
+#[cfg(target_os = "macos")]
+#[path = "../src/sandbox/macos.rs"]
+mod platform;
+
+#[cfg(not(target_os = "macos"))]
 #[path = "../src/sandbox/delivery.rs"]
 mod delivery;
 #[cfg(windows)]
@@ -28,11 +33,32 @@ fn nonce() -> io::Result<u128> {
 
 static MEMORY_LIMIT: std::sync::LazyLock<u64> = std::sync::LazyLock::new(|| 512 << 20);
 
+#[cfg(target_os = "macos")]
+fn check_cache(inspect: bool, fixture: &std::path::Path) {
+    let cache = fixture.parent().unwrap();
+    let denied = |error: io::Error| assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+    if inspect {
+        denied(std::fs::symlink_metadata("/var").unwrap_err());
+        denied(cache.metadata().unwrap_err());
+    } else {
+        assert!(std::fs::symlink_metadata("/var").unwrap().is_symlink());
+        assert!(cache.metadata().unwrap().is_dir());
+        assert_eq!(std::path::Path::new(&platform::cache_directory().unwrap()), cache);
+    }
+    denied(std::fs::read_dir(cache).unwrap_err());
+    denied(fixture.metadata().unwrap_err());
+    denied(File::open(fixture).unwrap_err());
+    denied(File::options().write(true).open(fixture).unwrap_err());
+    denied(File::create_new(fixture.with_extension("outside")).unwrap_err());
+}
+
 fn check_worker(inspect: bool) -> io::Result<()> {
-    #[cfg(unix)]
+    #[cfg(target_os = "linux")]
     let fd = std::env::args().nth(2).map(|arg| arg.parse::<i32>().unwrap());
-    #[cfg(windows)]
+    #[cfg(not(target_os = "linux"))]
     let fd = None;
+    #[cfg(target_os = "macos")]
+    let channel = (!inspect).then(platform::connect).transpose()?;
     assert!(!inspect || fd.is_none());
     platform::enter(inspect, fd)?;
     if inspect {
@@ -44,11 +70,34 @@ fn check_worker(inspect: bool) -> io::Result<()> {
                 (&mut policy as *mut u32).cast(), 4), 0);
             assert_eq!(policy & 1, 1);
         }
-        #[cfg(unix)]
+        #[cfg(target_os = "macos")]
+        {
+            assert!(std::env::var_os("ZEUS_CHANNEL").is_none());
+            assert!(File::open(zeus_gpu::share::LOADER).is_err());
+        }
+        #[cfg(target_os = "linux")]
         unsafe {
             assert_eq!(libc::mmap(std::ptr::null_mut(), 4096, libc::PROT_READ | libc::PROT_EXEC,
                 libc::MAP_ANONYMOUS | libc::MAP_PRIVATE, -1, 0), libc::MAP_FAILED);
             assert!(File::open("/proc/cpuinfo").is_err());
+        }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        assert!(std::env::var_os("PATH").is_none(), "inherited the launching environment");
+        let mut sentinel = String::new();
+        io::stdin().lock().read_line(&mut sentinel)?;
+        let (fd, dev, ino, cache_file): (i32, i32, u64, std::path::PathBuf) = serde_json::from_str(&sentinel)?;
+        check_cache(inspect, &cache_file);
+        // Darwin can reuse the number during startup. Only the original file
+        // would have both the same device and the same inode.
+        let mut stat = std::mem::MaybeUninit::uninit();
+        // SAFETY: fstat initializes the record on success.
+        unsafe {
+            if libc::fstat(fd, stat.as_mut_ptr()) == 0 {
+                let stat = stat.assume_init();
+                assert_ne!((stat.st_dev, stat.st_ino), (dev, ino), "unlisted descriptor inherited");
+            }
         }
     }
     let mut message = String::new();
@@ -69,11 +118,11 @@ fn check_worker(inspect: bool) -> io::Result<()> {
     assert!(std::process::Command::new(command).status().is_err(), "worker started a subprocess");
     std::thread::spawn(|| ()).join().unwrap();
     if !inspect {
-        // The only handles the worker can obtain here are the read-only
+        // The only handles the worker can obtain here are the
         // fixtures explicitly sent by the console after process creation.
         let grant: ipc::Grant = ipc::read(io::stdin().lock(), 128).unwrap();
         assert_eq!(grant.generation, 7);
-        #[cfg(unix)]
+        #[cfg(target_os = "linux")]
         let handles = {
             use std::os::fd::FromRawFd;
             // SAFETY: the launcher transferred ownership of this socket.
@@ -84,6 +133,26 @@ fn check_worker(inspect: bool) -> io::Result<()> {
         #[cfg(windows)]
         // SAFETY: the fixture duplicates fresh read handles into this child.
         let handles = unsafe { delivery::receive(&grant) }?;
+        #[cfg(target_os = "macos")]
+        let channel = channel.unwrap();
+        #[cfg(target_os = "macos")]
+        assert!(channel.receive(grant.generation).is_err(), "accepted a stale ring");
+        #[cfg(target_os = "macos")]
+        for (i, handle) in channel.receive(grant.generation)?.into_iter().enumerate() {
+            unsafe extern "C" {
+                fn IOSurfaceLookupFromMachPort(port: u32) -> *mut std::ffi::c_void;
+                fn IOSurfaceGetWidth(surface: *mut std::ffi::c_void) -> usize;
+                fn CFRelease(object: *mut std::ffi::c_void);
+            }
+            // SAFETY: the port stays live through lookup and each result is retained.
+            unsafe {
+                let image = IOSurfaceLookupFromMachPort(handle.port());
+                assert!(!image.is_null());
+                assert_eq!(IOSurfaceGetWidth(image), 64 + i);
+                CFRelease(image);
+            }
+        }
+        #[cfg(not(target_os = "macos"))]
         for (i, handle) in handles.into_iter().enumerate() {
             let mut file = File::from(handle);
             let mut byte = [0];
@@ -137,20 +206,43 @@ fn run(inspect: bool) -> io::Result<()> {
         stderr.as_raw_handle() as usize,
     ];
     #[cfg(unix)]
+    #[cfg_attr(target_os = "macos", allow(unused_mut))]
     let mut handles = vec![stdin.as_raw_fd() as usize, stdout.as_raw_fd() as usize, stderr.as_raw_fd() as usize];
-    #[cfg(unix)]
+    #[cfg(target_os = "linux")]
     let pair = (!inspect).then(delivery::pair).transpose()?;
-    #[cfg(unix)]
+    #[cfg(target_os = "linux")]
     if let Some((_, child)) = &pair { handles.push(child.as_raw_fd() as usize); }
+    #[cfg(target_os = "macos")]
+    let sentinel = File::open(&file)?;
+    #[cfg(target_os = "macos")]
+    let cache_file = tempfile::NamedTempFile::new_in(platform::cache_directory().unwrap())?;
+    #[cfg(target_os = "macos")]
+    // SAFETY: deliberately remove CLOEXEC from our own fixture.
+    assert_eq!(unsafe { libc::fcntl(sentinel.as_raw_fd(), libc::F_SETFD, 0) }, 0);
     let mut worker = platform::spawn(&std::env::current_exe()?, &handles, inspect)?;
     drop((stdin, stdout, stderr));
+    #[cfg(target_os = "macos")]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let meta = sentinel.metadata()?;
+        let data = (sentinel.as_raw_fd(), meta.dev() as i32, meta.ino(), cache_file.path());
+        writeln!(input, "{}", serde_json::to_string(&data)?)?;
+    }
     writeln!(input, "{}", serde_json::to_string(&(&file, listener.local_addr()?))?)?;
     if !inspect {
+        #[cfg(target_os = "macos")]
+        let fixtures: [Owned; SLOTS] = std::array::from_fn(|i| {
+            unsafe extern "C" { fn zeus_surface(width: u32, height: u32) -> u32; }
+            // SAFETY: ownership of a fresh send right transfers to Owned.
+            unsafe { Owned::from_port(zeus_surface(64 + i as u32, 64)).unwrap() }
+        });
+        #[cfg(not(target_os = "macos"))]
         let fixtures: [Owned; SLOTS] = std::array::from_fn(|i| {
             let path = dir.path().join(i.to_string());
             std::fs::write(&path, [i as u8]).unwrap();
             File::open(path).unwrap().into()
         });
+        #[cfg_attr(target_os = "macos", allow(unused_mut))]
         let mut grant = ipc::Grant {
             generation: 7, bytes: 1, memory_type: 0,
             #[cfg(windows)]
@@ -158,8 +250,13 @@ fn run(inspect: bool) -> io::Result<()> {
         };
         #[cfg(windows)]
         delivery::send(&worker, &fixtures, &mut grant)?;
-        #[cfg(unix)]
+        #[cfg(target_os = "linux")]
         delivery::send(&pair.unwrap().0, &fixtures, &mut grant)?;
+        #[cfg(target_os = "macos")]
+        {
+            worker.send(&fixtures, grant.generation - 1)?;
+            worker.send(&fixtures, grant.generation)?;
+        }
         ipc::write(&mut input, &grant).unwrap();
         assert!(ipc::Output::receive(&mut output, ipc::Expected::Live).is_err());
         let request: ipc::Request = ipc::read(&mut output, 4112).unwrap();

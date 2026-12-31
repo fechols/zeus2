@@ -2597,12 +2597,22 @@ dependencies = [
  "scopeguard",
  "smallvec",
  "thiserror",
+ "wgpu-core-deps-apple",
  "wgpu-core-deps-linux-android-bsd",
  "wgpu-core-deps-windows",
  "wgpu-hal",
  "wgpu-naga-bridge",
  "wgpu-sync",
  "wgpu-types",
+]
+
+[[package]]
+name = "wgpu-core-deps-apple"
+version = "31.0.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "094fcee968ba427464996da0f216cec6b4f7d9a50df309c9db3674b50c287cad"
+dependencies = [
+ "wgpu-hal",
 ]
 
 [[package]]
@@ -2879,6 +2889,7 @@ name = "zap"
 version = "0.2.1"
 dependencies = [
  "anyhow",
+ "cc",
  "libc",
  "num_cpus",
  "rayon",
@@ -3018,6 +3029,7 @@ dependencies = [
  "anyhow",
  "argon2",
  "ash",
+ "cc",
  "crossbeam-channel",
  "fontdue",
  "fs2",

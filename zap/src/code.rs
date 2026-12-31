@@ -352,7 +352,7 @@ impl Code {
     }
     #[inline]
     fn arm(&self) -> bool {
-        self.target == Target::Aarch64Linux
+        self.target.is_aarch64()
     }
     #[inline]
     fn win(&self) -> bool {

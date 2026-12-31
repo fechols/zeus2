@@ -260,13 +260,22 @@ impl Reservation {
     }
 }
 
+#[cfg(target_os = "macos")]
+unsafe fn flush_instructions(start: usize, len: usize) {
+    unsafe extern "C" {
+        fn sys_icache_invalidate(start: *mut libc::c_void, len: usize);
+    }
+    // SAFETY: the complete sealed image is mapped and readable.
+    unsafe { sys_icache_invalidate(start as _, len) };
+}
+
 /// Make newly written code what the processor executes: write each data
 /// cache line back and drop each instruction cache line, as the
 /// architecture asks of whoever writes code (what `__clear_cache` does).
 ///
 /// # Safety
 /// The range is mapped readable.
-#[cfg(all(unix, target_arch = "aarch64"))]
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
 unsafe fn flush_instructions(start: usize, len: usize) {
     use core::arch::asm;
     // SAFETY: CTR_EL0 and these cache operations are open to user code on

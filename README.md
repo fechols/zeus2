@@ -17,7 +17,7 @@
   <a href="MEASUREMENTS.md">Benchmarks</a>
 </p>
 
-Zeus 2 is a **retro game console for Windows, Linux and Raspberry Pi 5**. Each game fits in a single `.zcart` file. Copy it to your games folder, grab a controller and pick a game from the shelf.
+Zeus 2 is a **retro game console for Windows, Linux, Raspberry Pi 5 and Apple silicon Macs**. Each game fits in a single `.zcart` file. Copy it to your games folder, grab a controller and pick a game from the shelf.
 
 ## 🎮 Built for gaming
 
@@ -86,9 +86,9 @@ Sizes are in decimal MB for the executables in the [0.2.1 release](https://githu
 
 ## Playing
 
-Download the player for Windows x64, Linux x64 or Raspberry Pi 5 from the [0.2.1 release](https://github.com/fechols/zeus2/releases/tag/v0.2.1) and extract it. Keep the licence files with the executable.
+On an Apple silicon Mac, [build the player and packer locally](#apple-silicon-macos). Download the player for Windows x64, Linux x64 or Raspberry Pi 5 from the [0.2.1 release](https://github.com/fechols/zeus2/releases/tag/v0.2.1) and extract it. Keep the licence files with the executable.
 
-Launch Zeus 2 without arguments to browse cartridges in the current folder and beside the executable. If you're running from the [build directory](#building), use `.\zeus2.exe` in PowerShell or `./zeus2` on Linux.
+Launch Zeus 2 without arguments to browse cartridges in the current folder and beside the executable. If you're running from the [build directory](#building), use `.\zeus2.exe` in PowerShell or `./zeus2` on Linux and macOS.
 
 ```sh
 zeus2
@@ -152,7 +152,7 @@ If Zeus cannot keep that copy, it stops the operation. If the local saves are da
 <details>
 <summary>Data folders and language support</summary>
 
-Zeus 2 keeps your library, settings, saves and screenshots in `%APPDATA%\Zeus 2` on Windows or `$XDG_DATA_HOME/Zeus 2` on Linux (default `~/.local/share/Zeus 2`). Use `--data DIR` to keep a separate library. Repeat `--games DIR` to browse multiple folders.
+Zeus 2 keeps your library, settings, saves and screenshots in `%APPDATA%\Zeus 2` on Windows, `~/Library/Application Support/Zeus 2` on macOS or `$XDG_DATA_HOME/Zeus 2` on Linux (default `~/.local/share/Zeus 2`). Use `--data DIR` to keep a separate library. Repeat `--games DIR` to browse multiple folders.
 
 Zeus stores profiles and settings in `library.json.zst` and the shelf index in `shelf/list.json.zst`. A damaged settings file stops startup and stays available for recovery. The shelf can be rebuilt from the cartridges. Cached covers use PNG's own checksums. Keep each `.zst` save catalog together with its sibling `.files` folder when moving data by hand.
 
@@ -183,6 +183,35 @@ A version 3 `.zcart` contains one WASM32 program, its assets and any shaders. Th
 Run `zeus-cart new --lang rust mygame`, `zeus-cart new --lang cpp mygame` or `zeus-cart new mygame` for an animated starter. For Rust, install the `wasm32-wasip1-threads` target and run `zeus-cart dev mygame`. The packaged SDK includes the event loop and bindings. Use [developer saves](sdk/README.md#while-you-work) to carry progress across builds and [fixed frame timestamps](sdk/README.md#testing-with-no-window) to compare test runs.
 
 ## Building
+
+### Apple silicon macOS
+
+Run from a native arm64 terminal with Xcode or its command line tools, Rustup, Python 3 and Homebrew under `/opt/homebrew`. This local build uses SDL3 with Cocoa and CoreAudio, and Vulkan over Metal through MoltenVK. It produces two unpacked executables. Keep the Homebrew Vulkan loader and MoltenVK installed.
+
+```sh
+git submodule update --init --recursive
+brew install cmake vulkan-loader molten-vk
+rustup toolchain install nightly-2026-11-09 --profile minimal --component rust-src \
+    --target wasm32-wasip1-threads --target wasm32-unknown-unknown
+sh tools/macos.sh build
+target/release/zeus2 path/to/game.zcart
+```
+
+On startup macOS may print `sandbox_extension_issue_file failed` for `com.apple.metalfe` or `com.apple.gpuarchiver`. These two diagnostics are expected on the tested M1. The [worker sandbox](SECURITY.md#where-the-checks-run) lets Metal locate the user cache directory while keeping its contents inaccessible.
+
+The [SDK](sdk/README.md#what-you-need) and full checks also use WASI SDK 35 for arm64 macOS. Extract it under `~/opt`, set `WASI_SDK` to its directory or keep it at `target/macos-tools/wasi-sdk-35.0-arm64-macos`. Run the following in an unlocked desktop session. The display tests open windows, switch fullscreen modes and play sound. The test script uses `caffeinate -d` to keep the display awake for the duration of the checks.
+
+```sh
+brew install zstd ffmpeg shaderc spirv-tools
+sh tools/macos.sh test
+target/release/zeus2 --games target/games
+```
+
+`test` covers the workspace, process isolation, packed examples, saves, C, C++ and Rust, audio, video, and real display tests requiring shared pictures. A separate test build posts local AppKit keyboard and mouse events to its own window and checks that they reach the cartridge. Use `--copy` on a player invocation to diagnose presentation with pixel copies. Both paths use synchronized Vulkan presentation.
+
+With the optional Chopper 2 checkout at `../chopper2` or `$CHOPPER2`, run `sh tools/macos.sh chopper` for its additional tests or `sh tools/macos.sh all` for both suites. The script stages the game under `target/macos`, checks the test cartridges, then runs the ordinary 720p game for 82 seconds. Keep the game in the foreground on a display supporting 1920×1080 at 60 Hz. Timed `--fullscreen` runs request that mode even on ultrawide displays. Normal fullscreen play keeps the ultrawide desktop. Run `sh tools/macos.sh benchmark` to repeat the measurement with fresh save data. The script prints the path to the JSON and game log. See [M1 measurements](MEASUREMENTS.md#chopper-2-on-apple-m1) for the tested configuration and results.
+
+### Windows, Linux and Raspberry Pi 5
 
 If you have the release source archive, extract it, enter `zeus2/` and skip the Git submodule command. The archive contains both submodules and the Cargo dependency sources. Install the same toolchain and build tools as for a checkout.
 
@@ -237,7 +266,7 @@ Run `python tools/check-async.py` to compare the seven optional GPU and Web Audi
 
 [CI](.github/workflows/ci.yml) runs workspace tests and builds and packs all three game starters on Windows and Linux for every push. Linux additionally checks the generated Rust bindings, runs all three SDKs on software Vulkan and exercises audio decoding. It also packs the checks-profile player and isolation test, checks the player version, runs the sandboxed worker and checks the player and packer notices for missing licence texts.
 
-The example checks exercise the actual worker, verify graphics and audio output, and use temporary profiles. The usability checks include updating a game, saving during shutdown and reopening the on-screen keyboard. The Python checks use system libzstd as an independent reader and writer. They use `libzstd.so.1` on Linux or Git for Windows' `mingw64/bin/libzstd.dll`. Set `ZEUS_LIBZSTD` to override the library path. For cross-builds, copy the generated cartridges and both `tools/check-player.py` and `tools/checked_zstd.py` to the target and run `python3 tools/check-player.py ./zeus2 path/to/carts`.
+The example checks exercise the actual worker, verify graphics and audio output, and use temporary profiles. The usability checks include updating a game, saving during shutdown and reopening the on-screen keyboard. The Python checks use system libzstd as an independent reader and writer. They use `libzstd.so.1` on Linux, Homebrew zstd on macOS or Git for Windows' `mingw64/bin/libzstd.dll`. Set `ZEUS_LIBZSTD` to override the library path. For cross-builds, copy the generated cartridges and both `tools/check-player.py` and `tools/checked_zstd.py` to the target and run `python3 tools/check-player.py ./zeus2 path/to/carts`.
 
 </details>
 

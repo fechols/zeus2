@@ -21,6 +21,7 @@ pub(super) struct Sound {
     game: AudioStreamOwner,
     chime: Option<Chime>,
     device: AudioDevice,
+    pub driver: &'static str,
 }
 
 impl Sound {
@@ -49,7 +50,7 @@ impl Sound {
         } else {
             prepare().inspect_err(|e| eprintln!("zeus2: startup sound unavailable: {e}")).ok()
         };
-        Ok(Self { game, chime, device })
+        Ok(Self { game, chime, device, driver: audio.current_audio_driver() })
     }
 
     pub fn set_volume(&self, c: Console) -> Result<()> {
@@ -73,11 +74,11 @@ impl Sound {
         let _ = self.game.clear();
     }
 
-    /// Return whether the game's queue had run dry, even if the chime is playing.
-    pub fn queue_game(&self, mut audio: &mut [u8]) -> Result<bool> {
+    /// Report starvation and the number of stereo frames actually queued.
+    pub fn queue_game(&self, mut audio: &mut [u8]) -> Result<(bool, usize)> {
         let mut queued = self.game.queued_bytes()? as usize;
         if queued >= 125 * BYTES_PER_MS {
-            return Ok(false);
+            return Ok((false, 0));
         }
         let empty = queued == 0;
         if empty {
@@ -95,7 +96,7 @@ impl Sound {
             duck(audio, left.saturating_sub(queued));
         }
         self.game.put_data(audio)?;
-        Ok(empty)
+        Ok((empty, audio.len() / (2 * size_of::<f32>())))
     }
 }
 

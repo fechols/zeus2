@@ -374,7 +374,7 @@ impl Engine {
             sink.offsets.len() == meta.functions.len(),
             "missing compiled functions"
         );
-        sink.link(self.config.target == Target::Aarch64Linux)?;
+        sink.link(self.config.target.is_aarch64())?;
         let signatures = if meta.tables.is_empty() {
             vec![]
         } else {

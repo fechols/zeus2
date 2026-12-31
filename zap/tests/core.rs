@@ -181,7 +181,7 @@ fn compilation_progress_determinism_and_validation() -> Result<()> {
     assert!(e.compile(b"invalid").is_err());
     let invalid = wat::parse_str("(module (func i32.const 1))")?;
     assert!(e.compile(&invalid).is_err());
-    for target in [Target::Aarch64Linux, Target::X64Linux, Target::X64Windows] {
+    for target in [Target::Aarch64Linux, Target::Aarch64Macos, Target::X64Linux, Target::X64Windows] {
         let cross = Engine::new(Config {
             threads: 1,
             target,
@@ -1448,10 +1448,10 @@ fn a_branch_over_a_megabyte_of_code() -> Result<()> {
     }
     wat += "end local.get 0))";
     let wasm = wat::parse_str(&wat)?;
-    for target in [Target::Aarch64Linux, Target::X64Linux, Target::X64Windows] {
+    for target in [Target::Aarch64Linux, Target::Aarch64Macos, Target::X64Linux, Target::X64Windows] {
         let engine = Engine::new(Config { target, threads: 1, ..Default::default() })?;
         let module = engine.compile(&wasm)?;
-        if target == Target::Aarch64Linux {
+        if target.is_aarch64() {
             assert!(module.stats().code_bytes > 1 << 20);
         }
     }

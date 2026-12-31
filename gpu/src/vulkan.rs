@@ -3,6 +3,32 @@
 use ash::vk;
 use wgpu::hal::api::Vulkan;
 
+// ash normally dlopens a bare library name. Resolve the Apple silicon
+// Homebrew installation explicitly, also in the worker's clean environment.
+#[cfg(target_os = "macos")]
+pub(super) fn instance(desc: wgpu::InstanceDescriptor) -> Result<wgpu::Instance, String> {
+    use wgpu::hal::vulkan::Instance;
+    // SAFETY: trusted loader and the instance/extensions from that same loader.
+    unsafe {
+        let entry = ash::Entry::load_from(crate::share::LOADER)
+            .map_err(|e| format!("Install vulkan-loader and molten-vk: {e}"))?;
+        let version = entry.try_enumerate_instance_version().map_err(|e| e.to_string())?
+            .unwrap_or(vk::API_VERSION_1_0);
+        check_version(version, vk::API_VERSION_1_3)?;
+        let flags = desc.flags;
+        let extensions = Instance::desired_extensions(&entry, version, flags).map_err(|e| e.to_string())?;
+        let names: Vec<_> = extensions.iter().map(|e| e.as_ptr()).collect();
+        let app = vk::ApplicationInfo::default().api_version(vk::API_VERSION_1_3);
+        let info = vk::InstanceCreateInfo::default().application_info(&app)
+            .flags(vk::InstanceCreateFlags::ENUMERATE_PORTABILITY_KHR).enabled_extension_names(&names);
+        let raw = entry.create_instance(&info, None).map_err(|e| e.to_string())?;
+        let hal = Instance::from_raw(entry, raw, version, 0, None, extensions, flags,
+            desc.memory_budget_thresholds, false, Default::default(), None, None)
+            .map_err(|e| e.to_string())?;
+        Ok(wgpu::Instance::from_hal::<Vulkan>(hal))
+    }
+}
+
 fn check_version(loader: u32, device: u32) -> Result<(), String> {
     for (source, version) in [("loader", loader), ("device", device)] {
         if version < vk::API_VERSION_1_3 {
@@ -88,12 +114,21 @@ pub(super) fn open(
         vk::PhysicalDeviceShaderDemoteToHelperInvocationFeatures::default().shader_demote_to_helper_invocation(true);
     let mut terminate =
         vk::PhysicalDeviceShaderTerminateInvocationFeatures::default().shader_terminate_invocation(true);
+    #[cfg(target_os = "macos")]
+    let metal = unsafe {
+        hal.shared_instance().raw_instance().enumerate_device_extension_properties(hal.raw_physical_device())
+            .map_err(|e| e.to_string())?.iter().any(|p| p.extension_name_as_c_str() == Ok(ash::ext::metal_objects::NAME))
+    };
     let opened = unsafe {
         hal.open_with_callback(
             desc.required_features,
             &desc.required_limits,
             &desc.memory_hints,
             Some(Box::new(|args| {
+                #[cfg(target_os = "macos")]
+                if metal && !args.extensions.contains(&ash::ext::metal_objects::NAME) {
+                    args.extensions.push(ash::ext::metal_objects::NAME);
+                }
                 *args.create_info = args.create_info.push_next(&mut demote).push_next(&mut terminate);
             })),
         )

@@ -10,12 +10,15 @@ use zeus_gpu::share::{self, Owned, SLOTS};
 
 #[cfg(windows)]
 const MEMORY: &std::ffi::CStr = ash::khr::external_memory_win32::NAME;
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 const MEMORY: &std::ffi::CStr = ash::khr::external_memory_fd::NAME;
 #[cfg(windows)]
 const HANDLE: vk::ExternalMemoryHandleTypeFlags = vk::ExternalMemoryHandleTypeFlags::OPAQUE_WIN32;
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 const HANDLE: vk::ExternalMemoryHandleTypeFlags = vk::ExternalMemoryHandleTypeFlags::OPAQUE_FD;
+
+#[cfg(target_os = "macos")]
+const MEMORY: &std::ffi::CStr = ash::ext::metal_objects::NAME;
 
 pub struct Gpu {
     _entry: ash::Entry,
@@ -44,7 +47,10 @@ impl Gpu {
     /// window made for Vulkan must exist (SDL has the loader then).
     pub fn new() -> Result<Gpu> {
         // SAFETY: the system's Vulkan loader, kept as long as its objects.
+        #[cfg(not(target_os = "macos"))]
         let entry = unsafe { ash::Entry::load() }?;
+        #[cfg(target_os = "macos")]
+        let entry = unsafe { ash::Entry::load_from(share::LOADER) }?;
         let mut count = 0;
         // SAFETY: SDL's own list, valid while its video is.
         let names = unsafe { SDL_Vulkan_GetInstanceExtensions(&mut count) };
@@ -52,8 +58,32 @@ impl Gpu {
         let app = vk::ApplicationInfo::default().api_version(vk::API_VERSION_1_3);
         let mut info = vk::InstanceCreateInfo::default().application_info(&app);
         (info.enabled_extension_count, info.pp_enabled_extension_names) = (count, names);
+        #[cfg(not(target_os = "macos"))]
         // SAFETY: a complete description.
         let instance = unsafe { entry.create_instance(&info, None) }?;
+        #[cfg(target_os = "macos")]
+        let instance = {
+            // Metal can wait for a drawable for a whole refresh period. Submit
+            // on MoltenVK's queue so the SDL thread can service 120 Hz input
+            // while Zeus_SDLReady polls the previous frame's fence.
+            let asynchronous = vk::FALSE;
+            let settings = [vk::LayerSettingEXT {
+                value_count: 1,
+                p_values: (&raw const asynchronous).cast(),
+                ..vk::LayerSettingEXT::default().layer_name(c"MoltenVK")
+                    .setting_name(c"MVK_CONFIG_SYNCHRONOUS_QUEUE_SUBMITS")
+                    .ty(vk::LayerSettingTypeEXT::BOOL32)
+            }];
+            let mut layer = vk::LayerSettingsCreateInfoEXT::default().settings(&settings);
+            // SAFETY: SDL owns the list through instance creation.
+            let mut extensions = unsafe { std::slice::from_raw_parts(names, count as usize) }.to_vec();
+            extensions.extend([ash::khr::portability_enumeration::NAME.as_ptr(),
+                               ash::ext::layer_settings::NAME.as_ptr()]);
+            info = info.enabled_extension_names(&extensions).push_next(&mut layer)
+                .flags(vk::InstanceCreateFlags::ENUMERATE_PORTABILITY_KHR);
+            // SAFETY: all pointers, including the setting value, are live.
+            unsafe { entry.create_instance(&info, None) }?
+        };
         let chosen = (|| {
             let mut best = None;
             // SAFETY: the instance's own devices, only asked about.
@@ -87,7 +117,11 @@ impl Gpu {
             }
             let (_, physical, family, uuid) = best.context("no GPU that shares pictures")?;
             let queues = [vk::DeviceQueueCreateInfo::default().queue_family_index(family).queue_priorities(&[1.])];
-            let extensions = [ash::khr::swapchain::NAME.as_ptr(), MEMORY.as_ptr()];
+            let extensions = [
+                ash::khr::swapchain::NAME.as_ptr(), MEMORY.as_ptr(),
+                #[cfg(target_os = "macos")]
+                ash::khr::portability_subset::NAME.as_ptr(),
+            ];
             // SAFETY: a complete description of a device the GPU has.
             let device = unsafe { instance.create_device(physical, &vk::DeviceCreateInfo::default().queue_create_infos(&queues).enabled_extension_names(&extensions), None) }?;
             let pool = match unsafe { device.create_command_pool(&vk::CommandPoolCreateInfo::default()
@@ -128,39 +162,58 @@ impl Gpu {
 
     fn allocate(&self, renderer: *mut SDL_Renderer, p: Surface, id: Picture, budget: u64) -> Result<(Shown, Owned, u64, u32)> {
         let dev = &self.device;
-        let mut external = vk::ExternalMemoryImageCreateInfo::default();
-        // SAFETY: all parameters except bounded dimensions and the sRGB view
-        // flag are fixed by the console. No worker-owned memory is imported.
-        let image = unsafe { dev.create_image(&share::image_info(p.width, p.height, p.mutable, &mut external), None) }?;
-        let mut shown = Shown { id, image, memory: vk::DeviceMemory::null(), texture: std::ptr::null_mut(),
-            device: dev.clone(), width: p.width, height: p.height };
-        let (needs, types) = unsafe { (dev.get_image_memory_requirements(image), self.instance.get_physical_device_memory_properties(self.physical)) };
-        ensure!(needs.size > 0 && needs.size <= budget, "shared image budget exceeded");
-        let index = (0..types.memory_type_count)
-            .find(|&i| needs.memory_type_bits & (1 << i) != 0 && types.memory_types[i as usize].property_flags.contains(vk::MemoryPropertyFlags::DEVICE_LOCAL))
-            .context("no device-local image memory")?;
-        let mut dedicated = vk::MemoryDedicatedAllocateInfo::default().image(image);
-        let mut export = vk::ExportMemoryAllocateInfo::default().handle_types(HANDLE);
-        let alloc = vk::MemoryAllocateInfo::default().allocation_size(needs.size).memory_type_index(index)
-            .push_next(&mut dedicated).push_next(&mut export);
-        // SAFETY: one allocation per image, never suballocated with console data.
-        let handle = unsafe {
-            shown.memory = dev.allocate_memory(&alloc, None)?;
-            dev.bind_image_memory(image, shown.memory, 0)?;
-            #[cfg(windows)]
-            {
-                use std::os::windows::io::FromRawHandle;
-                let raw = ash::khr::external_memory_win32::Device::new(&self.instance, dev).get_memory_win32_handle(
-                    &vk::MemoryGetWin32HandleInfoKHR::default().memory(shown.memory).handle_type(HANDLE))?;
-                Owned::from_raw_handle(raw as _)
+        #[cfg(target_os = "macos")]
+        let (mut shown, handle, bytes, index) = {
+            unsafe extern "C" {
+                fn zeus_surface(width: u32, height: u32) -> u32;
             }
-            #[cfg(unix)]
-            {
-                use std::os::fd::FromRawFd;
-                let raw = ash::khr::external_memory_fd::Device::new(&self.instance, dev).get_memory_fd(
-                    &vk::MemoryGetFdInfoKHR::default().memory(shown.memory).handle_type(HANDLE))?;
-                Owned::from_raw_fd(raw)
-            }
+            ensure!(u64::from(p.width) * u64::from(p.height) * 4 <= budget, "shared image budget exceeded");
+            // SAFETY: the console creates a fresh private IOSurface. The
+            // importer checks the actual padded allocation against the budget.
+            let handle = unsafe { Owned::from_port(zeus_surface(p.width, p.height)) }?;
+            let (image, bytes) = unsafe {
+                share::surface_image(dev, p.width, p.height, p.mutable, &handle, budget)
+            }.map_err(anyhow::Error::msg)?;
+            (Shown { id, image, memory: vk::DeviceMemory::null(), texture: std::ptr::null_mut(),
+                device: dev.clone(), width: p.width, height: p.height }, handle, bytes, 0)
+        };
+        #[cfg(not(target_os = "macos"))]
+        let (mut shown, handle, bytes, index) = {
+            let mut external = vk::ExternalMemoryImageCreateInfo::default();
+            // SAFETY: all parameters except bounded dimensions and the sRGB view
+            // flag are fixed by the console. No worker-owned memory is imported.
+            let image = unsafe { dev.create_image(&share::image_info(p.width, p.height, p.mutable, &mut external), None) }?;
+            let mut shown = Shown { id, image, memory: vk::DeviceMemory::null(), texture: std::ptr::null_mut(),
+                device: dev.clone(), width: p.width, height: p.height };
+            let (needs, types) = unsafe { (dev.get_image_memory_requirements(image), self.instance.get_physical_device_memory_properties(self.physical)) };
+            ensure!(needs.size > 0 && needs.size <= budget, "shared image budget exceeded");
+            let index = (0..types.memory_type_count)
+                .find(|&i| needs.memory_type_bits & (1 << i) != 0 && types.memory_types[i as usize].property_flags.contains(vk::MemoryPropertyFlags::DEVICE_LOCAL))
+                .context("no device-local image memory")?;
+            let mut dedicated = vk::MemoryDedicatedAllocateInfo::default().image(image);
+            let mut export = vk::ExportMemoryAllocateInfo::default().handle_types(HANDLE);
+            let alloc = vk::MemoryAllocateInfo::default().allocation_size(needs.size).memory_type_index(index)
+                .push_next(&mut dedicated).push_next(&mut export);
+            // SAFETY: one allocation per image, never suballocated with console data.
+            let handle = unsafe {
+                shown.memory = dev.allocate_memory(&alloc, None)?;
+                dev.bind_image_memory(image, shown.memory, 0)?;
+                #[cfg(windows)]
+                {
+                    use std::os::windows::io::FromRawHandle;
+                    let raw = ash::khr::external_memory_win32::Device::new(&self.instance, dev).get_memory_win32_handle(
+                        &vk::MemoryGetWin32HandleInfoKHR::default().memory(shown.memory).handle_type(HANDLE))?;
+                    Owned::from_raw_handle(raw as _)
+                }
+                #[cfg(target_os = "linux")]
+                {
+                    use std::os::fd::FromRawFd;
+                    let raw = ash::khr::external_memory_fd::Device::new(&self.instance, dev).get_memory_fd(
+                        &vk::MemoryGetFdInfoKHR::default().memory(shown.memory).handle_type(HANDLE))?;
+                    Owned::from_raw_fd(raw)
+                }
+            };
+            (shown, handle, needs.size, index)
         };
         // SAFETY: SDL wraps only the console-created image. The renderer
         // and device outlive Shown.
@@ -178,7 +231,7 @@ impl Gpu {
             }
             SDL_SetTextureBlendMode(shown.texture, sdl3::sys::blendmode::SDL_BLENDMODE_NONE);
         }
-        Ok((shown, handle, needs.size, index))
+        Ok((shown, handle, bytes, index))
     }
 
     /// Called only on the SDL thread. Submissions contain no waits on game
@@ -274,7 +327,9 @@ impl Drop for Shown {
                 SDL_DestroyTexture(self.texture)
             }
             self.device.destroy_image(self.image, None);
-            self.device.free_memory(self.memory, None);
+            if self.memory != vk::DeviceMemory::null() {
+                self.device.free_memory(self.memory, None);
+            }
         }
     }
 }

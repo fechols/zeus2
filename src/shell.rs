@@ -136,6 +136,7 @@ struct Stats {
     shared: u64,
     samples: u64,
     missed: u64,
+    first_input_miss: Option<Duration>,
     previous_input: Option<Duration>,
     intervals: Vec<u64>,
     /// Per picture presented: since the one before, render, readback, upload, present.
@@ -144,6 +145,8 @@ struct Stats {
     errors: u64,
     /// Times the sound device had nothing left to play.
     underruns: u64,
+    audio_driver: Option<&'static str>,
+    audio_frames: u64,
     driver: Option<String>,
 }
 impl Stats {
@@ -190,6 +193,8 @@ impl Stats {
             "play_ms": elapsed.as_millis(),
             "input_ticks": self.samples, "input_missed": self.missed,
             "input_interval_p95_us": p(&self.intervals, 95),
+            "input_interval_max_us": p(&self.intervals, 100),
+            "first_input_miss_ms": self.first_input_miss.map(|at| at.as_millis()),
             "received": self.received, "presented": presented,
             "pictures_submitted": self.submitted, "shared_pictures": self.shared,
             "repeats": ((seconds * f64::from(hz)).round() as u64).saturating_sub(presented),
@@ -200,6 +205,7 @@ impl Stats {
             "readback_p50_us": p(readback, 50), "readback_p95_us": p(readback, 95),
             "upload_p50_us": p(upload, 50), "upload_p95_us": p(upload, 95),
             "present_p50_us": p(present, 50), "present_p95_us": p(present, 95),
+            "audio_driver": self.audio_driver, "audio_frames": self.audio_frames,
             "undeclared_pipelines": self.undeclared, "errors": self.errors, "audio_underruns": self.underruns,
         });
         let (mut double, mut requested, mut actual) = (false, 0, 0);
@@ -371,7 +377,10 @@ impl Player {
             if c.mono {
                 mix_mono(&mut frame.audio);
             }
-            if output.queue_game(&mut frame.audio)? {
+            let (empty, frames) = output.queue_game(&mut frame.audio)?;
+            self.stats.audio_driver = Some(output.driver);
+            self.stats.audio_frames += frames as u64;
+            if empty {
                 self.stats.underruns += u64::from(self.sounded);
                 self.sounded = true;
             }
@@ -406,6 +415,9 @@ impl Player {
             let missed = tick.saturating_sub(self.next_tick);
             self.next_tick = tick + 1;
             self.sequence += missed;
+            if missed > 0 {
+                self.stats.first_input_miss.get_or_insert(elapsed);
+            }
             self.stats.missed += missed;
             self.stats.samples += 1;
             if self.stats.collect && let Some(last) = self.stats.previous_input.replace(elapsed) {
@@ -996,6 +1008,19 @@ pub fn run(cart: Option<PathBuf>, mut roots: Vec<PathBuf>, script: Option<String
     input::hints();
     let sdl = sdl3::init()?;
     let video = sdl.video()?;
+    #[cfg(target_os = "macos")]
+    if video.current_video_driver() == "cocoa" {
+        // The UI thread samples devices between presents. Give it priority
+        // over the game's CPU ranks during parallel asset loading.
+        unsafe extern "C" {
+            fn pthread_set_qos_class_self_np(class: u32, priority: i32) -> i32;
+        }
+        // SAFETY: QOS_CLASS_USER_INTERACTIVE applies to this thread only.
+        unsafe { pthread_set_qos_class_self_np(0x21, 0); }
+        if let Err(e) = video.vulkan_load_library(zeus_gpu::share::LOADER) {
+            eprintln!("zeus2: Vulkan loader unavailable: {e}");
+        }
+    }
     // Both shared and copied pictures use a Vulkan swapchain. The library
     // and settings remain available even on a machine without Vulkan.
     let build = |vulkan| {
@@ -1046,7 +1071,8 @@ pub fn run(cart: Option<PathBuf>, mut roots: Vec<PathBuf>, script: Option<String
     let mut captures = Captures::new(vulkan)?;
     let mut input = Input::new(&sdl)?;
     let mut pump = sdl.event_pump()?;
-    let mut sound = Sound::open(&sdl, settings.console).ok();
+    let mut sound = Sound::open(&sdl, settings.console)
+        .inspect_err(|e| eprintln!("zeus2: audio device unavailable: {e:#}")).ok();
     let strings: Strings = serde_json::from_str(include_str!("../assets/locales.json"))?;
     ensure!(strings.contains_key(&settings.locale), "unsupported language");
     if settings.fresh {
@@ -1110,7 +1136,10 @@ pub fn run(cart: Option<PathBuf>, mut roots: Vec<PathBuf>, script: Option<String
                 early_error = p.feed_audio(sound.as_ref(), c).err();
             }
             let delay = player.as_ref().filter(|_| !reserved && !gesture && early_error.is_none()).map_or(Duration::MAX, Player::input_delay);
-            let timeout = delay.min(Duration::from_millis(4));
+            // A fence can fire just before Metal starts waiting for a new
+            // drawable. Bound this polling slice while sampling a game.
+            let slice = if cfg!(target_os = "macos") && delay != Duration::MAX { 1 } else { 4 };
+            let timeout = delay.min(Duration::from_millis(slice));
             // SAFETY: no renderer calls between present and successful acquisition.
             let ready = unsafe { Zeus_SDLReady(ui.canvas.raw(), timeout.as_nanos() as u64) };
             ensure!(ready >= 0, "acquiring the display: {}", sdl3::get_error());
@@ -1183,7 +1212,10 @@ pub fn run(cart: Option<PathBuf>, mut roots: Vec<PathBuf>, script: Option<String
                 let changed = (|| -> Result<(), String> {
                     if c.mode >= 2 || bench.fullscreen {
                         desktop = None;
-                        if c.mode == 3 || crate::display::desktop_wide(window) {
+                        // Explicit timed fullscreen runs use the console's 1080p
+                        // mode on macOS, including on an ultrawide desktop.
+                        let benchmark = cfg!(target_os = "macos") && bench.fullscreen && bench.seconds.is_some();
+                        if c.mode == 3 || (!benchmark && crate::display::desktop_wide(window)) {
                             // The desktop's own mode: the game is scaled to it.
                             window.set_display_mode(None).map_err(|e| e.to_string())?
                         } else {

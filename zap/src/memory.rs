@@ -833,7 +833,7 @@ impl SharedMemory {
     }
 }
 
-#[cfg(all(test, any(windows, target_os = "linux")))]
+#[cfg(test)]
 mod sparse_tests {
     use super::*;
 
@@ -857,13 +857,13 @@ mod sparse_tests {
         total
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(unix)]
     fn backed(m: &SharedMemory) -> usize {
         let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) } as usize;
         let mut vec = vec![0u8; m.len() / page];
         // SAFETY: mincore writes one byte per page of the live mapping.
         assert_eq!(
-            unsafe { libc::mincore(m.base().cast(), m.len(), vec.as_mut_ptr()) },
+            unsafe { libc::mincore(m.base().cast(), m.len(), vec.as_mut_ptr().cast()) },
             0
         );
         vec.into_iter().filter(|x| x & 1 != 0).count() * page
@@ -934,7 +934,7 @@ mod sparse_tests {
         }
         #[cfg(windows)]
         let page = 4096;
-        #[cfg(target_os = "linux")]
+        #[cfg(unix)]
         let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) } as usize;
         for (i, m) in memories.iter().enumerate() {
             for a in [0, 1 << 31, u32::MAX as u64] {

@@ -112,11 +112,17 @@ fn options() -> Result<Options> {
 }
 /// Where the library and the saves are, unless `--data` says.
 fn data_dir() -> Result<PathBuf> {
+    #[cfg(target_os = "macos")]
+    return Ok(PathBuf::from(std::env::var_os("HOME").context("no home directory")?)
+        .join("Library/Application Support/Zeus 2"));
+    #[cfg(not(target_os = "macos"))]
     let base = if cfg!(windows) { "APPDATA" } else { "XDG_DATA_HOME" };
+    #[cfg(not(target_os = "macos"))]
     let root = match std::env::var_os(base) {
         Some(dir) => PathBuf::from(dir),
         None => PathBuf::from(std::env::var_os("HOME").context("no home directory")?).join(".local/share"),
     };
+    #[cfg(not(target_os = "macos"))]
     Ok(root.join("Zeus 2"))
 }
 

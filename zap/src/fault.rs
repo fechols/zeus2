@@ -138,31 +138,55 @@ mod platform {
     }
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 mod platform {
     use libc::{SA_ONSTACK, SA_SIGINFO, SIGSEGV, c_void, sigaction, siginfo_t};
     use std::{mem, ptr, sync::OnceLock};
     static PREVIOUS: OnceLock<sigaction> = OnceLock::new();
 
+    #[cfg(target_os = "macos")]
+    static PREVIOUS_BUS: OnceLock<sigaction> = OnceLock::new();
+
     pub fn install() -> bool {
+        #[cfg(target_os = "macos")]
+        if !install_for(libc::SIGBUS, &PREVIOUS_BUS) {
+            return false;
+        }
+        install_for(SIGSEGV, &PREVIOUS)
+    }
+
+    fn install_for(sig: i32, previous: &OnceLock<sigaction>) -> bool {
         // Publish the old disposition before the new one is reachable.
         // Use an alternate stack when the embedding thread provides one.
         unsafe {
             let mut old: sigaction = mem::zeroed();
-            if sigaction(SIGSEGV, ptr::null(), &mut old) != 0 {
+            if sigaction(sig, ptr::null(), &mut old) != 0 {
                 return false;
             }
             let mut action: sigaction = mem::zeroed();
             action.sa_mask = old.sa_mask;
             action.sa_flags = SA_SIGINFO | SA_ONSTACK | (old.sa_flags & libc::SA_RESTART);
             action.sa_sigaction = handle as *const () as usize;
-            PREVIOUS.set(old).is_ok() && sigaction(SIGSEGV, &action, ptr::null_mut()) == 0
+            previous.set(old).is_ok() && sigaction(sig, &action, ptr::null_mut()) == 0
         }
     }
     unsafe extern "C" fn handle(sig: i32, info: *mut siginfo_t, ctx: *mut c_void) {
         // SAFETY: SA_SIGINFO supplies both records. Only hardware protection
         // faults at the registered instructions are ours.
         unsafe {
+            #[cfg(target_os = "macos")]
+            if (*info).si_code > 0 {
+                unsafe extern "C" {
+                    fn zap_fault_pc(ctx: *mut c_void, vm: &mut usize) -> *mut u64;
+                }
+                let mut vm = 0;
+                let pc = zap_fault_pc(ctx, &mut vm);
+                if let Some(landing) = super::lookup(vm, *pc as usize, (*info).si_addr() as usize) {
+                    *pc = landing as u64;
+                    return;
+                }
+            }
+            #[cfg(target_os = "linux")]
             if sig == SIGSEGV && (*info).si_code == 2 {
                 // SEGV_ACCERR
                 let regs = &mut (*ctx.cast::<libc::ucontext_t>()).uc_mcontext;
@@ -180,7 +204,10 @@ mod platform {
             }
             // Preserve the host's handler, including Rust's stack-overflow
             // handler. A synchronous default fault is retried with SIG_DFL.
-            let Some(old) = PREVIOUS.get() else {
+            let previous = &PREVIOUS;
+            #[cfg(target_os = "macos")]
+            let previous = if sig == libc::SIGBUS { &PREVIOUS_BUS } else { previous };
+            let Some(old) = previous.get() else {
                 return;
             };
             match old.sa_sigaction {

@@ -24,11 +24,11 @@
     target_pointer_width = "64",
     target_endian = "little",
     any(
-        all(target_arch = "aarch64", target_os = "linux"),
+        all(target_arch = "aarch64", any(target_os = "linux", target_os = "macos")),
         all(target_arch = "x86_64", any(windows, target_os = "linux"))
     )
 )))]
-compile_error!("Zap supports Linux on x86-64 and AArch64, and Windows on x86-64");
+compile_error!("Zap supports Linux on x86-64 and AArch64, macOS on Apple silicon, and Windows on x86-64");
 
 mod artifact;
 mod code;
@@ -62,10 +62,16 @@ pub enum Target {
     X64Windows = 1,
     X64Linux = 2,
     Aarch64Linux = 3,
+    Aarch64Macos = 4,
 }
 impl Target {
+    pub const fn is_aarch64(self) -> bool {
+        matches!(self, Self::Aarch64Linux | Self::Aarch64Macos)
+    }
     pub const fn host() -> Self {
-        if cfg!(target_arch = "aarch64") {
+        if cfg!(target_os = "macos") {
+            Self::Aarch64Macos
+        } else if cfg!(target_arch = "aarch64") {
             Self::Aarch64Linux
         } else if cfg!(windows) {
             Self::X64Windows

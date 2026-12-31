@@ -1,6 +1,6 @@
 # Zap
 
-Zap validates and compiles a wasm32 module before play. It uses `wasmparser` and its own machine code emitters, linker and runtime. Zeus 2 targets Windows and Linux on x86-64-v3 and Linux on the Pi 5's Cortex-A76.
+Zap validates and compiles a wasm32 module before play. It uses `wasmparser` and its own machine code emitters, linker and runtime. Zeus 2 targets Windows and Linux on x86-64-v3, Linux on the Pi 5's Cortex-A76 and macOS on Apple silicon.
 
 ## Embedding
 
@@ -46,7 +46,7 @@ When an equality or inequality comparison feeds a same-width floating-point `sel
 Workers compile independent groups of functions. One writer copies the previous group into its final memory location in Wasm order while the next group compiles. Output is deterministic across worker counts. `Config::threads` defaults to the physical core count. `working_bytes` defaults to 192 MiB and guides batching and maximum function size. It is a scheduling budget. The input, native image, module metadata, individual large code expansions and runtime memory require additional space.
 
 - **Program lifetime.** `compile` creates a private anonymous mapping and returns a ready-to-link module. The compiler reserves virtual space for 32-bit code offsets and commits only the pages it fills. The host removes write access before sharing the module. Dropping the last reference releases the mapping.
-- **Cross-compilation.** Set `Config::target` to `Target::Aarch64Linux`, `X64Linux` or `X64Windows`. A foreign image is readable for inspection but cannot be instantiated. `Module::code_range` maps a Wasm function index, including imports, into `native_code()`.
+- **Cross-compilation.** Set `Config::target` to `Target::Aarch64Linux`, `Aarch64Macos`, `X64Linux` or `X64Windows`. A foreign image is readable for inspection but cannot be instantiated. `Module::code_range` maps a Wasm function index, including imports, into `native_code()`.
 
 ## Current limits
 

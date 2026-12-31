@@ -107,7 +107,7 @@ impl Batch {
         let mut starts = Vec::with_capacity(jobs.len());
         t.c.bytes
             .reserve(jobs.iter().map(|j| j.1.as_bytes().len() * 5).sum());
-        let arm = config.target == Target::Aarch64Linux;
+        let arm = config.target.is_aarch64();
         for Job(f, b) in jobs {
             let start = t.c.bytes.len();
             starts.push(u32::try_from(start)?);
@@ -163,7 +163,7 @@ impl Translator<'_> {
             self.pending.pop();
         }
         let last = self.pending.len().wrapping_sub(1);
-        let x64 = self.c.target != Target::Aarch64Linux;
+        let x64 = !self.c.target.is_aarch64();
         for (n, (s, src)) in self.pending.drain(..).enumerate() {
             match src {
                 Arg::Fp(r) => {
@@ -191,7 +191,7 @@ impl Translator<'_> {
     fn detach(&mut self, p: usize, float: bool) -> bool {
         let (slot, src) = self.pending[p];
         if float {
-            let reg = if self.c.target == Target::Aarch64Linux {
+            let reg = if self.c.target.is_aarch64() {
                 // (The register that a result made at this depth gets:
                 // see `vector_destination`.)
                 if p >= 8 || self.config.debug || self.config.metered {
@@ -221,7 +221,7 @@ impl Translator<'_> {
     /// A result that was in one of x64's scratch vector registers has been
     /// used or written to its slot: the register is free.
     fn release(&mut self, r: u8, slot: u32) {
-        if self.c.target != Target::Aarch64Linux
+        if !self.c.target.is_aarch64()
             && (2..6).contains(&r)
             && self.c.vectors[r as usize - 2] == slot
         {
@@ -232,7 +232,7 @@ impl Translator<'_> {
     /// holds no local. `Code::vectors` says which slot each one's value
     /// belongs to, so a lowering that needs the register saves it there.
     fn xmm(&self) -> Option<u8> {
-        if self.c.target == Target::Aarch64Linux
+        if self.c.target.is_aarch64()
             || self.config.debug
             || self.config.metered
             || self.pending.len() > 12
@@ -279,7 +279,7 @@ impl Translator<'_> {
             self.canary = None;
             return;
         }
-        let arm = self.c.target == Target::Aarch64Linux;
+        let arm = self.c.target.is_aarch64();
         let floats = if arm { 24..32u8 } else { 2..6 };
         let temps = self.c.temps();
         let waits = |p: &[(u32, Arg)], r: u8, s: u32| p.iter().any(|&(i, a)| i == s && a == Arg::Reg(r));
@@ -350,7 +350,7 @@ impl Translator<'_> {
     /// A result goes to vector register `r`: if that is one of x64's
     /// scratch ones, it holds the value of `slot` from here on.
     fn claim(&mut self, r: u8, slot: u32) {
-        if self.c.target != Target::Aarch64Linux && (2..6).contains(&r) {
+        if !self.c.target.is_aarch64() && (2..6).contains(&r) {
             self.c.vectors[r as usize - 2] = slot
         }
     }
@@ -375,7 +375,7 @@ impl Translator<'_> {
         // Pending values are popped in reverse order. Give each of the
         // first eight a distinct volatile NEON register until it is consumed
         // or flushed at a call or control-flow boundary.
-        if self.c.target == Target::Aarch64Linux && !assignment && self.pending.len() < 8 {
+        if self.c.target.is_aarch64() && !assignment && self.pending.len() < 8 {
             24 + self.pending.len() as u8
         } else {
             0
@@ -389,7 +389,7 @@ impl Translator<'_> {
     fn vector_target(&self, assignment: bool, assigned: Option<u8>, others: [Arg; 2]) -> u8 {
         match assigned {
             Some(r)
-                if self.c.target == Target::Aarch64Linux
+                if self.c.target.is_aarch64()
                     && !others.iter().any(|a| matches!(a, Arg::Fp(x) if *x == r))
                     && !self.pending.iter().any(|&(_, a)| matches!(a, Arg::Fp(x) if x == r)) =>
             {
@@ -405,7 +405,7 @@ impl Translator<'_> {
     fn float_destination(&self, assignment: bool, assigned: Option<u8>) -> u8 {
         match assigned {
             Some(r) if !self.pending.iter().any(|&(_, a)| matches!(a, Arg::Fp(x) if x == r)) => r,
-            _ if self.c.target == Target::Aarch64Linux => self.vector_destination(assignment),
+            _ if self.c.target.is_aarch64() => self.vector_destination(assignment),
             _ if assignment && !self.tee => 0,
             _ => self.xmm().unwrap_or(0),
         }
@@ -425,7 +425,7 @@ impl Translator<'_> {
     fn simd_result(&mut self, s: u32, assignment: bool, reg: u8, next: &[u8]) {
         // Windows leaves only two scratch XMM registers. A known immediate
         // consumer can reuse XMM0 as its left operand without spilling.
-        let chain = !assignment && self.c.target != Target::Aarch64Linux && consumes_xmm0(next);
+        let chain = !assignment && !self.c.target.is_aarch64() && consumes_xmm0(next);
         self.vector_result(s, assignment || chain, reg)
     }
     fn block(&self, depth: u32) -> Block {
@@ -462,7 +462,7 @@ impl Translator<'_> {
         let mut ops = OperatorsReader::new_with_allocs(reader, take(&mut self.reader));
         let data = body.as_bytes();
         let start = body.range().start;
-        let arm = self.c.target == Target::Aarch64Linux;
+        let arm = self.c.target.is_aarch64();
         let mut gprs = [u32::MAX; 8];
         let win = self.c.target == Target::X64Windows;
         let registers = &mut gprs[..if arm {

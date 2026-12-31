@@ -5,9 +5,9 @@ Zeus 2 packs a wasm32 program, SPIR-V 1.6 shaders and game data in one `.zcart` 
 ## What you need
 
 - For a Rust game, install Rust with Cargo and run `rustup target add wasm32-wasip1-threads`. The packaged SDK includes the bindings and support archive. A source checkout builds that archive with Python and WASI SDK 35.
-- For C17 or C++23, use [wasi-sdk 35](https://github.com/WebAssembly/wasi-sdk/releases), at `$WASI_SDK` (by default `~/opt/wasi-sdk-35.0-x86_64-windows` or `~/opt/wasi-sdk-35.0-x86_64-linux`).
+- For C17 or C++23, use [wasi-sdk 35](https://github.com/WebAssembly/wasi-sdk/releases), at `$WASI_SDK` (by default `~/opt/wasi-sdk-35.0-x86_64-windows`, `~/opt/wasi-sdk-35.0-arm64-macos` or `~/opt/wasi-sdk-35.0-x86_64-linux`).
 - `glslc` and `spirv-val` from the Vulkan SDK to rebuild shader binaries. The starter and examples build without them.
-- `zeus-cart` and `zeus2`. The SDK download has the packer for each platform in `bin/windows-x64`, `bin/linux-x64` and `bin/pi5-arm64`, next to this `sdk` folder. Put that folder on your `PATH`. The player is a separate download: put `zeus2` on your `PATH` too, or copy it beside `zeus-cart`. In a source checkout, build both as the main README says.
+- `zeus-cart` and `zeus2`. On Apple silicon [build both locally](../README.md#apple-silicon-macos) and add `target/release` to your path. The SDK download has the packer for each platform in `bin/windows-x64`, `bin/linux-x64` and `bin/pi5-arm64`, next to this `sdk` folder. Put that folder on your `PATH`. The player is a separate download: put `zeus2` on your `PATH` too, or copy it beside `zeus-cart`. In a source checkout, build both as the main README says.
 
 The C and C++ scripts use a POSIX shell such as Git Bash on Windows. The Rust workflow runs directly from a terminal.
 

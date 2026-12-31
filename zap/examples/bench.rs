@@ -68,10 +68,11 @@ fn main() -> Result<()> {
             "--table-calls" => config.direct_calls = false,
             "--target" => {
                 config.target = match args.next().as_deref() {
+                    Some("aarch64-macos") => zap::Target::Aarch64Macos,
                     Some("aarch64-linux") => zap::Target::Aarch64Linux,
                     Some("x64-linux") => zap::Target::X64Linux,
                     Some("x64-windows") => zap::Target::X64Windows,
-                    _ => bail!("--target is aarch64-linux, x64-linux or x64-windows"),
+                    _ => bail!("--target is aarch64-macos, aarch64-linux, x64-linux or x64-windows"),
                 }
             }
             name if !name.starts_with('-') => only.push(arg),
@@ -223,7 +224,7 @@ fn pin() {
         SetThreadAffinityMask(GetCurrentThread(), 1 << GetCurrentProcessorNumber());
         SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
     }
-    #[cfg(unix)]
+    #[cfg(target_os = "linux")]
     unsafe {
         let mut set: libc::cpu_set_t = std::mem::zeroed();
         libc::CPU_SET(libc::sched_getcpu() as usize, &mut set);

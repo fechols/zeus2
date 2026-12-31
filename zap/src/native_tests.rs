@@ -652,13 +652,13 @@ fn scalar_and_bulk_instruction_selection() -> Result<()> {
             (func (param i32) (result i32)
                 local.get 0 i32.const 7 i32.div_u))"#,
     )?;
-    // Compile only. These checks cover all three ABIs on every test host.
-    for target in [Target::Aarch64Linux, Target::X64Windows, Target::X64Linux] {
+    // Compile only. These checks cover all four targets on every test host.
+    for target in [Target::Aarch64Linux, Target::Aarch64Macos, Target::X64Windows, Target::X64Linux] {
         let mut e = Engine::new(Config { target, threads: 1, ..Default::default() })?;
         e.cpu = Cpu { avx: true, sse41: true, ..Cpu::default() };
         let module = e.compile(&wasm)?;
         let code = module.native_code();
-        if target == Target::Aarch64Linux {
+        if target.is_aarch64() {
             let words = code.as_chunks::<4>().0.iter().copied().map(u32::from_le_bytes);
             for len in [96, 160] {
                 assert!(words.clone().any(|w| w == 0xd280_0003 | (len << 5))); // mov x3,#len
@@ -692,10 +692,10 @@ fn loop_instruction_selection() -> Result<()> {
             end
             local.get 0 local.get 2))"#,
     )?;
-    for target in [Target::Aarch64Linux, Target::X64Windows] {
+    for target in [Target::Aarch64Linux, Target::Aarch64Macos, Target::X64Windows] {
         let module = Engine::new(Config { target, threads: 1, ..Default::default() })?.compile(&bytes)?;
         let code = module.native_code();
-        if target == Target::Aarch64Linux {
+        if target.is_aarch64() {
             let words = code.as_chunks::<4>().0.iter().copied().map(u32::from_le_bytes);
             // AND immediate and MADD with a real accumulator. Ignore register allocation.
             assert!(words.clone().any(|w| w & !0x3ff == 0x1201_c000));
@@ -753,7 +753,7 @@ fn integer_registers_in_medium_loops() -> Result<()> {
     };
     for padding in [1100, 4100] {
         let bytes = body(padding)?;
-        for target in [Target::X64Windows, Target::Aarch64Linux, Target::X64Linux] {
+        for target in [Target::X64Windows, Target::Aarch64Linux, Target::Aarch64Macos, Target::X64Linux] {
             let expected = target == Target::X64Windows && padding == 1100;
             assert_eq!(writes_accumulator(&bytes, target, 9)?, expected);
         }
@@ -1171,7 +1171,7 @@ fn complete_core_lowering() -> Result<()> {
     }
     // 256 vector operations, 9 atomic groups of seven widths, and this module.
     assert_eq!(covered.len() + 256 + 63, 527);
-    for target in [Target::Aarch64Linux, Target::X64Linux, Target::X64Windows] {
+    for target in [Target::Aarch64Linux, Target::Aarch64Macos, Target::X64Linux, Target::X64Windows] {
         for (debug, metered) in [(false, false), (true, false), (false, true), (true, true)] {
             let mut e = Engine::new(Config {
                 target,
@@ -1297,7 +1297,7 @@ fn the_canary_finds_a_register_that_was_written() -> Result<()> {
         i.call::<_, u32>("f", (8u32, 5u32, 1.5f64, 4.0f64))
     };
     assert_eq!(run(0, true)?, 8 * 5 + 6 + 16);
-    let rules = if Target::host() == Target::Aarch64Linux { 1..=4 } else { 1..=3 };
+    let rules = if Target::host().is_aarch64() { 1..=4 } else { 1..=3 };
     for rule in rules {
         let found = match run(rule, true) {
             Err(e) => format!("{e:#}"),

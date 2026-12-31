@@ -4,9 +4,12 @@
 use ash::vk;
 use wgpu::hal;
 
+#[cfg(target_os = "macos")]
+pub const LOADER: &str = "/opt/homebrew/opt/vulkan-loader/lib/libvulkan.dylib";
+
 #[cfg(windows)]
 const HANDLE: vk::ExternalMemoryHandleTypeFlags = vk::ExternalMemoryHandleTypeFlags::OPAQUE_WIN32;
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 const HANDLE: vk::ExternalMemoryHandleTypeFlags = vk::ExternalMemoryHandleTypeFlags::OPAQUE_FD;
 
 /// The state a picture is handed over in: to be sampled.
@@ -40,8 +43,13 @@ fn picture_budget() {
 pub const SLOTS: usize = 4;
 #[cfg(windows)]
 pub type Owned = std::os::windows::io::OwnedHandle;
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 pub type Owned = std::os::fd::OwnedFd;
+
+#[cfg(target_os = "macos")]
+mod macos;
+#[cfg(target_os = "macos")]
+pub use macos::{Owned, surface_image};
 
 pub struct Grant {
     pub generation: u64,
@@ -53,8 +61,13 @@ pub struct Grant {
 pub type Allocate = Box<dyn FnMut(u32, u32, bool) -> Result<Grant, String> + Send>;
 
 /// How both processes make a shared picture's image.
+#[cfg(not(target_os = "macos"))]
 pub fn image_info<'a>(width: u32, height: u32, mutable: bool, external: &'a mut vk::ExternalMemoryImageCreateInfo<'a>) -> vk::ImageCreateInfo<'a> {
     *external = external.handle_types(HANDLE);
+    image_description(width, height, mutable).push_next(external)
+}
+
+fn image_description<'a>(width: u32, height: u32, mutable: bool) -> vk::ImageCreateInfo<'a> {
     vk::ImageCreateInfo::default()
         .flags(if mutable { vk::ImageCreateFlags::MUTABLE_FORMAT } else { vk::ImageCreateFlags::empty() })
         .image_type(vk::ImageType::TYPE_2D)
@@ -67,7 +80,6 @@ pub fn image_info<'a>(width: u32, height: u32, mutable: bool, external: &'a mut 
         .usage(vk::ImageUsageFlags::TRANSFER_SRC | vk::ImageUsageFlags::TRANSFER_DST | vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::COLOR_ATTACHMENT)
         .sharing_mode(vk::SharingMode::EXCLUSIVE)
         .initial_layout(vk::ImageLayout::UNDEFINED)
-        .push_next(external)
 }
 
 /// The physical GPU a device is on: the other process must be on it too.
@@ -81,8 +93,10 @@ pub(crate) fn device_uuid(device: &wgpu::Device) -> Option<([u8; 16], [u8; 16])>
     unsafe { instance.get_physical_device_properties2(hal_device.raw_physical_device(), &mut props) };
     #[cfg(windows)]
     let extension = ash::khr::external_memory_win32::NAME;
-    #[cfg(unix)]
+    #[cfg(target_os = "linux")]
     let extension = ash::khr::external_memory_fd::NAME;
+    #[cfg(target_os = "macos")]
+    let extension = ash::ext::metal_objects::NAME;
     hal_device.enabled_device_extensions().contains(&extension).then_some((id.device_uuid, id.driver_uuid))
 }
 
@@ -90,6 +104,7 @@ pub(crate) fn device_uuid(device: &wgpu::Device) -> Option<([u8; 16], [u8; 16])>
 ///
 /// # Safety
 /// The instance must support Vulkan 1.3 and own this live physical device.
+#[cfg(not(target_os = "macos"))]
 pub unsafe fn supported(instance: &ash::Instance, physical: vk::PhysicalDevice, width: u32, height: u32, mutable: bool) -> bool {
     let mut external = vk::ExternalMemoryImageCreateInfo::default();
     let info = image_info(width, height, mutable, &mut external);
@@ -107,11 +122,29 @@ pub unsafe fn supported(instance: &ash::Instance, physical: vk::PhysicalDevice, 
         .contains(vk::ExternalMemoryFeatureFlags::IMPORTABLE | vk::ExternalMemoryFeatureFlags::EXPORTABLE)
 }
 
+/// # Safety
+/// The instance must own this physical device and support Vulkan 1.3.
+#[cfg(target_os = "macos")]
+pub unsafe fn supported(instance: &ash::Instance, physical: vk::PhysicalDevice, width: u32, height: u32, mutable: bool) -> bool {
+    let info = image_description(width, height, mutable);
+    let props = unsafe { instance.get_physical_device_image_format_properties(
+        physical, info.format, info.image_type, info.tiling, info.usage, info.flags) };
+    props.is_ok_and(|p| width <= p.max_extent.width && height <= p.max_extent.height)
+}
+
 /// The sender finishes its submission before sending a picture or releasing a slot.
 ///
 /// # Safety
 /// The image must be live on this device, and cmd must be recording outside a pass.
 pub unsafe fn ownership(dev: &ash::Device, cmd: vk::CommandBuffer, image: vk::Image, family: u32, acquire: bool) {
+    // MoltenVK wraps the same IOSurface in two local images. No Vulkan
+    // external memory changes queue family. Retain the access barriers
+    // and the completion-before-handoff protocol on both devices.
+    #[cfg(target_os = "macos")]
+    let (src, dst) = (vk::QUEUE_FAMILY_IGNORED, vk::QUEUE_FAMILY_IGNORED);
+    #[cfg(target_os = "macos")]
+    let _ = family;
+    #[cfg(not(target_os = "macos"))]
     let (src, dst) = if acquire { (vk::QUEUE_FAMILY_EXTERNAL, family) } else { (family, vk::QUEUE_FAMILY_EXTERNAL) };
     let access = vk::AccessFlags::MEMORY_READ | vk::AccessFlags::MEMORY_WRITE;
     let barrier = vk::ImageMemoryBarrier::default()
@@ -153,36 +186,51 @@ pub(crate) fn import(device: &wgpu::Device, queue: &wgpu::Queue, (width, height)
     if !unsafe { supported(hal_device.shared_instance().raw_instance(), hal_device.raw_physical_device(), width, height, mutable) } {
         return Err("incompatible external image".into());
     }
-    let mut external = vk::ExternalMemoryImageCreateInfo::default();
-    let image = unsafe { dev.create_image(&image_info(width, height, mutable, &mut external), None) }.map_err(|e| e.to_string())?;
-    let needs = unsafe { dev.get_image_memory_requirements(image) };
-    if needs.size != bytes || index >= 32 || needs.memory_type_bits & (1 << index) == 0 {
-        unsafe { dev.destroy_image(image, None) };
-        return Err("incompatible shared allocation".into());
-    }
-    let mut dedicated = vk::MemoryDedicatedAllocateInfo::default().image(image);
-    #[cfg(windows)]
-    let mut from = vk::ImportMemoryWin32HandleInfoKHR::default().handle_type(HANDLE)
-        .handle(std::os::windows::io::AsRawHandle::as_raw_handle(&handle) as _);
-    #[cfg(unix)]
-    let mut from = vk::ImportMemoryFdInfoKHR::default().handle_type(HANDLE).fd(std::os::fd::AsRawFd::as_raw_fd(&handle));
-    let alloc = vk::MemoryAllocateInfo::default().allocation_size(bytes).memory_type_index(index)
-        .push_next(&mut dedicated).push_next(&mut from);
-    // SAFETY: the broker exported dedicated memory for this exact image.
-    let memory = match unsafe { dev.allocate_memory(&alloc, None) } {
-        Ok(memory) => memory,
-        Err(e) => {
+    #[cfg(target_os = "macos")]
+    let image = {
+        if index != 0 { return Err("invalid IOSurface memory type".into()); }
+        // SAFETY: the parent passed a dedicated IOSurface to this worker.
+        let (image, actual) = unsafe { surface_image(&dev, width, height, mutable, &handle, bytes) }?;
+        if actual != bytes {
             unsafe { dev.destroy_image(image, None) };
+            return Err("inconsistent IOSurface size".into());
+        }
+        image
+    };
+    #[cfg(not(target_os = "macos"))]
+    let (image, memory) = {
+        let mut external = vk::ExternalMemoryImageCreateInfo::default();
+        let image = unsafe { dev.create_image(&image_info(width, height, mutable, &mut external), None) }.map_err(|e| e.to_string())?;
+        let needs = unsafe { dev.get_image_memory_requirements(image) };
+        if needs.size != bytes || index >= 32 || needs.memory_type_bits & (1 << index) == 0 {
+            unsafe { dev.destroy_image(image, None) };
+            return Err("incompatible shared allocation".into());
+        }
+        let mut dedicated = vk::MemoryDedicatedAllocateInfo::default().image(image);
+        #[cfg(windows)]
+        let mut from = vk::ImportMemoryWin32HandleInfoKHR::default().handle_type(HANDLE)
+            .handle(std::os::windows::io::AsRawHandle::as_raw_handle(&handle) as _);
+        #[cfg(target_os = "linux")]
+        let mut from = vk::ImportMemoryFdInfoKHR::default().handle_type(HANDLE).fd(std::os::fd::AsRawFd::as_raw_fd(&handle));
+        let alloc = vk::MemoryAllocateInfo::default().allocation_size(bytes).memory_type_index(index)
+            .push_next(&mut dedicated).push_next(&mut from);
+        // SAFETY: the broker exported dedicated memory for this exact image.
+        let memory = match unsafe { dev.allocate_memory(&alloc, None) } {
+            Ok(memory) => memory,
+            Err(e) => {
+                unsafe { dev.destroy_image(image, None) };
+                return Err(e.to_string());
+            }
+        };
+        // Only a successful POSIX import consumes the handle.
+        #[cfg(target_os = "linux")]
+        let _ = std::os::fd::IntoRawFd::into_raw_fd(handle);
+        if let Err(e) = unsafe { dev.bind_image_memory(image, memory, 0) } {
+            unsafe { dev.destroy_image(image, None); dev.free_memory(memory, None); }
             return Err(e.to_string());
         }
+        (image, memory)
     };
-    // Only a successful POSIX import consumes the handle.
-    #[cfg(unix)]
-    let _ = std::os::fd::IntoRawFd::into_raw_fd(handle);
-    if let Err(e) = unsafe { dev.bind_image_memory(image, memory, 0) } {
-        unsafe { dev.destroy_image(image, None); dev.free_memory(memory, None); }
-        return Err(e.to_string());
-    }
     let size = wgpu::Extent3d { width, height, depth_or_array_layers: 1 };
     let uses = wgpu::TextureUses::COPY_SRC | wgpu::TextureUses::COPY_DST | wgpu::TextureUses::RESOURCE | wgpu::TextureUses::COLOR_TARGET;
     let hal_desc = hal::TextureDescriptor {
@@ -204,6 +252,7 @@ pub(crate) fn import(device: &wgpu::Device, queue: &wgpu::Queue, (width, height)
         // SAFETY: wgpu calls this once, when nothing uses the image.
         unsafe {
             owner.destroy_image(image, None);
+            #[cfg(not(target_os = "macos"))]
             owner.free_memory(memory, None);
         }
     });

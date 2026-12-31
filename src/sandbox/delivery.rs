@@ -42,7 +42,7 @@ pub unsafe fn receive(grant: &Grant) -> io::Result<[Owned; SLOTS]> {
     Ok(grant.handles.map(|h| unsafe { Owned::from_raw_handle(h as _) }))
 }
 
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 mod unix {
     use super::*;
     use libc::*;
@@ -131,5 +131,5 @@ mod unix {
         }
     }
 }
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 pub use unix::*;

@@ -393,6 +393,14 @@ fn protection(address: usize) -> (bool, bool, bool) {
         other => panic!("protection {other:#x}"),
     }
 }
+#[cfg(target_os = "macos")]
+fn protection(address: usize) -> (bool, bool, bool) {
+    unsafe extern "C" { fn zap_protection(address: usize) -> i32; }
+    // SAFETY: query the current task's page permissions without dereferencing.
+    let flags = unsafe { zap_protection(address) };
+    (flags & 1 != 0, flags & 2 != 0, flags & 4 != 0)
+}
+
 #[cfg(target_os = "linux")]
 fn protection(address: usize) -> (bool, bool, bool) {
     for line in std::fs::read_to_string("/proc/self/maps").unwrap().lines() {

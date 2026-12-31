@@ -1,16 +1,31 @@
 use crate::reservation::Reservation;
-use std::{
-    fs::File,
-    io::{self, Write},
-    os::fd::{AsRawFd, FromRawFd},
-};
+use std::{fs::File, io, os::fd::AsRawFd};
 
-pub(super) struct Section(File);
+pub(super) enum Section {
+    File(File),
+    #[cfg(target_os = "macos")]
+    Anonymous(Reservation),
+}
 impl Section {
     pub fn file(f: &File) -> io::Result<Self> {
-        Ok(Self(f.try_clone()?))
+        Ok(Self::File(f.try_clone()?))
     }
+    #[cfg(target_os = "macos")]
     pub fn copy(bytes: &[u8], size: usize) -> io::Result<Self> {
+        // Darwin has no memfd. Build the immutable tail or in-memory ROM
+        // before any guest can see it, without opening a temporary file.
+        let mut region = Reservation::reserve(size, false).map_err(io::Error::other)?;
+        assert!(bytes.len() <= size);
+        unsafe {
+            region.commit(0, size)?;
+            std::ptr::copy_nonoverlapping(bytes.as_ptr(), region.as_ptr(), bytes.len());
+        }
+        region.seal(size, false).map_err(io::Error::other)?;
+        Ok(Self::Anonymous(region))
+    }
+    #[cfg(target_os = "linux")]
+    pub fn copy(bytes: &[u8], size: usize) -> io::Result<Self> {
+        use std::{io::Write, os::fd::FromRawFd};
         // The private fd never leaves Zap. All views are PROT_READ.
         let fd = unsafe { libc::memfd_create(c"zap-rom".as_ptr(), libc::MFD_CLOEXEC) };
         if fd < 0 {
@@ -19,7 +34,7 @@ impl Section {
         let mut f = unsafe { File::from_raw_fd(fd) };
         f.set_len(size as u64)?;
         f.write_all(bytes)?;
-        Ok(Self(f))
+        Ok(Self::File(f))
     }
 }
 
@@ -71,7 +86,23 @@ impl Arena {
         file: &Section,
         offset: usize,
     ) -> io::Result<()> {
-        self.replace(at, n, file.0.as_raw_fd(), offset)
+        match file {
+            Section::File(f) => self.replace(at, n, f.as_raw_fd(), offset),
+            #[cfg(target_os = "macos")]
+            Section::Anonymous(src) => {
+                unsafe extern "C" {
+                    fn zap_remap(dst: *mut u8, src: *const u8, bytes: usize) -> i32;
+                }
+                assert!(n > 0 && at <= self.0.reserve && n <= self.0.reserve - at);
+                assert!(offset <= src.reserve && n <= src.reserve - offset);
+                // SAFETY: both ranges are page aligned and inside live reservations.
+                let err = unsafe { zap_remap(self.base().add(at), src.as_ptr().add(offset), n) };
+                if err != 0 {
+                    return Err(io::Error::other(format!("remapping ROM: Mach error {err}")));
+                }
+                Ok(())
+            }
+        }
     }
     pub(super) fn unmap(&mut self, at: usize, n: usize) -> io::Result<()> {
         self.replace(at, n, -1, 0)
