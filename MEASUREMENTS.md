@@ -45,7 +45,7 @@ The Pi player saved **3.83 MiB of code**. The unwind tables (`.eh_frame` and `.e
 
 For a fixed 120 pictures of Wasm Stress, both packed players produced the same first image. The median elapsed time went from 1,397 to 1,387 ms, startup from 159 to 158 ms and frame p95 from 10.92 to 10.70 ms.
 
-For fullscreen playback, both packed players drew at 1280 ? 720 on a 1920 ? 1080 display. We used `--seconds 12 --fullscreen --display-refresh` with the same warmup and alternating order as above. The player excludes the first two seconds after the first picture from display timing. Pairs show medians with the previous V8 first. Underruns are totals across all five measured runs.
+For fullscreen playback, both packed players drew at 1280 x 720 on a 1920 x 1080 display. We used `--seconds 12 --fullscreen --display-refresh` with the same warmup and alternating order as above. The player excludes the first two seconds after the first picture from display timing. Pairs show medians with the previous V8 first. Underruns are totals across all five measured runs.
 
 | Game | Previous FPS | New FPS | Picture interval p50 ms | Picture interval p95 ms | Audio underruns |
 | --- | ---: | ---: | ---: | ---: | ---: |
@@ -56,16 +56,31 @@ The Pi reported no throttling (`vcgencmd get_throttled` returned `0x0`). Both pl
 
 ### Pi 5 instruction-cache counters
 
-We repeated the fullscreen comparison using the unpacked players to exclude UPX startup. The Pi's Cortex-A76 counters covered user-space execution in the player and its descendants from launch to exit, including V8, generated code, rendering, and startup. A title card identified each game and build before the measured process started. There was one warmup and five measured runs per game and build, alternating order. All four events ran for the full counting interval. The maximum temperature sampled after a run was 76.0 ?C, with no throttling reported.
+We repeated the fullscreen comparison using the unpacked players to exclude UPX startup. The Pi's Cortex-A76 counters covered user-space execution in the player and its descendants from launch to exit, including V8, generated code, rendering, and startup. A title card identified each game and build before the measured process started. There was one warmup and five measured runs per game and build, alternating order. All four events ran for the full counting interval. The maximum temperature sampled after a run was 76.0 degrees Celsius, with no throttling reported.
 
 Each entry is a median of per-run values, with the previous V8 first. We read `l1i_cache_refill`, `l1i_cache`, `inst_retired` and `cpu_cycles` via Linux `perf_event_open` using the event numbers in `/sys/bus/event_source/devices/armv8_cortex_a76/events`. Refills per picture use `pictures_submitted` to include the two seconds of play excluded from FPS. All rates cover the whole process tree.
 
 | Game | L1 instruction refills per picture | Change | Refills per 1,000 instructions | Refills / cache accesses | FPS |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| Wasm | 100,291 / 94,626 | ?5.65% | 6.01 / 5.73 | 1.83% / 1.77% | 55.20 / 54.70 |
-| JavaScript | 558,374 / 536,282 | ?3.96% | 8.70 / 8.39 | 2.97% / 2.89% | 51.94 / 51.62 |
+| Wasm | 100,291 / 94,626 | -5.65% | 6.01 / 5.73 | 1.83% / 1.77% | 55.20 / 54.70 |
+| JavaScript | 558,374 / 536,282 | -3.96% | 8.70 / 8.39 | 2.97% / 2.89% | 51.94 / 51.62 |
 
 Both games had fewer median refills per picture with the smaller player. The fullscreen FPS differences were below 1%. The baseline Wasm player had one audio underrun in these measured runs. The other runs had none.
+
+## Native Rapier on Windows
+
+December 31, 2026. The x86-64-v3 Windows player built on `82562ec`
+with Rapier 0.36.1 in both dimensions, the Three.js r188 subset and V8
+158.1.0 measured **68,553,216 bytes** before UPX and **23,286,272 bytes**
+after packing. The Rust player and Rapier used `-Os`. This measurement
+used the previous V8 archive with `-O2` and vectorization.
+
+The [overlap check](tests/js/physics-overlap/main.js) submits 240 steps
+in two worlds with 256 dynamic bodies each. V8 samples the published
+frames in a loop before awaiting either ticket. Both simulations should
+advance while the JS thread is busy. The number of intermediate frames
+a reader observes depends on scheduling. Pack `tests/js/physics-overlap`
+with `zeus-cart pack` or run `python tools/check-js.py`.
 
 ## Three.js r188 on V8
 
@@ -114,7 +129,7 @@ December 31, 2026. We built the players from [`d4c8620`](https://github.com/fech
 | Linux x86-64-v3 | 67,365,984 | 21,777,296 |
 | Pi 5 AArch64 | 63,978,336 | 20,315,384 |
 
-The Windows limit is 69,000,000 bytes before packing. This build has 5,341,504 bytes of headroom.
+These results predate native Rapier. The build now reports unpacked and packed sizes without enforcing the former 69,000,000-byte Windows limit.
 
 ~~~sh
 python tools/build.py --out target/dist

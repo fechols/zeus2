@@ -12,6 +12,8 @@ use wasmparser::{FuncType, ValType, Validator};
 use zeus_cart::Kind;
 mod instrument;
 mod js;
+mod contact;
+pub(crate) use contact::run as contact_worklet;
 
 // PartitionAlloc checks JIT entitlements even when the runtime is linked
 // without the player, for example in the standalone runtime tests.
@@ -362,6 +364,9 @@ struct Host {
 }
 impl Drop for Host {
     fn drop(&mut self) {
+        if self.cpu.game.manifest.kind == Kind::Js || !self.cpu.helper {
+            self.cpu.physics.close_owner(self.cpu.physics_owner);
+        }
         self.cpu
             .budget
             .give(pages(self.reserved) + self.scratch_pages);
@@ -378,6 +383,12 @@ fn dispatch(scope: &mut PinScope, args: v8::FunctionCallbackArguments, mut rv: v
     let id = args.data().uint32_value(scope).unwrap() as usize;
     let b = &sh.program.get().unwrap().imports[id];
     let result = (|| -> Result<u64> {
+        if cpu.helper && cpu.worklet == physics::HOOK {
+            ensure!(
+                b.ns == "zeus" && b.name == "physics_wait",
+                "device access in physics worklet"
+            );
+        }
         let mut words = [0u64; 12];
         ensure!(
             args.length() as usize == b.ty.params().len(),
@@ -449,6 +460,7 @@ fn policy(scope: &mut PinScope, args: v8::FunctionCallbackArguments, mut rv: v8:
                 if op == 4 {
                     h.memory.notify(at, n(2) as u32)
                 } else {
+                    ensure!(h.cpu.worklet != physics::HOOK, "wait in physics worklet");
                     ensure!(h.cpu.game.memory.shared, "wait requires shared memory");
                     h.memory.wait(at, n(2), op == 3, n(3) as i64)
                 }
@@ -531,6 +543,9 @@ impl Instance {
             reserved: module.tables,
             scratch_pages: 0,
         }));
+        if state.borrow().cpu.worklet == physics::HOOK {
+            shared.physics.bind_hook(rank, 0, &limit.handle)?;
+        }
         isolate.set_slot(state.clone());
         if module.code.is_none() {
             js::configure(&mut isolate, &shared, rank, child, &limit.handle)?;

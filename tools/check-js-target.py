@@ -5,7 +5,7 @@ from pathlib import Path
 import subprocess
 import tempfile
 
-CASES = {"gpu": "JS gpu OK", "scene": "JS scene OK", "services": "JS services OK",
+CASES = {"physics": "JS physics OK", "gpu": "JS gpu OK", "scene": "JS scene OK", "services": "JS services OK",
          "audio": "JS audio OK", "reader": "JS reader OK", "turbo": "JS turbo OK 1",
          "graphics": "JS pipeline ready", "media": "JS media OK", "helpers": "Wasm helpers + saves OK"}
 PAIRS = ("automaton", "orrery", "spin", "texture", "pixi", "sprites", "video", "tone", "orbit", "flight", "stress")

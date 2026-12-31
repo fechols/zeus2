@@ -267,7 +267,7 @@ extern "C" fn import_meta(
         }
     }
 }
-fn resolve<'s>(
+pub(super) fn resolve<'s>(
     ctx: Local<'s, v8::Context>,
     spec: Local<'s, v8::String>,
     _: Local<'s, v8::FixedArray>,
@@ -287,6 +287,9 @@ fn resolve<'s>(
         "three/webgpu" => Some("export * from 'three'; export {WebGPURenderer} from 'zeus-internal:three';"),
         "three/addons/loaders/GLTFLoader.js" => Some("export {GLTFLoader} from 'zeus-internal:three';"),
         "zeus-internal:three" if internal => Some(include_str!("js/three-bundle.js")),
+        "zeus:rapier" => Some(include_str!("js/rapier.js")),
+        "zeus:rapier2d" => Some(include_str!("js/rapier2d.js")),
+        "zeus:rapier3d" => Some(include_str!("js/rapier3d.js")),
         "zeus:pixi" => Some(include_str!("js/pixi.js")),
         "zeus:av1" => Some(include_str!("js/av1.js")),
         _ => None,
@@ -340,7 +343,7 @@ fn resolve<'s>(
     scope.throw_exception(err);
     None
 }
-unsafe extern "C" fn deny_compile(_: Local<v8::Context>, _: Local<v8::String>) -> bool {
+pub(super) unsafe extern "C" fn deny_compile(_: Local<v8::Context>, _: Local<v8::String>) -> bool {
     false
 }
 pub(super) fn configure(
@@ -442,6 +445,7 @@ fn spawn(ports: &Ports, entry: String, node: u64) -> Result<u32> {
     let cpu = Cpu {
         helper: true,
         worklet: node,
+        physics_owner: sh.physics.worker_owner()?,
         ..Cpu::new(sh, ports.rank)
     };
     let shared = sh.clone();
@@ -575,6 +579,8 @@ pub(super) fn init<'s>(
     let source = concat!(
         include_str!("js/start.js"),
         include_str!("js/services.js"),
+        include_str!("js/physics-abi.js"),
+        include_str!("js/physics.js"),
         include_str!("js/gpu.js"),
         include_str!("js/sprite.js"),
         include_str!("js/mpi.js"),

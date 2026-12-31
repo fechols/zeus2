@@ -73,7 +73,9 @@ Zeus 2 is a **retro game console for Windows, Linux, Raspberry Pi 5 and Apple si
 
 ## Player sizes
 
-We measured the size-optimized players on December 31, 2026, using the game code at [`82562ec`](https://github.com/fechols/zeus2/commit/82562ec1ca997fc883799df830216bb4881720bd) and the [new distribution build](https://github.com/fechols/zeus2/commit/758d793). Sizes use decimal MB and exclude the SDK and licence files. See [the comparison with the previous V8 builds](MEASUREMENTS.md#optimizing-the-distribution-for-size).
+The [Windows build with native Rapier 2D and 3D](MEASUREMENTS.md#native-rapier-on-windows) measured 23.29 MB packed and 68.55 MB unpacked with the previous V8.
+
+The table compares the size-optimized players before Rapier, using the game code at [`82562ec`](https://github.com/fechols/zeus2/commit/82562ec1ca997fc883799df830216bb4881720bd) and the [new distribution build](https://github.com/fechols/zeus2/commit/758d793). Sizes use decimal MB and exclude the SDK and licence files. See [the comparison with the previous V8 builds](MEASUREMENTS.md#optimizing-the-distribution-for-size).
 
 | Platform | CPU target | Unpacked player | UPX packed |
 | --- | --- | ---: | ---: |
@@ -186,6 +188,12 @@ The launcher hides languages that lack a supported font and falls back to Englis
 
 ## Making a game
 
+[Native Rapier physics](sdk/physics.md) runs on a separate Rust thread.
+C, C++, Rust and JavaScript cartridges can submit batches, run 2D and 3D
+worlds at fixed rates, and read the latest poses without waiting. Try
+[Twin Gravity](sdk/examples/js-physics/game/main.js) to see both dimensions
+running together.
+
 [Build the player and packer](#building) from the same checkout and put `zeus2` and `zeus-cart` on your `PATH`. The [v0.2.1 SDK](https://github.com/fechols/zeus2/releases/tag/v0.2.1) targets the earlier wasm32 player.
 
 To start a [JavaScript game](sdk/js/README.md), run the following commands, then edit `mygame/game/main.js`. The player reloads your changes when you save. You only need the two Zeus tools.
@@ -288,7 +296,7 @@ On first use the build downloads the official UPX archive for the **build host**
 
 Native Pi builds automatically select Cortex-A76. For a Pi 5 cross-build on x64 Linux, prepare the sysroot described in [the cross-build script](tools/build-pi-cross.sh) and run `sh tools/build-pi-cross.sh --out target/dist/pi`.
 
-The pinned nightly rebuilds the Rust standard library with the target CPU and optimization flags. [The build script](tools/build.py) uses one codegen unit, fat LTO, symbol stripping and panic unwinding. It checks direct imports, the embedded outline and the active player dependency tree. It enforces a **69,000,000-byte unpacked limit** on the Windows player.
+The pinned nightly rebuilds the Rust standard library with the target CPU and optimization flags. [The build script](tools/build.py) uses one codegen unit, fat LTO, symbol stripping and panic unwinding. It checks direct imports, the embedded outline and the active player dependency tree. The build reports player sizes before and after UPX packing.
 
 For the checks below, build the player and packer in `target/release` as shown above. Install the [SDK prerequisites](sdk/README.md#what-you-need), FFmpeg and Node.js with npm. Node.js runs the Three.js reference tests. JavaScript cartridges run on the player’s own V8 engine. Use a POSIX shell such as Git Bash on Windows.
 

@@ -24,6 +24,7 @@ The entry is an ES module. It can use top-level `await`. This example declares t
   "modules": ["shared.js"],
   "workers": ["worker.js"],
   "audioWorklets": ["level.js"],
+  "physicsWorklets": ["contact.js"],
   "wasmHelpers": ["filters.wasm", "geometry64.wasm"]
 }
 ```
@@ -71,6 +72,20 @@ The [Pixi-style scene](../examples/pixi/main.js) and [sprites](../examples/sprit
 ### Three.js r188
 
 Import `* as THREE` from `'three/webgpu'` and `{ GLTFLoader }` from `'three/addons/loaders/GLTFLoader.js'`. Use `await renderer.init()` before rendering. [Orrery](../examples/orrery/main.js) builds a scene with primitives. [Automaton](../examples/automaton/main.js) loads a skinned robot, sets shadow flags on the imported meshes and plays an animation. See the [Three.js guide](../three.md) for the 39 supported types, example code and renderer limits.
+
+## Native physics
+
+Import `R` from `"zeus:rapier2d"` or `"zeus:rapier3d"`. Each
+`new R.World(gravity)` owns the scene and its handles. Use `await world.run(120)`
+for independent simulation, `await world.flush()` to submit edits, or
+`await world.step()` to advance a paused scene. The lower-level
+`Zeus.physics.World` accepts all 50 native commands. The solver runs in
+the player. No Wasm helper or npm package is required.
+
+The [physics guide](../physics.md) covers snapshots, event queues and
+the `physicsWorklets` manifest field. The [Twin Gravity example](../examples/js-physics/game/main.js)
+draws both dimensions side by side. Pack `sdk/examples/js-physics/game`
+directly with `zeus-cart pack`.
 
 ## Reading AV1 video
 

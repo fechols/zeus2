@@ -50,3 +50,19 @@ view3d.setAnimationLoop(ms => {
     modelMixer.setTime(ms / 1000);
     view3d.render(world3d, sceneCamera);
 });
+
+import R2 from "zeus:rapier2d";
+import {World as World3, ColliderDesc as Collider3} from "zeus:rapier3d";
+const physics2 = new R2.World({x:0, y:-10});
+const physics3 = new World3({x:0, y:-10, z:0});
+const ball = physics2.createRigidBody(R2.RigidBodyDesc.dynamic().setTranslation(2, 3));
+physics2.createCollider(R2.ColliderDesc.ball(1).setActiveHooks(true), ball);
+const ground = physics3.createShape(Collider3.cuboid(10, 1, 10));
+physics3.createCollider(ground);
+await physics2.step();
+await physics3.run(60);
+const rawPhysics = new Zeus.physics.World(2);
+await rawPhysics.submit([{op: Zeus.physics.op.GRAVITY, p:[0,-10]}], 1);
+rawPhysics.close();
+physics2.free();
+physics3.free();

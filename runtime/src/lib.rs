@@ -3,6 +3,7 @@
 //! It owns no window, device or path: frames, samples and save requests go
 //! to the broker over the pipes it was started with.
 mod compression;
+mod physics;
 mod cores;
 mod input;
 mod jobs;
@@ -82,6 +83,7 @@ pub(crate) struct Shared {
     gpu: Mutex<zeus_gpu::Engine>,
     audio: zeus_audio::Engine,
     video: zeus_video::Engine,
+    physics: physics::Device,
     program: OnceLock<Module>,
     budget: Arc<Budget>,
     cancel: engine::Cancellation,
@@ -96,11 +98,13 @@ pub(crate) struct Cpu {
     /// A successful AudioWorklet creation permits its SDK pthread.
     worklet: u64,
     media_started: bool,
+    physics_owner: usize,
+    physics_scratch: Option<u64>,
     barrier: Option<u64>,
 }
 impl Cpu {
     fn new(shared: &Arc<Shared>, rank: usize) -> Self {
-        Self { shared: shared.clone(), rank, helper: false, worklet: 0, media_started: false, barrier: None }
+        Self { shared: shared.clone(), rank, helper: false, worklet: 0, physics_owner: rank, physics_scratch: None, media_started: false, barrier: None }
     }
 }
 impl std::ops::Deref for Cpu {
@@ -179,6 +183,7 @@ impl Shared {
     }
     fn finish(&self) {
         self.done.store(true, Release);
+        self.physics.stop();
         self.input.close();
         if let Some(t) = &self.team { t.wake() }
     }
@@ -223,7 +228,9 @@ impl Shared {
                 let ptr = if memory.wide() {Arg::I64(arg)} else {Arg::I32(arg as i32)};
                 let result = Instance::new(cpu).and_then(|mut i|
                     i.call("wasi_thread_start",&[Arg::I32(tid),ptr]).map(|_|()));
-                if let Err(e) = result
+                if worklet == physics::HOOK {
+                    shared.physics.close_hook(rank, 0);
+                } else if let Err(e) = result
                     && !e.is::<Closed>()
                 {
                     shared.fail(format!("cpu {tid}: {e:#}"));
@@ -371,6 +378,7 @@ pub unsafe fn play(
         fetched: Default::default(),
         loading: Default::default(),
         jobs: jobs::Jobs::new(budget.clone())?,
+        physics: physics::Device::new(budget.clone()),
         budget, cancel:Default::default(),
         stream_id: std::sync::atomic::AtomicU32::new(1),
         compression: gpu.compression(),
@@ -426,6 +434,7 @@ pub unsafe fn play(
         let mut frame: Frame = ipc::read(&mut frames, 1 << 20)?;
         frame.width = frame.width.min(shared.max_width);
         if frame.quit {
+            shared.physics.stop();
             shared.jobs.close();
         }
         for &(id, ref result) in &frame.device_results {

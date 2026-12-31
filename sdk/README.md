@@ -171,6 +171,7 @@ The native upload worker processes writes in order. Fulfillment means the write 
 | Header | What |
 |---|---|
 | `<web.h>` | The frame loop, time, language, the log; `fetch` of the cartridge's files; saves (Origin Private File System); Compression Streams; gamepads and rumble; pointer, key, wheel and text events; pointer lock |
+| [`<rapier/rapier2d.h>`, `<rapier/rapier3d.h>`, `<rapier.hpp>`](physics.md) | Native Rapier physics, asynchronous batches, snapshots, controllers, deformables and contact hooks |
 | `<turbo.h>` | Rank identity, frame pacing and local message passing |
 | [`<webgpu_ext.h>`](include/webgpu_ext.h) | Optional `WebPromise` uploads and surface configuration |
 | `<webgpu/webgpu.h>` | WebGPU, as the standard C header has it. Shaders are SPIR-V (`WGPUShaderSourceSPIRV`) |
@@ -405,6 +406,7 @@ Port libraries that expect open files by passing a buffer or using their memory-
 | `modules` | JS only. Static imports, using cartridge-relative paths |
 | `workers` | JS only. Worker entry modules for ordinary cartridges |
 | `audioWorklets` | JS only. Audio processor modules |
+| `physicsWorklets` | JS only. Synchronous [contact hook modules](physics.md#events-and-contact-worklets) |
 | `wasmHelpers` | JS only. Validated wasm32 or wasm64 helpers from this cartridge |
 | `turbo` | Optional boolean, defaults to false. Set to true for private ranks |
 | `buffering` | Optional. Defaults to `"triple"`. Use `"double"` to request lower display latency |
