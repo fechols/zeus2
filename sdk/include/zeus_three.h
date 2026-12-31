@@ -1,4 +1,4 @@
-/* Three.js device for wasm32. Matrices are column-major. Colours are
+/* Three.js device for wasm32 and wasm64. Matrices are column-major. Colours are
  * 0xRRGGBB in sRGB, rotations in radians and animation time in seconds. */
 #ifndef ZEUS_THREE_H
 #define ZEUS_THREE_H

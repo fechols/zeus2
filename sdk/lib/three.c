@@ -3,6 +3,7 @@
 #include <webgpu_ext.h>
 #include "webgpu_calls.h"
 #include "promise.h"
+#include <stddef.h>
 #include <stdio.h>
 #include <math.h>
 #include <stdlib.h>
@@ -11,7 +12,8 @@
 /* See gpu::three::three_call. */
 #define CALL(...) __wgpu_call(0x1010, (const uint64_t[]){__VA_ARGS__}, sizeof((uint64_t[]){__VA_ARGS__}) / 8)
 #define PTR(x) ((uintptr_t)(x))
-_Static_assert(sizeof(ZeusThreeProperties) == 136, "Three.js property ABI");
+_Static_assert(sizeof(ZeusThreeProperties) == 112 + 6 * sizeof(WGPUTexture), "Three.js property ABI");
+_Static_assert(offsetof(ZeusThreeProperties, position) == 16 + 6 * sizeof(WGPUTexture), "Three.js transform ABI");
 ZeusThree zeusThreeCreate(uint32_t kind) { return CALL(1, kind); }
 ZeusThree zeusThreePrimitive(uint32_t k, float a, float b, float c, float d, float e) {
     return CALL(2, k, __wgpu_f32(a), __wgpu_f32(b), __wgpu_f32(c), __wgpu_f32(d), __wgpu_f32(e));

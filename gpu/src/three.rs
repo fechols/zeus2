@@ -90,7 +90,7 @@ struct Node {
     pose: Option<Pose>,
     _memory: Reservation,
 }
-/// Same all-32-bit layout as ZeusThreeProperties. Flags, colours, texture
+/// Internal layout matches the wasm32 ZeusThreeProperties record. Flags, colours, texture
 /// handles, TRS, target and type-specific parameters. Snapshot before use.
 #[repr(C)]
 #[derive(Clone, Copy, Default, bytemuck::Pod, bytemuck::Zeroable)]
@@ -107,6 +107,65 @@ struct Props {
     target: [f32; 3],
     params: [f32; 8],
 }
+// Only the six WGPUTexture fields grow in the wasm64 ABI. Device IDs
+// remain u32. Snapshot the complete batch before checking or applying it.
+const _: () = assert!(size_of::<Props>() == 136);
+impl Props {
+    const WIDE_SIZE: usize = 160;
+    const MAPS: usize = std::mem::offset_of!(Self, maps);
+    const TRS: usize = std::mem::offset_of!(Self, position);
+    const WIDE_TRS: usize = Self::MAPS + 6 * size_of::<u64>();
+
+    fn read(g: &Guest, addr: u64, count: usize) -> R<Vec<Self>> {
+        ensure(count <= MAX_NODES, "excessive Three.js batch")?;
+        let wide = g.0.wide();
+        let stride = if wide {
+            Self::WIDE_SIZE
+        } else {
+            size_of::<Self>()
+        };
+        let snapshot = g.bytes(addr, count * stride)?;
+        snapshot
+            .chunks_exact(stride)
+            .map(|record| {
+                if !wide {
+                    return Ok(bytemuck::pod_read_unaligned(record));
+                }
+                let mut p = Self::default();
+                let bytes = bytemuck::bytes_of_mut(&mut p);
+                bytes[..Self::MAPS].copy_from_slice(&record[..Self::MAPS]);
+                bytes[Self::TRS..].copy_from_slice(&record[Self::WIDE_TRS..]);
+                for (map, raw) in p
+                    .maps
+                    .iter_mut()
+                    .zip(record[Self::MAPS..Self::WIDE_TRS].as_chunks::<8>().0)
+                {
+                    *map = u32::try_from(u64::from_le_bytes(*raw))
+                        .map_err(|_| "invalid wide texture handle")?;
+                }
+                Ok(p)
+            })
+            .collect()
+    }
+
+    fn write(&self, g: &Guest, addr: u64) -> R<()> {
+        let bytes = bytemuck::bytes_of(self);
+        if !g.0.wide() {
+            return g.put(addr, bytes);
+        }
+        let mut record = [0; Self::WIDE_SIZE];
+        record[..Self::MAPS].copy_from_slice(&bytes[..Self::MAPS]);
+        for (raw, map) in record[Self::MAPS..Self::WIDE_TRS]
+            .chunks_exact_mut(8)
+            .zip(self.maps)
+        {
+            raw.copy_from_slice(&u64::from(map).to_le_bytes());
+        }
+        record[Self::WIDE_TRS..].copy_from_slice(&bytes[Self::TRS..]);
+        g.put(addr, &record)
+    }
+}
+
 const VISIBLE: u32 = 1;
 const CAST: u32 = 2;
 
@@ -209,14 +268,8 @@ impl State {
         self.arena.add_child(p, c);
         Ok(())
     }
-    fn update(&mut self, bytes: &[u8]) -> R<()> {
-        let data: Vec<Props> = bytes
-            .as_chunks::<{ size_of::<Props>() }>()
-            .0
-            .iter()
-            .map(|bytes| bytemuck::pod_read_unaligned(bytes))
-            .collect();
-        for p in &data {
+    fn update(&mut self, data: &[Props]) -> R<()> {
+        for p in data {
             self.get(p.id)?;
             ensure(
                 p.flags <= 255
@@ -229,7 +282,7 @@ impl State {
                 "invalid Three.js property",
             )?;
         }
-        for mut p in data {
+        for mut p in data.iter().copied() {
             let n = self.objects.get_mut(&p.id).unwrap();
             let o = &mut self.arena.nodes[n.object];
             o.visible = p.flags & VISIBLE != 0;
@@ -387,14 +440,21 @@ impl Engine {
                 .and_then(|v| u32::try_from(*v).ok())
                 .ok_or("invalid Three.js argument".into())
         };
-        let op = word(0)?;
-        let h = word(1)?;
-        match op {
+        let ptr = |i: usize| -> R<u64> {
+            if g.0.wide() {
+                args.get(i).copied().ok_or_else(|| "missing Three.js pointer".into())
+            } else {
+                word(i).map(u64::from)
+            }
+        };
+        match word(0)? {
             1 => {
+                let h = word(1)?;
                 ensure(h != MESH, "mesh requires geometry")?;
                 Ok(self.three.insert(h, None)?.into())
             }
             2 => {
+                let h = word(1)?;
                 let a = [2, 3, 4, 5, 6].map(|i| word(i).map(f32::from_bits));
                 let [x, y, z, w, v] = a;
                 let args = [x?, y?, z?, w?, v?];
@@ -415,17 +475,17 @@ impl Engine {
                 ensure(
                     (1..=zeus_three::MAX_VERTICES).contains(&count)
                         && indices <= zeus_three::MAX_INDICES
-                        && h != 0
-                        && (indices == 0 || word(3)? != 0),
+                        && ptr(1)? != 0
+                        && (indices == 0 || ptr(3)? != 0),
                     "invalid or excessive geometry",
                 )?;
                 let _memory = self.three.reserve(count * 160 + indices * 8)?;
                 let mut geo = BufferGeometry::new();
                 for (name, ptr, size) in [
-                    ("position", h, 3),
-                    ("normal", word(5)?, 3),
-                    ("uv", word(6)?, 2),
-                    ("color", word(7)?, 4),
+                    ("position", ptr(1)?, 3),
+                    ("normal", ptr(5)?, 3),
+                    ("uv", ptr(6)?, 2),
+                    ("color", ptr(7)?, 4),
                 ] {
                     if ptr != 0 {
                         let data = g
@@ -440,7 +500,7 @@ impl Engine {
                 }
                 if indices != 0 {
                     geo.set_index(
-                        g.bytes(word(3)?, indices * 4)?
+                        g.bytes(ptr(3)?, indices * 4)?
                             .as_chunks::<4>()
                             .0
                             .iter()
@@ -451,19 +511,22 @@ impl Engine {
                 self.three_upload(Model::single(Geometry::from_buffer(&geo)?), false)
             }
             4 => {
+                let h = word(1)?;
                 let n = self.three.get(h)?;
                 let (kind, asset, mut data) = (n.kind, n.asset.clone(), n.data);
                 let id = self.three.insert(kind, asset)?;
                 data.id = id;
-                self.three.update(bytemuck::bytes_of(&data))?;
+                self.three.update(&[data])?;
                 Ok(id.into())
             }
             5 => {
+                let h = word(1)?;
                 let n = self.three.objects.get_mut(&h).ok_or("bad Three.js reference")?;
                 n.refs = n.refs.checked_add(1).ok_or("too many references")?;
                 Ok(h.into())
             }
             6 => {
+                let h = word(1)?;
                 let n = self.three.objects.get_mut(&h).ok_or("bad Three.js release")?;
                 n.refs = n.refs.checked_sub(1).ok_or("no Three.js reference")?;
                 let freed = self.three.destroy_unowned(h);
@@ -471,10 +534,12 @@ impl Engine {
                 Ok(1)
             }
             7 => {
+                let h = word(1)?;
                 self.three.add(h, word(2)?)?;
                 Ok(1)
             }
             8 => {
+                let h = word(1)?;
                 let child = word(2)?;
                 let c = self.three.get(child)?.object;
                 if self.three.arena.nodes[c].parent == Some(self.three.get(h)?.object) {
@@ -486,15 +551,15 @@ impl Engine {
             }
             9 => {
                 let count = word(2)? as usize;
-                ensure(count <= MAX_NODES, "excessive Three.js batch")?;
-                self.three.update(&g.bytes(h, count * size_of::<Props>())?)?;
+                self.three.update(&Props::read(g, ptr(1)?, count)?)?;
                 Ok(1)
             }
             10 => {
-                g.put(word(2)?, bytemuck::bytes_of(&self.three.get(h)?.data))?;
+                self.three.get(word(1)?)?.data.write(g, ptr(2)?)?;
                 Ok(1)
             }
             11 => {
+                let h = word(1)?;
                 let n = self.three.get(h)?;
                 let o = &self.three.arena.nodes[n.object];
                 let id = match word(2)? {
@@ -504,13 +569,15 @@ impl Engine {
                 Ok(id.map_or(0, |i| self.three.handles[&i].into()))
             }
             12 => {
+                let h = word(1)?;
                 let id = self.three.get(h)?.object;
                 self.three.refresh(id);
                 let m = self.three.arena.nodes[id].matrix_world;
-                g.put(word(2)?, bytemuck::bytes_of(&m.elements))?;
+                g.put(ptr(2)?, bytemuck::bytes_of(&m.elements))?;
                 Ok(1)
             }
             13 => {
+                let h = word(1)?;
                 let n = self.three.objects.get_mut(&h).ok_or("missing animation root")?;
                 n.pose.as_mut().ok_or("no model")?.animate(
                     word(2)?,
@@ -521,29 +588,31 @@ impl Engine {
                 Ok(1)
             }
             14 => {
+                let h = word(1)?;
                 let model = &self.three.get(h)?.asset.as_ref().ok_or("missing model")?.model;
                 let i = word(2)?;
                 if i == NONE {
                     return Ok(model.clips.len() as u64);
                 }
                 let name = &model.clips.get(i as usize).ok_or("bad clip")?.name;
-                let capacity = word(4)? as usize;
+                let capacity = usize::try_from(ptr(4)?).map_err(|_| "invalid name capacity")?;
                 if capacity > 0 {
                     let mut out = name.as_bytes()[..name.len().min(capacity - 1)].to_vec();
                     out.push(0);
-                    g.put(word(3)?, &out)?
+                    g.put(ptr(3)?, &out)?
                 }
                 Ok(name.len() as u64 + 1)
             }
             15 => {
-                self.three_prepare(super::conv::format(h)?)?;
+                self.three_prepare(super::conv::format(word(1)?)?)?;
                 Ok(1)
             }
-            16 => self.three_encode(h, word(2)?, word(3)?, word(4)?, word(5)?),
+            16 => self.three_encode(word(1)?, word(2)?, word(3)?, word(4)?, word(5)?),
             17 => {
+                let h = word(1)?;
                 let n = self.three.get(h)?;
                 ensure(word(3)? <= 1024, "model node name too long")?;
-                let name = g.bytes(word(2)?, word(3)? as usize)?;
+                let name = g.bytes(ptr(2)?, word(3)? as usize)?;
                 let model = &n.asset.as_ref().ok_or("missing model")?.model;
                 let Some(i) = model.nodes.iter().position(|n| n.name.as_bytes() == name) else {
                     return Ok(0);
@@ -552,18 +621,20 @@ impl Engine {
                 let local = n.pose.as_ref().ok_or("missing pose")?.matrix(i as u32);
                 self.three.refresh(object);
                 let world = self.three.arena.nodes[object].matrix_world.multiply(&local);
-                g.put(word(4)?, bytemuck::bytes_of(&world.elements))?;
+                g.put(ptr(4)?, bytemuck::bytes_of(&world.elements))?;
                 Ok(1)
             }
             18 => {
+                let h = word(1)?;
                 let bounds = self.three.bounds(h)?;
                 g.put(
-                    word(2)?,
+                    ptr(2)?,
                     bytemuck::bytes_of(&[bounds.min.to_array(), bounds.max.to_array()]),
                 )?;
                 Ok(1)
             }
             19 => {
+                let h = word(1)?;
                 let xyz = [word(2)?, word(3)?, word(4)?].map(f32::from_bits);
                 ensure(finite(&xyz), "invalid lookAt target")?;
                 let node = self.three.get(h)?;
@@ -585,7 +656,7 @@ impl Engine {
                 }
                 let values = [q.x, q.y, q.z, q.w];
                 ensure(finite(&values), "invalid lookAt rotation")?;
-                g.put(word(5)?, bytemuck::bytes_of(&values))?;
+                g.put(ptr(5)?, bytemuck::bytes_of(&values))?;
                 let p = &mut self.three.objects.get_mut(&h).unwrap().data;
                 p.quaternion = values;
                 let r = Euler::from_quaternion(q, EulerOrder::XYZ);
@@ -598,7 +669,7 @@ impl Engine {
                 // One refresh per distinct root for a batch of world matrices.
                 let count = word(2)? as usize;
                 ensure(count <= MAX_NODES, "excessive world matrix count")?;
-                let handles = g.bytes(h, 4 * count)?;
+                let handles = g.bytes(ptr(1)?, 4 * count)?;
                 let mut roots = std::collections::HashSet::new();
                 let mut matrices = Vec::with_capacity(count);
                 for bytes in handles.as_chunks::<4>().0 {
@@ -612,7 +683,7 @@ impl Engine {
                     }
                     matrices.push(self.three.arena.nodes[id].matrix_world.elements);
                 }
-                g.put(word(3)?, bytemuck::cast_slice(&matrices))?;
+                g.put(ptr(3)?, bytemuck::cast_slice(&matrices))?;
                 Ok(1)
             }
             _ => Err("unknown Three.js operation".into()),

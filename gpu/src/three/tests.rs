@@ -124,3 +124,57 @@ fn glb_upload_charges_geometry_once_and_refunds_the_last_reference() {
     assert_eq!(e.call(&ram, spec::THREE, &[6, second]), 1);
     assert_eq!(e.vram_held(), base);
 }
+
+#[test]
+fn wide_three_records_and_addresses_round_trip_without_truncation() {
+    // Map only a sparse window above 4 GiB. Any narrowed address fails.
+    struct Wide(Ram);
+    const HIGH: u64 = 1 << 32;
+    impl Memory for Wide {
+        fn wide(&self) -> bool { true }
+        fn read(&self, addr: u64, len: usize) -> Option<Vec<u8>> {
+            self.0.read(addr.checked_sub(HIGH)?, len)
+        }
+        fn write(&self, addr: u64, bytes: &[u8]) -> bool {
+            addr.checked_sub(HIGH).is_some_and(|a| self.0.write(a, bytes))
+        }
+    }
+    let mem = Wide(Ram::new());
+    let Some((mut e, _, _)) = engine(&mem.0) else { return };
+    let mut three = |args: &[u64]| e.call(&mem, spec::THREE, args);
+    let (a, b) = (three(&[1, 2]), three(&[1, 2]));
+    let p = HIGH + BASE;
+    assert_eq!(three(&[10, a, p]), 1);
+    assert_eq!(three(&[10, b, p + 160]), 1);
+    for i in 0..6u64 {
+        assert!(mem.write(p + 16 + i * 8, &(i + 1).to_le_bytes()));
+    }
+    assert!(mem.write(p + 64, &7f32.to_le_bytes()));
+    assert!(mem.write(p + 160 + 68, &9f32.to_le_bytes()));
+    assert!(mem.write(p + 316, &12f32.to_le_bytes()));
+    let original = mem.read(p, 320).unwrap();
+    assert_eq!(three(&[9, p, 2]), 1);
+    assert_eq!(three(&[10, a, p + 320]), 1);
+    assert_eq!(three(&[10, b, p + 480]), 1);
+    assert_eq!(mem.read(p + 320, 320).unwrap(), original);
+
+    assert!(mem.write(p + 640, bytemuck::cast_slice(&[a as u32, b as u32])));
+    assert_eq!(three(&[20, p + 640, 2, p + 648]), 1);
+    assert_eq!(mem.read(p + 648 + 48, 4).unwrap(), 7f32.to_le_bytes());
+    assert_eq!(mem.read(p + 648 + 64 + 52, 4).unwrap(), 9f32.to_le_bytes());
+
+    // A malformed second handle must reject the whole update, including a's edit.
+    assert!(mem.write(p + 64, &22f32.to_le_bytes()));
+    assert!(mem.write(p + 160 + 56, &HIGH.to_le_bytes()));
+    assert_eq!(three(&[9, p, 2]), 0);
+    assert_eq!(three(&[10, a, p + 320]), 1);
+    assert_eq!(mem.read(p + 320, 160).unwrap(), original[..160]);
+    assert_eq!(three(&[10, a + HIGH, p]), 0);
+    assert_eq!(three(&[10, a, HIGH + END - 159]), 0);
+    assert_eq!(three(&[9, HIGH + END - 319, 2]), 0);
+    assert_eq!(three(&[9, p, HIGH + 1]), 0);
+    assert_eq!(three(&[9, u64::MAX, 1]), 0);
+    for id in [a, b] {
+        assert_eq!(three(&[6, id]), 1);
+    }
+}
