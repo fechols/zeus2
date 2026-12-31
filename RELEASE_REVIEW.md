@@ -2,7 +2,7 @@
 
 ## Linux guest widths and memory
 
-Before release, run [CI](.github/workflows/ci.yml) manually on the candidate ref and record the workflow URL, commit and `linux-widths-<sha>` artifact. Check the actual revision in the run. A push or pull request covers both ABIs and the ordinary JavaScript suite. The scheduled and manual jobs also require both high-address Turbo checks and the large JavaScript heap suite to finish. Insufficient runner RAM is a failed qualification. Use a larger runner and repeat it.
+Before release, run [CI](.github/workflows/ci.yml) manually on the candidate ref and record the workflow URL, commit and `linux-widths-<sha>` artifact. Check the actual revision in the run. A push or pull request covers both ABIs, including Rapier, and the ordinary JavaScript suite. The scheduled and manual jobs also require both high-address Turbo checks and the large JavaScript heap suite to finish. Insufficient runner RAM is a failed qualification. Use a larger runner and repeat it.
 
 To reproduce the extra checks on x64 Linux with [both SDK toolchains](sdk/README.md#native-wasm64) and the checks binaries, run the following. Add `--software-gpu` for Mesa software Vulkan.
 
@@ -23,6 +23,8 @@ python3 tools/check-chopper2.py path/to/candidate/zeus2 path/to/v0.2.1/zeus2 pat
 The check pins the published cartridge SHA-256 and checks the digest reported by each player. It exercises Turbo, moving pictures, terrain, audio, simulation, flight modes and input. The previous release saves preferences and the candidate reloads them in an isolated, ordinary player profile. The cartridge and both players stay outside the source tree.
 
 December 31, 2026. The check passed on Windows x64 (RTX 5080, BC7, 15 ranks) and Raspberry Pi 5 (2 GB, V3D, ASTC 4×4, four ranks). The Windows player also passed the game's smoke and rank tests at 1, 2, 3, 4, 8 and 15 ranks. Fullscreen flight ran at 1920×1080 on the Pi. At 12.9 minutes a live sample reported 59.74 FPS, 119.48 Hz controls, 27 input gaps and 32 missed PCM frames. Investigate these losses during sustained play before sign-off. Under WSL with llvmpipe, both players finished 45 fixed steps and both timed out during real-time flight. Real-time verification on a hardware-accelerated Linux x64 desktop remains open.
+
+The [December 31 sustained results](MEASUREMENTS.md#chopper-2-on-the-2-gb-pi-5) cover the V8 branch before the Three.js and Rapier merge. One revised run completed after the startup silence change. Keep release sign-off open until the integrated player passes the shipped cartridge, memory and sustained checks below. Review the remaining queue event near the first picture and investigate any repeated losses during play.
 
 ### Sustained fullscreen comparison on a 2 GB Pi 5
 

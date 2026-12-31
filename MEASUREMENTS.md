@@ -72,6 +72,27 @@ python tools/build.py --platform pi --out target/dist-pi
 
 The first command runs on Windows or Linux. The Linux x64 build used WSL. The second command cross-compiles on Linux with the Pi sysroot. The packed Windows and Linux players produced identical boot screenshots using SDL’s dummy display. The Pi cross-build passed the packaging checks. The Windows player also passed [the shipped Chopper 2 v0.2.2 compatibility check](RELEASE_REVIEW.md#v8-migration-and-shipped-wasm32-cartridges).
 
+## Chopper 2 on the 2 GB Pi 5
+
+December 31, 2026. The [fullscreen comparison](RELEASE_REVIEW.md#sustained-fullscreen-comparison-on-a-2-gb-pi-5) used the original Chopper 2 v0.2.2 cartridge (SHA-256 `6ff3ab693c05396249c8eb093ed618cfe10acb0e1692864dc254336c1a6ae1d7`). Four ranks ran on Debian 13, kernel 6.18.65+rpt-rpi-2712, Wayland, V3D 7.1 and Mesa 26.2.8 at 1920×1080 and 59.96 Hz with triple buffering. The governor was `ondemand`. Each 900-second run used a fresh profile. The V8 build was `ef68561`, before the audio fix and the Three.js and Rapier merge.
+
+| Run | First picture, ms | Presented FPS | p95 / p99 interval, ms | Host input misses | Game input gaps | Missed PCM frames | Empty game queues |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 1 · v0.2.1 | 4,095 | 59.28 | 19.34 / 22.36 | 163 | 160 | 576 | 1 |
+| 2 · V8 | 5,888 | 59.81 | 17.06 / 20.16 | 36 | 10 | 0 | 5 |
+| 3 · v0.2.1 | 4,162 | 59.79 | 18.91 / 21.27 | 102 | 99 | 256 | 2 |
+| 4 · V8 | 5,949 | 59.79 | 17.50 / 20.28 | 42 | 4 | 0 | 14 |
+
+Frame statistics start two seconds after the first picture. Host input and queue counters cover the entire run. Game counters use differences over 177 complete 600-sample windows after two warm-up windows per run. A missed PCM frame comes from the game's own ring buffer. An empty queue means SDL had no game data queued at a refill. The boot chime uses a separate queue.
+
+Across both runs per player, controls averaged 119.86 Hz on v0.2.1 and 119.99 Hz on V8. World updates averaged 59.93 and 60.00 Hz. Presentation averaged 59.54 and 59.80 FPS. V8 took about 1.8 seconds longer to show the first picture. Nine of V8's 14 game input gaps occurred after minute ten, including seven in one window. The 180-second smoke test cannot establish sustained performance.
+
+During the first baseline run, 87 input gaps and 448 missed PCM frames fell in windows 5–9 as worker swap grew from zero to about 150 MiB. Losses recurred in the second baseline run with only 19 MiB peak worker swap. Both V8 workers stayed out of swap. Peak worker RSS ranged from 887 to 953 MiB for v0.2.1 and 967 to 972 MiB for V8. No throttling flags were sampled. The timing suggests memory pressure contributed to the first burst. It does not explain every loss.
+
+Two separate 60-second diagnostic starts logged six and five empty refills. All occurred before the first detectable game signal at 4.16 and 4.21 seconds. The game sent silence during loading. In `d94886c` the player waits to prime the game queue until a full batch contains at least one nonzero sample. It keeps the whole batch and all subsequent silence. Reports distinguish initial silent frames, first game audio and the first later underrun.
+
+One full 15-minute run of `d94886c` averaged 59.88 FPS, with one game input gap, zero missed PCM frames and 20 host input misses. It skipped 190,080 leading silent frames. Game audio started 4,154 ms after readiness and the queue ran dry once at 4,491 ms, just before the first picture. Interrupted runs are excluded. This single run does not establish audio parity. The integrated player still needs the [Pi checks](RELEASE_REVIEW.md#sustained-fullscreen-comparison-on-a-2-gb-pi-5), including a listening check.
+
 ## Turbo memory
 
 The packed Windows player at `e2b8e55` ran these headless checks with two Turbo ranks. All ranks share [one cartridge budget](sdk/README.md#turbo-cartridges) of 80% of physical RAM. Each rank has its own address space. The wasm64 ceiling is 16 GiB per linear memory. That build used a 256 MiB V8 heap limit per JavaScript rank. The [current limit](sdk/js/README.md#memory) is 1 GiB. Binary buffers have separate backing storage and still consume memory.

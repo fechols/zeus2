@@ -108,7 +108,6 @@ jobs:
             python3 tools/check-audio.py
             python3 sdk/js/examples.py
             python3 tools/check-js-examples.py --software-gpu
-            python3 tools/check-physics.py --widths 32 --software-gpu
           fi
       - name: Test both guest widths, Turbo and JavaScript
         if: runner.os == 'Linux'
@@ -125,6 +124,7 @@ jobs:
             js+=(--large-heap)
           fi
           python3 -u tools/check-widths.py --widths 32 64 --software-gpu "${wasm[@]}" 2>&1 | tee target/qualification/widths.log
+          python3 -u tools/check-physics.py --widths 32 64 --software-gpu 2>&1 | tee target/qualification/physics.log
           python3 -u tools/check-js.py --software-gpu "${js[@]}" 2>&1 | tee target/qualification/js.log
       - name: Save qualification logs
         if: runner.os == 'Linux' && (failure() || github.event_name == 'schedule' || github.event_name == 'workflow_dispatch')

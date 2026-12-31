@@ -317,7 +317,7 @@ python tools/check-three.py
 python tools/check-three-js.py
 ```
 
-The [Linux CI job](.github/workflows/ci.yml) checks the generated Rust bindings, pthreads, Turbo and Three.js property transfers at both guest widths on every push and pull request. To reproduce it on Linux or WSL, install the [wasm64 toolchain](sdk/README.md#native-wasm64) and run `python3 tools/check-widths.py --widths 32 64`.
+The [Linux CI job](.github/workflows/ci.yml) checks the generated Rust bindings, pthreads, Turbo, Rapier and Three.js property transfers at both guest widths on every push and pull request. To reproduce it on Linux or WSL, install the [wasm64 toolchain](sdk/README.md#native-wasm64) and run `python3 tools/check-widths.py --widths 32 64`.
 
 Nightly and manual CI runs also exercise large memories. On a host with sufficient RAM, add `--high` to the width check to address more than 4 GiB per rank in native wasm64 and JavaScript Turbo games. Add `--large-heap` to `python3 tools/check-js.py` to hold 640 MiB of ordinary arrays in a single game and then in each of two ranks.
 
