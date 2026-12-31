@@ -2,10 +2,11 @@
 
 ## Native Rapier on Windows
 
-December 31, 2026. The x86-64-v3 Windows player built on `82562ec`
+December 31, 2026. The integrated x86-64-v3 Windows player at `49dce43`
 with Rapier 0.36.1 in both dimensions, the Three.js r188 subset and V8
-158.1.0 measured **68,553,216 bytes** before UPX and **23,286,272 bytes**
-after packing. Run `python tools/build.py --out target/dist` to reproduce
+158.1.0 measured **68,555,264 bytes** before UPX and **23,287,808 bytes**
+after packing. The earlier Rapier build based on `82562ec` measured
+68,553,216 and 23,286,272 bytes respectively. Run `python tools/build.py --out target/dist` to reproduce
 the size check and exact unpacking verification. The Rust player and
 Rapier use `-Os`. The separate V8 archive uses `-O2` with vectorization.
 

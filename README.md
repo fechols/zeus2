@@ -74,7 +74,7 @@ Zeus 2 is a **retro game console for Windows, Linux, Raspberry Pi 5 and Apple si
 ## Player sizes
 
 With native Rapier 2D and 3D, the [Windows build](MEASUREMENTS.md#native-rapier-on-windows)
-measured **23.29 MB packed** and 68.55 MB unpacked. The table below
+measured **23.29 MB packed** and 68.56 MB unpacked. The table below
 records earlier builds before Rapier.
 
 We measured the standalone V8 players built from `d94886c` on December 31, 2026. Sizes use decimal MB and exclude the SDK and licence files. See [exact byte counts and build settings](MEASUREMENTS.md#v8-player-sizes).

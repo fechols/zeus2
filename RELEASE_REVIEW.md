@@ -1,5 +1,13 @@
 # Zeus 2 release review
 
+## V8 integration status
+
+December 31, 2026. The desktop checks cover the integrated source at `49dce43`, including Three.js and Rapier. The CI updates through `367fd73` were exercised locally. Hosted CI and release sign-off remain open.
+
+- Windows x64 and Linux x64 under WSL each passed 222 workspace tests with three ignored. The [packed Windows player](MEASUREMENTS.md#native-rapier-on-windows) passed the unmodified Chopper 2 v0.2.2 flight, controls and v0.2.1 save upgrade on an RTX 5080 with 15 ranks.
+- Linux software Vulkan passed the dual-width C, C++ and Rust checks, the Rapier matrix, both high-address Turbo cases and the JavaScript suite including large heaps. Both Rust binding files matched regeneration. Chromium and Windows V8 agreed on 39 Three.js types and the editable glTF scene. Native render comparisons and the regular and Turbo audio checks passed on Windows.
+- The [Pi measurements](MEASUREMENTS.md#chopper-2-on-the-2-gb-pi-5) predate integration. The three-minute pair was interrupted before completion. Run the current packed Pi player through the short compatibility and memory checks and the sustained comparison below. Verify picture and sound on the device. Hardware Linux x64 and the wider release checks are still required.
+
 ## Linux guest widths and memory
 
 Before release, run [CI](.github/workflows/ci.yml) manually on the candidate ref and record the workflow URL, commit and `linux-widths-<sha>` artifact. Check the actual revision in the run. A push or pull request covers both ABIs, including Rapier, and the ordinary JavaScript suite. The scheduled and manual jobs also require both high-address Turbo checks and the large JavaScript heap suite to finish. Insufficient runner RAM is a failed qualification. Use a larger runner and repeat it.
