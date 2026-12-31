@@ -1,5 +1,42 @@
 # Zeus 2 release measurements
 
+## Three.js r188 on V8
+
+December 31, 2026. These measurements used the 3D worktree based on `e2b8e55`, before the 1 GiB JavaScript heap change in `d4c8620`. The combined player includes the [39-type Three.js subset](sdk/three.json), native glTF loading, the WASM bindings and the SPIR-V renderer. Release builds used `-Os`. The size check used the project's UPX 5.3.1 settings and verified exact unpacking on all three binaries.
+
+| Player | Before UPX (bytes) | Packed (bytes) |
+| --- | ---: | ---: |
+| Windows x64 | 63,932,416 | 21,674,496 |
+| Linux x64 | 67,628,128 | 21,852,888 |
+| Raspberry Pi 5 arm64 | 64,174,944 | 20,389,216 |
+
+The [shared scene](tests/three/shared.js) ran in Chromium with the official r188 package and in the Windows, Linux and Pi players. All 13 groups of samples agreed, including scene traversal, constructor results, imported skinning, material edits and animation matrices. The Windows test also compared JavaScript and C++ at 24 pixel locations on a common adapter. The final C++ Automaton frame at step 68 matched for wasm32 and wasm64.
+
+### JavaScript model loading
+
+[Automaton](sdk/examples/automaton/main.js) ran headless for 100 fixed steps on unpacked players. Each row gives the first load followed by medians of five additional runs on Windows and WSL, or two on the Pi. Load time spans `await loader.loadAsync(...)`, including decoding and building the JavaScript objects. JavaScript uploads geometry and images on first draw. Startup is the player's reported `startup_ms`. Peak is the highest sampled worker working set on Windows or resident high water mark on Linux. The frame columns give the median of each run's p50 and p95.
+
+| Target | Asset | First load (ms) | Warm load (ms) | Startup (ms) | Peak (KiB) | Frame p50 / p95 (us) |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| Windows, RTX 5080 | GLB | 5.92 | 7.19 | 747 | 211,604 | 2,005 / 2,868 |
+| Windows, RTX 5080 | glTF + BIN | 6.71 | 8.53 | 749 | 212,480 | 2,032 / 2,900 |
+| Windows, RTX 5080 | Textured GLB | 56.30 | 56.91 | 889 | 226,468 | 2,169 / 2,838 |
+| Linux, WSL llvmpipe | GLB | 64.64 | 63.21 | 1,568 | 164,624 | 12,081 / 18,141 |
+| Linux, WSL llvmpipe | glTF + BIN | 59.96 | 56.85 | 1,518 | 166,432 | 11,295 / 16,735 |
+| Linux, WSL llvmpipe | Textured GLB | 96.70 | 109.77 | 1,637 | 191,192 | 12,186 / 20,182 |
+| Pi 5, V3D | GLB | 11.00 | 12.14 | 552 | 100,576 | 4,916 / 7,261 |
+| Pi 5, V3D | glTF + BIN | 11.09 | 10.80 | 531.5 | 100,616 | 4,615.5 / 7,731.5 |
+| Pi 5, V3D | Textured GLB | 75.50 | 73.46 | 601 | 118,064 | 4,570 / 7,649.5 |
+
+The GLB and split scenes produced identical final images on each device. The three instrumented cartridges were 4,902, 4,785 and 34,836 bytes respectively. The [textured variant](tests/three/fixtures.py) adds a synthetic 1024 by 1024 PNG. The desktop also ran builds during this round. WSL used software Vulkan. The 2 GB Pi ran another game concurrently, with the benchmark in a separate 216 MiB scope at CPU weight 20. Use an idle machine and hardware Vulkan for release comparisons.
+
+```sh
+python3 tools/benchmark-three.py --js --build target/bench-three-js
+python3 tools/benchmark-three.py --prebuilt target/bench-three-js --player target/release/zeus2
+```
+
+Set `ZEUS_BIN` to the packer directory. On Windows install `psutil`. The Pi run used `--runs 2`, and WSL used `--software-gpu`. See [direct glTF loading](#direct-gltf-loading) for the earlier C++ measurements.
+
 ## V8 player sizes
 
 December 31, 2026. We built the players from [`d4c8620`](https://github.com/fechols/zeus2/commit/d4c8620fa5f1abc286beee02fb98fdc51d764a8d) with the [1 GiB JavaScript heap limit](sdk/js/README.md#memory), the updated V8 boot badge and the threers renderer. These players embed V8 158.1.0 with pointer compression and the V8 sandbox. The default distribution build optimizes Rust and native code for size with fat LTO and a single Rust codegen unit. UPX 5.3.1 packs a separate copy. The build verifies an exact unpacking round trip. Each result is one executable, excluding licence files and the developer packer.

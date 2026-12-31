@@ -5,7 +5,11 @@ async fn game() -> Result<()> {
     let renderer = Rc::new(WebGPURenderer::new());
     renderer.init().await?;
     let gltf = GLTFLoader.loadAsync("robot.glb").await?;
-    gltf.scene.castShadow.set(true);
+    gltf.scene.traverse(|node| {
+        if node.isMesh() {
+            node.castShadow.set(true);
+        }
+    });
     let scene = Scene::new()?;
     scene.setBackground(0x101a37);
     scene.add(&gltf.scene);

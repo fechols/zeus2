@@ -355,7 +355,7 @@ impl Calls for Engine {
                 Ok(1)
             }
             spec::EVENTS => self.events(g, a(0)?, a(1)?),
-            spec::THREE => self.three_call(g, args),
+            spec::THREE => self.three_call(g, args, size_of::<Ptr>() == 8),
             spec::VECTOR_PARSE => self.vector_parse(g, a(0)?, a(1)?, a(2)?, a(3)?, a(4)?),
             spec::VECTOR_MESH => self.vector_mesh(g, a(0)?, a(1)?),
             spec::VECTOR_PART => self.vector_part(g, a(0)?, a(1)?, a(2)?),

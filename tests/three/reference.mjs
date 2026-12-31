@@ -1,5 +1,4 @@
-// This runs only in the SDK checks. No DOM, WebGPU implementation or JS
-// runtime is required on a Zeus console.
+// Reference for the C, C++ and Rust SDKs, evaluated in upstream Three.js.
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 
@@ -72,5 +71,9 @@ mixer.clipAction(gltf.animations[1]).play().crossFadeFrom(wave, .5, false);
 mixer.update(.25);
 sample();
 mixer.stopAllAction();
+sample();
+const claw = samples.SkinnedMesh.skeleton.getBoneByName('Claw');
+claw.rotation.z = .35;
+claw.position.x += .25;
 sample();
 console.log(JSON.stringify(values));

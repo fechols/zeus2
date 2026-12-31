@@ -25,6 +25,7 @@ pub(super) struct State {
     gpu: Option<Gpu>,
     samplers: HashMap<zeus_three::Sampling, wgpu::Sampler>,
     targets: Option<Targets>,
+    retired: Vec<u32>,
 }
 
 // Nodes and shared model data usually occupy fractions of a Wasm page.
@@ -76,7 +77,7 @@ impl Reservation {
 struct Asset {
     model: Model,
     meshes: Vec<Mesh>,
-    textures: Vec<(wgpu::TextureView, wgpu::Sampler)>,
+    textures: Vec<(u32, wgpu::Sampler)>,
     bytes: u64,
     _memory: Reservation,
     pose_bytes: usize,
@@ -88,7 +89,21 @@ struct Node {
     data: Props,
     asset: Option<Arc<Asset>>,
     pose: Option<Pose>,
+    part: usize,
+    rig: Arc<[u32]>,
+    replacement: Option<(Arc<Asset>, usize)>,
     _memory: Reservation,
+}
+impl Node {
+    fn geometry(&self) -> R<(&Arc<Asset>, usize)> {
+        if let Some((asset, index)) = &self.replacement {
+            return Ok((asset, *index));
+        }
+        let asset = self.asset.as_ref().ok_or("mesh has no geometry")?;
+        let index = asset.model.nodes[self.part].geometry as usize;
+        ensure(index < asset.meshes.len(), "invalid mesh")?;
+        Ok((asset, index))
+    }
 }
 /// Same all-32-bit layout as ZeusThreeProperties. Flags, colours, texture
 /// handles, TRS, target and type-specific parameters. Snapshot before use.
@@ -107,6 +122,41 @@ struct Props {
     target: [f32; 3],
     params: [f32; 8],
 }
+// The six WGPUTexture fields in the public structure are pointer-sized.
+// Device handles themselves always fit in a u32.
+impl Props {
+    fn read(g: &Guest, addr: u64, count: usize, wide: bool) -> R<Vec<u8>> {
+        if !wide {
+            return g.bytes(addr, count * size_of::<Self>());
+        }
+        let bytes = g.bytes(addr, count * 160)?;
+        let mut out = Vec::with_capacity(count * size_of::<Self>());
+        for record in bytes.chunks_exact(160) {
+            out.extend_from_slice(&record[..16]);
+            for map in record[16..64].chunks_exact(8) {
+                ensure(map[4..] == [0; 4], "invalid wide texture handle")?;
+                out.extend_from_slice(&map[..4]);
+            }
+            out.extend_from_slice(&record[64..]);
+        }
+        Ok(out)
+    }
+    fn write(g: &Guest, addr: u64, values: &[Self], wide: bool) -> R<()> {
+        if !wide {
+            return g.put(addr, bytemuck::cast_slice(values));
+        }
+        let mut out = Vec::with_capacity(values.len() * 160);
+        for p in values {
+            let bytes = bytemuck::bytes_of(p);
+            out.extend_from_slice(&bytes[..16]);
+            for map in p.maps {
+                out.extend_from_slice(&u64::from(map).to_le_bytes());
+            }
+            out.extend_from_slice(&bytes[40..]);
+        }
+        g.put(addr, &out)
+    }
+}
 const VISIBLE: u32 = 1;
 const CAST: u32 = 2;
 
@@ -124,6 +174,20 @@ const AMBIENT: u32 = 6;
 const DIRECTIONAL: u32 = 7;
 
 const HEMISPHERE: u32 = 10;
+const SKINNED: u32 = 12;
+const OBJECT: u32 = 13;
+fn hex(color: [f32; 3]) -> u32 {
+    let [r, g, b] = color.map(|c| {
+        let s = if c <= 0.0031308 {
+            12.92 * c
+        } else {
+            1.055 * c.powf(1. / 2.4) - 0.055
+        };
+        (255. * s).round() as u8
+    });
+    u32::from_be_bytes([0, r, g, b])
+}
+
 fn vec3([x, y, z]: [f32; 3]) -> Vector3 {
     Vector3::new(x, y, z)
 }
@@ -136,7 +200,7 @@ impl State {
     }
     fn insert(&mut self, kind: u32, asset: Option<Arc<Asset>>) -> R<u32> {
         ensure(
-            self.objects.len() < MAX_NODES && (SCENE..=HEMISPHERE).contains(&kind),
+            self.objects.len() < MAX_NODES && (SCENE..=OBJECT).contains(&kind),
             "invalid or excessive Three.js nodes",
         )?;
         let memory = self.reserve(4096 + asset.as_ref().map_or(0, |a| a.pose_bytes))?;
@@ -168,6 +232,9 @@ impl State {
                 data,
                 asset,
                 pose,
+                part: 0,
+                rig: Arc::default(),
+                replacement: None,
                 _memory: memory,
             },
         );
@@ -186,10 +253,21 @@ impl State {
         for c in children {
             freed += self.destroy_unowned(self.handles[&c])
         }
-        if let Some(asset) = n.asset.and_then(Arc::into_inner) {
-            freed += asset.bytes
+        if let Some((asset, _)) = n.replacement {
+            freed += self.retire(asset);
+        }
+        if let Some(asset) = n.asset {
+            freed += self.retire(asset);
         }
         freed
+    }
+    fn retire(&mut self, asset: Arc<Asset>) -> u64 {
+        if let Some(asset) = Arc::into_inner(asset) {
+            self.retired.extend(asset.textures.iter().map(|(id, _)| *id));
+            asset.bytes
+        } else {
+            0
+        }
     }
     fn add(&mut self, parent: u32, child: u32) -> R<()> {
         let p = self.get(parent)?.object;
@@ -254,43 +332,147 @@ impl State {
         }
         Ok(())
     }
-    // A skinned point is a convex combination of transformed positions.
-    // The union of the joint boxes bounds it without keeping CPU vertices.
+    fn instantiate(&mut self, asset: &Arc<Asset>) -> R<u32> {
+        let model = &asset.model;
+        ensure(
+            self.objects.len() + model.nodes.len() <= MAX_NODES,
+            "too many live Three.js nodes",
+        )?;
+        let mut ids = Vec::with_capacity(model.nodes.len());
+        let result = (|| {
+            for (i, part) in model.nodes.iter().enumerate() {
+                let id = self.insert(part.kind, (i == 0).then(|| asset.clone()))?;
+                ids.push(id);
+                let n = self.objects.get_mut(&id).unwrap();
+                n.asset = Some(asset.clone());
+                n.part = i;
+                let mut p = n.data;
+                let (pos, q, scale) = Matrix4 {
+                    elements: part.transform,
+                }
+                .decompose();
+                p.flags |= QUAT;
+                p.position = pos.to_array();
+                p.quaternion = [q.x, q.y, q.z, q.w];
+                p.scale = scale.to_array();
+                if part.geometry != NONE {
+                    let mat = &model.materials[part.material as usize];
+                    p.color = hex(mat.color[..3].try_into().unwrap());
+                    p.secondary = hex(mat.emissive);
+                    p.flags |= u32::from(mat.basic) * BASIC
+                        | u32::from(mat.transparent) * TRANSPARENT
+                        | u32::from(mat.double_sided) * DOUBLE;
+                    p.params[..6].copy_from_slice(&[
+                        mat.color[3],
+                        mat.metalness,
+                        mat.roughness,
+                        mat.cutoff,
+                        mat.normal_scale,
+                        mat.ao_intensity,
+                    ]);
+                    p.maps = mat
+                        .maps
+                        .map(|index| asset.textures.get(index as usize).map_or(0, |v| v.0));
+                }
+                self.update(bytemuck::bytes_of(&p))?;
+                if i != 0 {
+                    self.add(ids[part.parent as usize], id)?;
+                    self.objects.get_mut(&id).unwrap().refs = 0;
+                }
+            }
+            Ok(ids[0])
+        })();
+        if result.is_err() {
+            for id in ids.into_iter().rev() {
+                self.objects.get_mut(&id).unwrap().refs = 0;
+                self.destroy_unowned(id);
+            }
+        } else {
+            let rig: Arc<[u32]> = ids.into();
+            for &id in rig.iter() {
+                self.objects.get_mut(&id).unwrap().rig = rig.clone();
+            }
+        }
+        result
+    }
+
+    fn animate(&mut self, root: u32, op: u32, clip: u32, other: u32, value: f64) -> R<()> {
+        let n = self.get(root)?;
+        let rig = n.rig.clone();
+        let mut pose = self
+            .objects
+            .get_mut(&root)
+            .unwrap()
+            .pose
+            .take()
+            .ok_or("missing animation mixer")?;
+        for (i, id) in rig.iter().enumerate() {
+            if let Some(n) = self.objects.get(id) {
+                pose.set_local(i, &self.arena.nodes[n.object]);
+            }
+        }
+        let result = pose.animate(op, clip, other, value);
+        if result.is_ok() {
+            for (i, id) in rig.iter().enumerate() {
+                let Some(n) = self.objects.get_mut(id) else { continue };
+                let src = pose.local(i);
+                let dst = &mut self.arena.nodes[n.object];
+                dst.position = src.position;
+                dst.scale = src.scale;
+                dst.quaternion = src.quaternion;
+                let q = src.quaternion;
+                let r = Euler::from_quaternion(q, EulerOrder::XYZ);
+                n.data.position = src.position.to_array();
+                n.data.scale = src.scale.to_array();
+                n.data.quaternion = [q.x, q.y, q.z, q.w];
+                n.data.rotation = [r.x, r.y, r.z];
+                n.data.flags |= QUAT;
+            }
+        }
+        self.objects.get_mut(&root).unwrap().pose = Some(pose);
+        result
+    }
+    fn skin(&self, n: &Node) -> R<Vec<[f32; 16]>> {
+        if n.kind != SKINNED {
+            return Ok(Vec::new());
+        }
+        let a = n.asset.as_ref().ok_or("missing skinned geometry")?;
+        let skin = a
+            .model
+            .skins
+            .get(a.model.nodes[n.part].skin as usize)
+            .ok_or("invalid skeleton")?;
+        skin.bones
+            .iter()
+            .map(|&(bone, inverse)| {
+                let id = self.get(n.rig[bone as usize])?.object;
+                let world = self.arena.nodes[id].matrix_world;
+                Ok(world.multiply(&Matrix4 { elements: inverse }).elements)
+            })
+            .collect()
+    }
+    // Joint boxes already include the world transforms of the live bones.
     fn bounds(&mut self, id: u32) -> R<Box3> {
         let root = self.get(id)?.object;
         self.refresh(root);
         let mut objects = Vec::new();
         self.arena.traverse(root, &mut |i, _| objects.push(self.handles[&i]));
         let mut bounds = Box3::empty();
-        let mut visits = 0;
         for id in objects {
             let n = self.get(id)?;
-            let Some(a) = &n.asset else { continue };
-            let world = self.arena.nodes[n.object].matrix_world;
-            visits += a.model.nodes.len();
-            ensure(visits <= 131072, "too many Three.js nodes in bounds query")?;
-            for (index, node) in a.model.nodes.iter().enumerate() {
-                if node.geometry == NONE {
-                    continue;
-                }
-                let mesh = &a.meshes[node.geometry as usize];
-                if node.skin != NONE {
-                    let pose = n.pose.as_ref().ok_or("missing pose")?;
-                    let skin = &a.model.skins[node.skin as usize];
-                    visits += skin.bones.len();
-                    ensure(visits <= 393216, "too many Three.js joints in bounds query")?;
-                    for (b, m) in mesh.joint_bounds.iter().zip(pose.palette(skin)) {
-                        if !b.is_empty() {
-                            bounds = bounds.union(&b.apply_matrix4(&world.multiply(&m)))
-                        }
+            if !matches!(n.kind, MESH | SKINNED) {
+                continue;
+            }
+            let (asset, index) = n.geometry()?;
+            let mesh = &asset.meshes[index];
+            if n.kind == SKINNED {
+                for (b, m) in mesh.joint_bounds.iter().zip(self.skin(n)?) {
+                    if !b.is_empty() {
+                        bounds = bounds.union(&b.apply_matrix4(&Matrix4 { elements: m }));
                     }
-                } else {
-                    let m = n
-                        .pose
-                        .as_ref()
-                        .map_or(world, |p| world.multiply(&p.matrix(index as u32)));
-                    bounds = bounds.union(&mesh.bounds.apply_matrix4(&m));
                 }
+            } else {
+                bounds = bounds.union(&mesh.bounds.apply_matrix4(&self.arena.nodes[n.object].matrix_world));
             }
         }
         Ok(bounds)
@@ -338,38 +520,63 @@ impl Engine {
         self.hold(bytes)?;
         let before = self.reported_so_far();
         let meshes = model.geometry.iter().map(|g| Mesh::new(&self.device, g)).collect();
-        let textures = model
-            .images
-            .iter()
-            .map(|i| {
-                let sampler = self
-                    .three
-                    .samplers
-                    .entry(i.sampling)
-                    .or_insert_with(|| render::sampler(&self.device, i.sampling));
-                (render::upload(&self.device, &self.queue, i), sampler.clone())
-            })
-            .collect();
-        if self.made(bytes, before) == 0 {
+        let mut textures = Vec::with_capacity(model.images.len());
+        let mut geometry_bytes = bytes;
+        for i in &model.images {
+            let sampler = self
+                .three
+                .samplers
+                .entry(i.sampling)
+                .or_insert_with(|| render::sampler(&self.device, i.sampling))
+                .clone();
+            let tex = render::upload(&self.device, &self.queue, i);
+            let size = i.pixels.len() as u64;
+            let handle = self.insert_held(super::Object::Texture(tex), size);
+            geometry_bytes -= size;
+            textures.push((handle as u32, sampler));
+        }
+        if self.made(geometry_bytes, before) == 0 {
+            for (id, _) in textures {
+                let _ = self.release(id.into());
+            }
             return Err("Three.js GPU upload failed".into());
         }
         // Mesh and image bytes now live solely on the device.
         model.geometry = Vec::new();
         model.images = Vec::new();
-        let asset = Asset {
+        let asset = Arc::new(Asset {
             model,
             meshes,
             textures,
-            bytes,
+            bytes: geometry_bytes,
             _memory: memory,
             pose_bytes,
+        });
+        let result = if imported {
+            self.three.instantiate(&asset)
+        } else {
+            self.three.insert(MESH, Some(asset.clone()))
         };
-        match self.three.insert(MESH, Some(Arc::new(asset))) {
-            Ok(id) => Ok(id.into()),
-            Err(e) => {
-                self.give(bytes);
-                Err(e)
+        if result.is_err() {
+            for (id, _) in &asset.textures {
+                let _ = self.release((*id).into());
             }
+            self.give(geometry_bytes);
+        }
+        result.map(u64::from)
+    }
+    pub fn three_image(&mut self, image: zeus_three::Image) -> R<u64> {
+        let bytes = image.pixels.len() as u64;
+        self.hold(bytes)?;
+        let before = self.reported_so_far();
+        let texture = render::upload(&self.device, &self.queue, &image);
+        ensure(self.made(bytes, before) != 0, "texture upload failed")?;
+        Ok(self.insert_held(super::Object::Texture(texture), bytes))
+    }
+    fn refund_three(&mut self, freed: u64) {
+        self.give(freed);
+        for id in std::mem::take(&mut self.three.retired) {
+            let _ = self.release(id.into());
         }
     }
     /// Retain scratch pages through upload without locking the GPU during parsing.
@@ -381,17 +588,24 @@ impl Engine {
     pub fn three_model(&mut self, model: Model) -> R<u64> {
         self.three_upload(model, true)
     }
-    pub(super) fn three_call(&mut self, g: &Guest, args: &[u64]) -> R<u64> {
+    pub(super) fn three_call(&mut self, g: &Guest, args: &[u64], wide: bool) -> R<u64> {
         let word = |i: usize| -> R<u32> {
             args.get(i)
                 .and_then(|v| u32::try_from(*v).ok())
                 .ok_or("invalid Three.js argument".into())
         };
         let op = word(0)?;
-        let h = word(1)?;
+        let ptr = |i: usize| -> R<u64> {
+            if wide {
+                args.get(i).copied().ok_or("missing Three.js pointer".into())
+            } else {
+                word(i).map(u64::from)
+            }
+        };
+        let h = if matches!(op, 3 | 9 | 20 | 23) { 0 } else { word(1)? };
         match op {
             1 => {
-                ensure(h != MESH, "mesh requires geometry")?;
+                ensure(h != MESH && h != SKINNED, "mesh requires geometry")?;
                 Ok(self.three.insert(h, None)?.into())
             }
             2 => {
@@ -415,17 +629,19 @@ impl Engine {
                 ensure(
                     (1..=zeus_three::MAX_VERTICES).contains(&count)
                         && indices <= zeus_three::MAX_INDICES
-                        && h != 0
-                        && (indices == 0 || word(3)? != 0),
+                        && ptr(1)? != 0
+                        && (indices == 0 || ptr(3)? != 0),
                     "invalid or excessive geometry",
                 )?;
                 let _memory = self.three.reserve(count * 160 + indices * 8)?;
                 let mut geo = BufferGeometry::new();
                 for (name, ptr, size) in [
-                    ("position", h, 3),
-                    ("normal", word(5)?, 3),
-                    ("uv", word(6)?, 2),
-                    ("color", word(7)?, 4),
+                    ("position", ptr(1)?, 3),
+                    ("normal", ptr(5)?, 3),
+                    ("uv", ptr(6)?, 2),
+                    ("color", ptr(7)?, 4),
+                    ("skinIndex", if args.len() > 8 { ptr(8)? } else { 0 }, 4),
+                    ("skinWeight", if args.len() > 9 { ptr(9)? } else { 0 }, 4),
                 ] {
                     if ptr != 0 {
                         let data = g
@@ -440,7 +656,7 @@ impl Engine {
                 }
                 if indices != 0 {
                     geo.set_index(
-                        g.bytes(word(3)?, indices * 4)?
+                        g.bytes(ptr(3)?, indices * 4)?
                             .as_chunks::<4>()
                             .0
                             .iter()
@@ -448,12 +664,23 @@ impl Engine {
                             .collect(),
                     );
                 }
-                self.three_upload(Model::single(Geometry::from_buffer(&geo)?), false)
+                let geometry = Geometry::from_buffer(&geo)?;
+                ensure(
+                    geometry.vertices.iter().all(|v| v.joints.iter().all(|j| *j < 128)),
+                    "invalid joint index",
+                )?;
+                self.three_upload(Model::single(geometry), false)
             }
             4 => {
                 let n = self.three.get(h)?;
                 let (kind, asset, mut data) = (n.kind, n.asset.clone(), n.data);
-                let id = self.three.insert(kind, asset)?;
+                let (part, rig, replacement) = (n.part, n.rig.clone(), n.replacement.clone());
+                let id = self.three.insert(kind, None)?;
+                let dst = self.three.objects.get_mut(&id).unwrap();
+                dst.asset = asset;
+                dst.part = part;
+                dst.rig = rig;
+                dst.replacement = replacement;
                 data.id = id;
                 self.three.update(bytemuck::bytes_of(&data))?;
                 Ok(id.into())
@@ -467,7 +694,7 @@ impl Engine {
                 let n = self.three.objects.get_mut(&h).ok_or("bad Three.js release")?;
                 n.refs = n.refs.checked_sub(1).ok_or("no Three.js reference")?;
                 let freed = self.three.destroy_unowned(h);
-                self.give(freed);
+                self.refund_three(freed);
                 Ok(1)
             }
             7 => {
@@ -480,18 +707,18 @@ impl Engine {
                 if self.three.arena.nodes[c].parent == Some(self.three.get(h)?.object) {
                     self.three.arena.remove_child(c);
                     let freed = self.three.destroy_unowned(child);
-                    self.give(freed);
+                    self.refund_three(freed);
                 }
                 Ok(1)
             }
             9 => {
                 let count = word(2)? as usize;
                 ensure(count <= MAX_NODES, "excessive Three.js batch")?;
-                self.three.update(&g.bytes(h, count * size_of::<Props>())?)?;
+                self.three.update(&Props::read(g, ptr(1)?, count, wide)?)?;
                 Ok(1)
             }
             10 => {
-                g.put(word(2)?, bytemuck::bytes_of(&self.three.get(h)?.data))?;
+                Props::write(g, ptr(2)?, &[self.three.get(h)?.data], wide)?;
                 Ok(1)
             }
             11 => {
@@ -507,12 +734,12 @@ impl Engine {
                 let id = self.three.get(h)?.object;
                 self.three.refresh(id);
                 let m = self.three.arena.nodes[id].matrix_world;
-                g.put(word(2)?, bytemuck::bytes_of(&m.elements))?;
+                g.put(ptr(2)?, bytemuck::bytes_of(&m.elements))?;
                 Ok(1)
             }
             13 => {
-                let n = self.three.objects.get_mut(&h).ok_or("missing animation root")?;
-                n.pose.as_mut().ok_or("no model")?.animate(
+                self.three.animate(
+                    h,
                     word(2)?,
                     word(3)?,
                     word(4)?,
@@ -531,7 +758,7 @@ impl Engine {
                 if capacity > 0 {
                     let mut out = name.as_bytes()[..name.len().min(capacity - 1)].to_vec();
                     out.push(0);
-                    g.put(word(3)?, &out)?
+                    g.put(ptr(3)?, &out)?
                 }
                 Ok(name.len() as u64 + 1)
             }
@@ -543,22 +770,21 @@ impl Engine {
             17 => {
                 let n = self.three.get(h)?;
                 ensure(word(3)? <= 1024, "model node name too long")?;
-                let name = g.bytes(word(2)?, word(3)? as usize)?;
+                let name = g.bytes(ptr(2)?, word(3)? as usize)?;
                 let model = &n.asset.as_ref().ok_or("missing model")?.model;
                 let Some(i) = model.nodes.iter().position(|n| n.name.as_bytes() == name) else {
                     return Ok(0);
                 };
-                let object = n.object;
-                let local = n.pose.as_ref().ok_or("missing pose")?.matrix(i as u32);
+                let object = self.three.get(*n.rig.get(i).ok_or("not a model")?)?.object;
                 self.three.refresh(object);
-                let world = self.three.arena.nodes[object].matrix_world.multiply(&local);
-                g.put(word(4)?, bytemuck::bytes_of(&world.elements))?;
+                let world = self.three.arena.nodes[object].matrix_world;
+                g.put(ptr(4)?, bytemuck::bytes_of(&world.elements))?;
                 Ok(1)
             }
             18 => {
                 let bounds = self.three.bounds(h)?;
                 g.put(
-                    word(2)?,
+                    ptr(2)?,
                     bytemuck::bytes_of(&[bounds.min.to_array(), bounds.max.to_array()]),
                 )?;
                 Ok(1)
@@ -573,7 +799,7 @@ impl Engine {
                 let eye = Vector3::ZERO.apply_matrix4(&object.matrix_world);
                 let target = vec3(xyz);
                 // Cameras and lights look down -Z, other objects down +Z.
-                let (from, to) = if kind >= PERSPECTIVE {
+                let (from, to) = if (PERSPECTIVE..=HEMISPHERE).contains(&kind) {
                     (eye, target)
                 } else {
                     (target, eye)
@@ -585,7 +811,7 @@ impl Engine {
                 }
                 let values = [q.x, q.y, q.z, q.w];
                 ensure(finite(&values), "invalid lookAt rotation")?;
-                g.put(word(5)?, bytemuck::bytes_of(&values))?;
+                g.put(ptr(5)?, bytemuck::bytes_of(&values))?;
                 let p = &mut self.three.objects.get_mut(&h).unwrap().data;
                 p.quaternion = values;
                 let r = Euler::from_quaternion(q, EulerOrder::XYZ);
@@ -598,7 +824,7 @@ impl Engine {
                 // One refresh per distinct root for a batch of world matrices.
                 let count = word(2)? as usize;
                 ensure(count <= MAX_NODES, "excessive world matrix count")?;
-                let handles = g.bytes(h, 4 * count)?;
+                let handles = g.bytes(ptr(1)?, 4 * count)?;
                 let mut roots = std::collections::HashSet::new();
                 let mut matrices = Vec::with_capacity(count);
                 for bytes in handles.as_chunks::<4>().0 {
@@ -612,7 +838,82 @@ impl Engine {
                     }
                     matrices.push(self.three.arena.nodes[id].matrix_world.elements);
                 }
-                g.put(word(3)?, bytemuck::cast_slice(&matrices))?;
+                g.put(ptr(3)?, bytemuck::cast_slice(&matrices))?;
+                Ok(1)
+            }
+            21 => {
+                let n = self.three.get(h)?;
+                if word(2)? == 0 {
+                    return Ok(n.kind.into());
+                }
+                let Some(a) = &n.asset else { return Ok(0) };
+                let part = &a.model.nodes[n.part];
+                match word(2)? {
+                    1 | 4 => {
+                        let name = if word(2)? == 1 {
+                            &part.name
+                        } else {
+                            let Some(s) = a.model.material_names.get(part.material as usize) else {
+                                return Ok(0);
+                            };
+                            s
+                        };
+                        let capacity = word(4)? as usize;
+                        if capacity > 0 {
+                            let mut bytes = name.as_bytes()[..name.len().min(capacity - 1)].to_vec();
+                            bytes.push(0);
+                            g.put(ptr(3)?, &bytes)?;
+                        }
+                        Ok(name.len() as u64 + 1)
+                    }
+                    2 => Ok(part.material.into()),
+                    3 => {
+                        let Some(s) = a.model.skins.get(part.skin as usize) else {
+                            return Ok(0);
+                        };
+                        let Some((bone, _)) = s.bones.get(word(3)? as usize) else {
+                            return Ok(0);
+                        };
+                        let id = n.rig[*bone as usize];
+                        Ok(if self.three.objects.contains_key(&id) {
+                            id.into()
+                        } else {
+                            0
+                        })
+                    }
+                    _ => Err("invalid model metadata".into()),
+                }
+            }
+            22 => self.three_snapshot(g, h, word(2)?, word(3)?, word(4)?, word(5)?, word(6)?, word(7)?),
+            23 => {
+                let count = word(2)? as usize;
+                ensure(count <= MAX_NODES, "excessive Three.js batch")?;
+                let ids = g.bytes(ptr(1)?, 4 * count)?;
+                let mut out = Vec::with_capacity(count);
+                for id in ids.as_chunks::<4>().0 {
+                    out.push(self.three.get(u32::from_le_bytes(*id))?.data);
+                }
+                Props::write(g, ptr(3)?, &out, wide)?;
+                Ok(1)
+            }
+            24 => {
+                let source = word(2)?;
+                let dst = self.three.get(h)?;
+                ensure(matches!(dst.kind, MESH | SKINNED), "expected a mesh")?;
+                let (asset, index) = self.three.get(source)?.geometry()?;
+                if dst.kind == SKINNED {
+                    let mesh = &asset.meshes[index];
+                    ensure(
+                        mesh.weighted && mesh.joints as usize <= self.three.skin(dst)?.len(),
+                        "incompatible skin geometry",
+                    )?;
+                }
+                let value = (asset.clone(), index);
+                let node = self.three.objects.get_mut(&h).unwrap();
+                if let Some((old, _)) = node.replacement.replace(value) {
+                    let freed = self.three.retire(old);
+                    self.refund_three(freed);
+                }
                 Ok(1)
             }
             _ => Err("unknown Three.js operation".into()),

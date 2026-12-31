@@ -14,7 +14,7 @@ December 31, 2026. The check passed on Windows x64 (RTX 5080, BC7, 15 ranks) and
 
 ## JavaScript parity
 
-**Release blocked pending JavaScript 3D support and hardware verification.** The V8 worktree’s three-platform measurements below precede the merge of Apple silicon and [threers](sdk/three.md). The new Three.js API is native-only. The [inventory](sdk/js/api.json) lists those calls under `nativeOnly`. Implement and test their JavaScript equivalents and verify the signed macOS build before release.
+**Hardware verification remains open.** The player now includes the [Three.js r188 subset](sdk/three.md). The [inventory](sdk/js/api.json) tracks the 3D bindings and flags native calls missing from the shared reference. The [Three.js player sizes and headless results](MEASUREMENTS.md#threejs-r188-on-v8) cover the combined build. The earlier V8 measurements below predate the 3D integration. Include the Orrery and Automaton pairs in the next full hardware run and verify the signed macOS build before release.
 
 Shipping requires equivalent game-facing behavior across the SDK languages, existing cartridge compatibility, real-time smoke tests on all three targets and publication of paired measurements. Resolve behavior differences and crashes before signing off. Review timings, input misses and sound dropouts per workload. There is no fixed percentage target for JavaScript speed.
 
@@ -27,6 +27,10 @@ Use a checkout with the SDK toolchain, Python 3.10 or newer, FFmpeg, `zeus2` and
 ~~~sh
 export ZEUS_BIN=target/checks
 python3 tools/js-api.py --check
+npm ci --prefix tests/three --ignore-scripts
+node tests/three/node_modules/playwright/cli.js install chromium --only-shell
+python3 tools/check-three.py
+python3 tools/check-three-js.py
 sh tools/check-examples.sh
 python3 sdk/js/examples.py --out target/games
 python3 tools/check-js.py --export target/parity-tests

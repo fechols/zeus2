@@ -231,7 +231,7 @@ extern "C" fn rejection(msg: v8::PromiseRejectMessage) {
     }
 }
 
-struct Modules(HashMap<String, v8::Global<v8::Module>>);
+struct Modules(HashMap<String, v8::Global<v8::Module>>, v8::Global<v8::Value>);
 impl Modules {
     fn name(&self, module: Local<v8::Module>) -> Option<&str> {
         self.0
@@ -247,9 +247,18 @@ extern "C" fn import_meta(
 ) {
     v8::callback_scope!(unsafe scope,ctx);
     v8::scope!(let scope,scope);
-    if let Some(path) = scope.get_slot::<Modules>().and_then(|m| m.name(module)) {
-        let url = if path.starts_with("zeus:") {
-            path.into()
+    if let Some(path) = scope
+        .get_slot::<Modules>()
+        .and_then(|m| m.name(module))
+        .map(str::to_owned)
+    {
+        if path == "\0zeus-internal:three" {
+            let api = scope.get_slot::<Modules>().unwrap().1.clone();
+            let api = Local::new(scope, api);
+            let _ = property(scope, meta, "three", api);
+        }
+        let url = if let Some(specifier) = path.strip_prefix('\0') {
+            specifier.into()
         } else {
             format!("cart:///{path}")
         };
@@ -267,12 +276,23 @@ fn resolve<'s>(
     v8::callback_scope!(unsafe scope,ctx);
     let path = spec.to_rust_string_lossy(scope);
     // Only these player-owned libraries bypass the cartridge path resolver.
+    // Cartridge names and built-ins never share cache keys. Only these
+    // three wrappers can reach the module with the native adapter.
+    let internal = matches!(
+        scope.get_slot::<Modules>()?.name(from)?,
+        "\0three" | "\0three/webgpu" | "\0three/addons/loaders/GLTFLoader.js"
+    );
     let builtin = match path.as_str() {
+        "three" => Some(include_str!("js/three-core.js")),
+        "three/webgpu" => Some("export * from 'three'; export {WebGPURenderer} from 'zeus-internal:three';"),
+        "three/addons/loaders/GLTFLoader.js" => Some("export {GLTFLoader} from 'zeus-internal:three';"),
+        "zeus-internal:three" if internal => Some(include_str!("js/three-bundle.js")),
         "zeus:pixi" => Some(include_str!("js/pixi.js")),
         "zeus:av1" => Some(include_str!("js/av1.js")),
         _ => None,
     };
     if let Some(source) = builtin {
+        let path = format!("\0{path}");
         if let Some(m) = scope.get_slot::<Modules>()?.0.get(&path).cloned() {
             return Some(Local::new(scope, m));
         }
@@ -560,6 +580,7 @@ pub(super) fn init<'s>(
         include_str!("js/mpi.js"),
         include_str!("js/audio.js"),
         include_str!("js/video.js"),
+        include_str!("js/three-bridge.js"),
         include_str!("js/end.js")
     );
     let Some(boot) = script(scope, source) else {
@@ -605,7 +626,12 @@ pub(super) fn init<'s>(
         modules.insert(name.clone(), v8::Global::new(scope, m));
     }
     let module = Local::new(scope, &modules[path]);
-    scope.set_slot(Modules(modules));
+    let api_key = v8::String::new(scope, "__three").unwrap();
+    let api = Local::<v8::Object>::try_from(exports.unwrap())?
+        .get(scope, api_key.into())
+        .context("missing 3D bridge")?;
+    let api = v8::Global::new(scope, api);
+    scope.set_slot(Modules(modules, api));
     if module.instantiate_module(scope, resolve) != Some(true) || module.evaluate(scope).is_none() {
         return Ok(None);
     }

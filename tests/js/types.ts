@@ -30,3 +30,23 @@ frame?.close();decoder.close();reader.close();
 const audio=await (AudioContext as ZeusAudioContextConstructor).createAsync();
 const impulse=await audio.createBufferAsync(1,1024,48000);
 await audio.createConvolver().setBufferAsync(impulse);
+
+import * as THREE from "three/webgpu";
+import { Mesh as CoreMesh } from "three";
+import { GLTFLoader } from "three/addons/loaders/GLTFLoader.js";
+const view3d = await new THREE.WebGPURenderer().init();
+view3d.setSize(innerWidth, innerHeight);
+const world3d = new THREE.Scene();
+const gltf = await new GLTFLoader().loadAsync("robot.glb");
+world3d.add(gltf.scene);
+gltf.scene.traverse(node => {
+    if (node instanceof CoreMesh) node.material.color.setHex(0xff0000);
+    if (node instanceof THREE.SkinnedMesh) node.skeleton.getBoneByName("Claw")?.rotation.set(0,1,0);
+});
+const modelMixer = new THREE.AnimationMixer(gltf.scene);
+modelMixer.clipAction(gltf.animations[0]).setLoop(THREE.LoopRepeat, Infinity).play();
+const sceneCamera = new THREE.PerspectiveCamera(40, 16/9, 0.1, 100);
+view3d.setAnimationLoop(ms => {
+    modelMixer.setTime(ms / 1000);
+    view3d.render(world3d, sceneCamera);
+});

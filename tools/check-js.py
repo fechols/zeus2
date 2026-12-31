@@ -131,6 +131,8 @@ def check(out, options, export=None, large_heap=False):
     (rejected / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
     for source, expected in [
         ('import "./extra.js"', "undeclared cartridge module"),
+        ('import "zeus-internal:three"', "undeclared cartridge module"),
+        ('import "three/addons/unsupported.js"', "undeclared cartridge module"),
         ('import "zeus:unknown"', "undeclared cartridge module"),
         ('await Zeus.startup(async()=>{throw Error("startup hook")})', "startup hook"),
         ('throw Error("startup error")', "startup error"),

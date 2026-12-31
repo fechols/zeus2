@@ -8,7 +8,7 @@ import tempfile
 CASES = {"gpu": "JS gpu OK", "scene": "JS scene OK", "services": "JS services OK",
          "audio": "JS audio OK", "reader": "JS reader OK", "turbo": "JS turbo OK 1",
          "graphics": "JS pipeline ready", "media": "JS media OK", "helpers": "Wasm helpers + saves OK"}
-PAIRS = ("spin", "texture", "pixi", "sprites", "video", "tone", "orbit", "flight", "stress")
+PAIRS = ("automaton", "orrery", "spin", "texture", "pixi", "sprites", "video", "tone", "orbit", "flight", "stress")
 FIELDS = ("driver", "title", "sha256", "picture", "end_reason", "exit_status", "errors", "error",
           "undeclared_pipelines", "startup_ms", "ready_ms", "play_ms", "elapsed_ms", "frames",
           "presented", "audio_peak", "audio_frames", "audio_underruns", "input_ticks", "input_missed",
@@ -55,7 +55,7 @@ def play(args, cart, name, smoke, marker=""):
         elif name not in ("helpers", "services", "turbo", "reader"):
             if not data.get("presented") or (not window and not data.get("image_sha256")):
                 raise RuntimeError(f"{cart.name} no frames")
-            if not window and name in ("video", "spin", "sprites", "pixi", "stress"):
+            if not window and name in ("automaton", "orrery", "video", "spin", "sprites", "pixi", "stress"):
                 if data.get("first_image_sha256") == data.get("image_sha256"):
                     raise RuntimeError(f"{cart.name} frozen picture")
         if name == "stress" and not window and not data.get("audio_peak", 0) > 0.001:

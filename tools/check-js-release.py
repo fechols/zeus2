@@ -16,7 +16,7 @@ TARGET = runpy.run_path(str(CHECK))
 CHOPPER = HERE / "check-chopper2.py"
 SHIPPED = runpy.run_path(str(CHOPPER))["SHA256"]
 MACHINES = {("Windows", "amd64"): "windows", ("Linux", "x86_64"): "linux", ("Linux", "aarch64"): "pi"}
-DISPLAY = ("spin", "sprites", "video", "stress")
+DISPLAY = ("automaton", "orrery", "spin", "sprites", "video", "stress")
 
 
 def require(ok, reason):

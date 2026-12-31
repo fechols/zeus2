@@ -108,6 +108,29 @@ impl<B: AsRef<[u8]>, F: FnMut(usize) -> bool> Source for Reader<'_, B, F> {
 }
 
 impl<B: AsRef<[u8]>> Cart<B> {
+    pub fn texture(
+        &self,
+        path: &str,
+        srgb: bool,
+        take: impl FnMut(usize) -> bool,
+    ) -> std::result::Result<zeus_three::Image, Error> {
+        if !valid_path(path) {
+            return Err(Error::Invalid("invalid texture path".into()));
+        }
+        let mut reader = Reader {
+            cart: self,
+            path: None,
+            remaining: MAX_BYTES,
+            scratch: MAX_WORKING_BYTES,
+            take,
+            failure: None,
+        };
+        reader
+            .file(path)
+            .and_then(|bytes| zeus_three::texture(&bytes, &mut reader, srgb))
+            .map_err(|msg| reader.failure.unwrap_or(Error::Invalid(msg)))
+    }
+
     /// Keep the scratch reservations made by take alive until upload finishes.
     pub fn model(&self, input: Input<'_>, take: impl FnMut(usize) -> bool) -> std::result::Result<Model, Error> {
         let mut reader = Reader {

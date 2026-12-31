@@ -16,7 +16,10 @@ static zeus::Task game() {
         co_return;
     }
     auto robot = gltf->scene;
-    robot->castShadow = true;
+    robot->traverse([](Object3D &node) {
+        if (node.isMesh)
+            node.castShadow = true;
+    });
     scene.background = 0x101a37;
     scene.add(robot);
     auto mixer = make<AnimationMixer>(robot);

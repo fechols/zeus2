@@ -86,6 +86,8 @@ jobs:
             python3 tools/check-languages.py
             npm ci --prefix tests/three --ignore-scripts --no-audit --no-fund
             python3 tools/check-three.py
+            node tests/three/node_modules/playwright/cli.js install --with-deps chromium --only-shell
+            python3 tools/check-three-js.py
             python3 tools/check-audio.py
             python3 tools/check-js.py --software-gpu
             python3 sdk/js/examples.py

@@ -298,6 +298,9 @@ fn prepare(c: &mut Call<'_>, a: &[u64]) -> Result<u64> {
     const SOURCE_ENDED: u32 = 15;
     const RESET_GAMEPAD: u32 = 20;
     const THREE_MODEL: u32 = 21;
+    const THREE_IMAGE: u32 = 22;
+    const JS_MODEL: u32 = 23;
+    const JS_IMAGE: u32 = 24;
     const INVALID: u64 = 3 << 32;
     const ABORTED: u64 = 5 << 32;
     let op = a[0] as u32;
@@ -341,7 +344,7 @@ fn prepare(c: &mut Call<'_>, a: &[u64]) -> Result<u64> {
             u64::from(sh.audio.watch_state(owner, context, callback, user))
         }
         (SOURCE_ENDED, &[node]) => sh.audio.ended(node).map_or(ABORTED, u64::from),
-        (THREE_MODEL, args) => {
+        (THREE_MODEL | THREE_IMAGE | JS_MODEL | JS_IMAGE, args) => {
             use super::jobs;
             use zeus_cart::model::{Error, Input};
             // Snapshot path bytes before returning to Wasm. The one-word
@@ -352,7 +355,9 @@ fn prepare(c: &mut Call<'_>, a: &[u64]) -> Result<u64> {
             }
             let request = match *args {
                 [id] if id <= u32::MAX as u64 => {
-                    let Some(b) = sh.jobs.buffer(owner, id as u32) else { return Ok(INVALID) };
+                    let Some(b) = sh.jobs.buffer(owner, id as u32) else {
+                        return Ok(INVALID);
+                    };
                     Request::Buffer(b)
                 }
                 [at, len] if len <= 1024 => {
@@ -371,6 +376,29 @@ fn prepare(c: &mut Call<'_>, a: &[u64]) -> Result<u64> {
                     Request::Path(path) => Input::Path(path),
                 };
                 let mut scratch = s.gpu.lock().unwrap().three_decode_budget();
+                if matches!(op, THREE_IMAGE | JS_IMAGE) {
+                    let Input::Path(path) = input else {
+                        return Ok(Value::Error(jobs::INVALID));
+                    };
+                    let image = match s.game.texture(path, op == THREE_IMAGE, |n| !closing() && scratch(n)) {
+                        Ok(i) => i,
+                        Err(Error::Missing(_)) => return Ok(Value::Error(jobs::MISSING)),
+                        Err(Error::Invalid(_)) => return Ok(Value::Error(jobs::INVALID)),
+                        Err(Error::Quota) => return Ok(Value::Error(jobs::QUOTA)),
+                    };
+                    if closing() {
+                        return Ok(Value::Error(jobs::ABORTED));
+                    }
+                    return Ok(if op == JS_IMAGE {
+                        image.js_data(scratch).map_or(Value::Error(jobs::QUOTA), Value::Data)
+                    } else {
+                        s.gpu
+                            .lock()
+                            .unwrap()
+                            .three_image(image)
+                            .map_or(Value::Error(jobs::REFUSED), Value::Number)
+                    });
+                }
                 let model = match s.game.model(input, |n| !closing() && scratch(n)) {
                     _ if closing() => return Ok(Value::Error(jobs::ABORTED)),
                     Ok(m) => m,
@@ -378,6 +406,9 @@ fn prepare(c: &mut Call<'_>, a: &[u64]) -> Result<u64> {
                     Err(Error::Invalid(_)) => return Ok(Value::Error(jobs::INVALID)),
                     Err(Error::Quota) => return Ok(Value::Error(jobs::QUOTA)),
                 };
+                if op == JS_MODEL {
+                    return Ok(model.js_data(scratch).map_or(Value::Error(jobs::QUOTA), Value::Data));
+                }
                 let mut gpu = s.gpu.lock().unwrap();
                 if closing() {
                     return Ok(Value::Error(jobs::ABORTED));

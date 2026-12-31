@@ -85,6 +85,7 @@ function pump(){
     }
 }
 return {
+    __three:threeBridge,
     main(){},__web_active:()=>+!retired,
     __web_start(){startupCalled=true;return starting;},
     __web_pending:()=>pending.size+decodes.size+pendingGPU.size+resizeJobs,

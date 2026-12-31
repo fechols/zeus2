@@ -66,9 +66,16 @@ static zeus::Task test() {
         webReady(1);
         co_return;
     }
+    auto mesh = static_cast<SkinnedMesh *>(model->scene->getObjectByName("Robot"));
+    if (!mesh || !mesh->isSkinnedMesh || !mesh->material ||
+        mesh->skeleton.getBoneByName("Claw").get() != model->scene->getObjectByName("Claw")) {
+        webReady(1);
+        co_return;
+    }
     AnimationMixer mixer(model->scene);
     auto sample = [&]() {
-        auto bone = model->scene->skeleton.getBoneByName("Claw");
+        model->scene->updateMatrixWorld();
+        auto bone = mesh->skeleton.getBoneByName("Claw");
         if (bone) {
             auto &e = bone->matrixWorld.elements;
             report(e[0], e[1], e[12], e[13]);
@@ -96,6 +103,23 @@ static zeus::Task test() {
     sample();
     mixer.stopAllAction();
     sample();
+    auto claw = mesh->skeleton.getBoneByName("Claw");
+    claw->rotation.z = .35f;
+    claw->position.x += .25f;
+    sample();
+
+    mesh->material->roughness = .375f;
+    model->scene->updateMatrixWorld();
+    ZeusThreeProperties material{};
+    if (!zeusThreeGet(mesh->id, &material) || material.params[2] != .375f) {
+        webReady(1);
+        co_return;
+    }
+    auto png = co_await TextureLoader{renderer}.loadAsync("stripes.png");
+    if (!png) {
+        webReady(1);
+        co_return;
+    }
 
     auto texture = co_await TextureLoader{renderer}.loadAsync("tile.ktx2");
     auto target = renderer.createRenderTarget(128, 128);

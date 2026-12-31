@@ -11,7 +11,7 @@
 /* See gpu::three::three_call. */
 #define CALL(...) __wgpu_call(0x1010, (const uint64_t[]){__VA_ARGS__}, sizeof((uint64_t[]){__VA_ARGS__}) / 8)
 #define PTR(x) ((uintptr_t)(x))
-_Static_assert(sizeof(ZeusThreeProperties) == 136, "Three.js property ABI");
+_Static_assert(sizeof(ZeusThreeProperties) == 112 + 6 * sizeof(WGPUTexture), "Three.js property ABI");
 ZeusThree zeusThreeCreate(uint32_t kind) { return CALL(1, kind); }
 ZeusThree zeusThreePrimitive(uint32_t k, float a, float b, float c, float d, float e) {
     return CALL(2, k, __wgpu_f32(a), __wgpu_f32(b), __wgpu_f32(c), __wgpu_f32(d), __wgpu_f32(e));
@@ -20,6 +20,7 @@ ZeusThree zeusThreeGeometry(const float *p, size_t n, const uint32_t *i, size_t 
                             const float *color) {
     return p && (i || !m) ? CALL(3, PTR(p), n, PTR(i), m, PTR(norm), PTR(uv), PTR(color)) : 0;
 }
+bool zeusThreeSetGeometry(ZeusThree mesh, ZeusThree source) { return CALL(24, mesh, source); }
 ZeusThree zeusThreeClone(ZeusThree h) { return CALL(4, h); }
 ZeusThree zeusThreeRetain(ZeusThree h) { return CALL(5, h); }
 void zeusThreeRelease(ZeusThree h) {
@@ -29,6 +30,29 @@ void zeusThreeRelease(ZeusThree h) {
 bool zeusThreeAdd(ZeusThree p, ZeusThree c) { return CALL(7, p, c); }
 bool zeusThreeRemove(ZeusThree p, ZeusThree c) { return CALL(8, p, c); }
 bool zeusThreeUpdate(const ZeusThreeProperties *p, size_t n) { return !n || (p && CALL(9, PTR(p), n)); }
+uint32_t zeusThreeKind(ZeusThree h) { return CALL(21, h, 0); }
+size_t zeusThreeName(ZeusThree h, char *out, size_t n) { return CALL(21, h, 1, PTR(out), n); }
+uint32_t zeusThreeMaterialIndex(ZeusThree h) { return CALL(21, h, 2); }
+ZeusThree zeusThreeBone(ZeusThree h, uint32_t index) { return CALL(21, h, 3, index); }
+size_t zeusThreeMaterialName(ZeusThree h, char *out, size_t n) { return CALL(21, h, 4, PTR(out), n); }
+ZeusThree zeusThreeFind(ZeusThree root, const char *name) {
+    if (!root || !name)
+        return 0;
+    char local[1025];
+    if (zeusThreeName(root, local, sizeof local) && !strcmp(local, name))
+        return root;
+    for (unsigned i = 0;; i++) {
+        ZeusThree child = zeusThreeChild(root, i);
+        if (!child)
+            return 0;
+        ZeusThree match = zeusThreeFind(child, name);
+        if (match)
+            return match;
+    }
+}
+bool zeusThreeRead(const ZeusThree *nodes, size_t count, ZeusThreeProperties *out) {
+    return !count || (nodes && out && CALL(23, PTR(nodes), count, PTR(out)));
+}
 bool zeusThreeGet(ZeusThree h, ZeusThreeProperties *p) { return p && CALL(10, h, PTR(p)); }
 ZeusThree zeusThreeChild(ZeusThree h, uint32_t i) { return CALL(11, h, i); }
 ZeusThree zeusThreeParent(ZeusThree h) { return CALL(11, h, UINT32_MAX); }
@@ -330,6 +354,11 @@ static void gotInfo(WebPromise p, void *user) {
 WebPromise zeusThreeTextureAsync(ZeusThreeRenderer r, const char *url) {
     if (!r || !url || strchr(url, '?') || strlen(url) > 4096)
         return __web_rejected(WEB_INVALID);
+    const char *ext = strrchr(url, '.');
+    if (ext && (!strcmp(ext, ".png") || !strcmp(ext, ".jpg") || !strcmp(ext, ".jpeg"))) {
+        uint64_t args[] = {PTR(url), strlen(url)};
+        return __web_prepare(PREP_THREE_IMAGE, args, 2, dropTexture);
+    }
     TextureJob *j = calloc(1, sizeof *j + strlen(url) + 32);
     if (!j)
         return NULL;

@@ -1,4 +1,4 @@
-/* Three.js device for wasm32. Matrices are column-major. Colours are
+/* Three.js device for wasm32 and wasm64. Matrices are column-major. Colours are
  * 0xRRGGBB in sRGB, rotations in radians and animation time in seconds. */
 #ifndef ZEUS_THREE_H
 #define ZEUS_THREE_H
@@ -20,7 +20,10 @@ enum {
     ZEUS_THREE_DIRECTIONAL,
     ZEUS_THREE_POINT,
     ZEUS_THREE_SPOT,
-    ZEUS_THREE_HEMISPHERE
+    ZEUS_THREE_HEMISPHERE,
+    ZEUS_THREE_BONE,
+    ZEUS_THREE_SKINNED_MESH,
+    ZEUS_THREE_OBJECT
 };
 enum {
     ZEUS_THREE_BOX = 1,
@@ -47,7 +50,7 @@ typedef struct ZeusThreeProperties {
        A scene's first map is its prefiltered equirectangular environment. */
     WGPUTexture maps[6];
     float position[3], rotation[3], scale[3], quaternion[4], target[3];
-    /* Mesh: opacity, metalness, roughness, alphaTest. Camera: constructor
+    /* Mesh: opacity, metalness, roughness, alphaTest, normalScale, aoMapIntensity. Camera: constructor
        arguments. Light: intensity, distance, decay, angle, shadow bias,
        shadow camera half-width, shadow map size. Scene: environmentIntensity. */
     float params[8];
@@ -58,6 +61,8 @@ ZeusThree zeusThreePrimitive(uint32_t type, float a, float b, float c, float d, 
    Pass NULL indices and zero indexCount for non-indexed triangles. */
 ZeusThree zeusThreeGeometry(const float *positions, size_t vertices, const uint32_t *indices, size_t indexCount,
                             const float *normals, const float *uv, const float *colors);
+/* Share the source mesh geometry without changing transforms or material. */
+bool zeusThreeSetGeometry(ZeusThree mesh, ZeusThree source);
 ZeusThree zeusThreeClone(ZeusThree node);
 ZeusThree zeusThreeRetain(ZeusThree node);
 void zeusThreeRelease(ZeusThree node);
@@ -66,7 +71,16 @@ bool zeusThreeRemove(ZeusThree parent, ZeusThree child);
 /* Children and parent are borrowed. Adding retains the child. */
 ZeusThree zeusThreeChild(ZeusThree node, uint32_t index);
 ZeusThree zeusThreeParent(ZeusThree node);
+/* Imported nodes use the same handles as ordinary scene nodes. Find and
+   bone lookup return borrowed handles. Name lengths include the final NUL. */
+uint32_t zeusThreeKind(ZeusThree node);
+size_t zeusThreeName(ZeusThree node, char *out, size_t room);
+uint32_t zeusThreeMaterialIndex(ZeusThree mesh);
+size_t zeusThreeMaterialName(ZeusThree mesh, char *out, size_t room);
+ZeusThree zeusThreeFind(ZeusThree root, const char *name);
+ZeusThree zeusThreeBone(ZeusThree mesh, uint32_t index);
 bool zeusThreeGet(ZeusThree node, ZeusThreeProperties *properties);
+bool zeusThreeRead(const ZeusThree *nodes, size_t count, ZeusThreeProperties *out);
 bool zeusThreeUpdate(const ZeusThreeProperties *properties, size_t count);
 /* Local XYZ conversions used by the C++ and Rust rotation properties. */
 void zeusThreeQuaternionFromEuler(const float rotation[3], float quaternion[4]);

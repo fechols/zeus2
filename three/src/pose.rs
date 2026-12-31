@@ -77,10 +77,16 @@ impl Pose {
     pub fn matrix(&self, i: u32) -> Matrix4 {
         self.scene.get(self.ids[i as usize]).unwrap().matrix_world
     }
-    pub fn palette<'a>(&'a self, s: &'a Skin) -> impl Iterator<Item = Matrix4> + 'a {
-        s.bones
-            .iter()
-            .map(|(i, inverse)| self.matrix(*i).multiply(&Matrix4 { elements: *inverse }))
+    /// Exchange local transforms with the live cartridge hierarchy. The mixer
+    /// only owns bound channels, so edits to other channels survive sampling.
+    pub fn set_local(&mut self, index: usize, src: &Object3D) {
+        let dst = self.scene.get_mut(self.ids[index]).unwrap();
+        dst.position = src.position;
+        dst.quaternion = src.quaternion;
+        dst.scale = src.scale;
+    }
+    pub fn local(&self, index: usize) -> &Object3D {
+        self.scene.get(self.ids[index]).unwrap()
     }
     /// Commands in zeus_three.h, in seconds. The game alone advances time.
     pub fn animate(&mut self, op: u32, clip: u32, other: u32, value: f64) -> Result<()> {

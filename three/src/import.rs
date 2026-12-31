@@ -13,6 +13,19 @@ pub trait Source {
     fn read(&mut self, uri: &str) -> Result<Vec<u8>>;
 }
 
+pub fn texture(bytes: &[u8], source: &mut impl Source, srgb: bool) -> Result<Image> {
+    let (width, height, pixels) = image::decode(bytes, source)?;
+    let mut image = Image {
+        width,
+        height,
+        pixels,
+        srgb,
+        sampling: Sampling::default(),
+    };
+    image.make_mips();
+    Ok(image)
+}
+
 pub fn load(bytes: &[u8], source: &mut impl Source) -> Result<Model> {
     limits::container(bytes, source)?;
     let mut doc = Document::from_bytes(bytes).map_err(|e| e.to_string())?;
@@ -72,6 +85,13 @@ pub fn load(bytes: &[u8], source: &mut impl Source) -> Result<Model> {
             "only triangle meshes are supported",
         )?;
         out.nodes.push(Node {
+            kind: match o.ty {
+                ObjectType::Group => 2,
+                ObjectType::Mesh => 3,
+                ObjectType::Bone => 11,
+                ObjectType::SkinnedMesh => 12,
+                _ => 13,
+            },
             name: node.name.clone(),
             parent,
             transform: Matrix4::compose(node.position, node.quaternion, node.scale).elements,
@@ -109,6 +129,8 @@ pub fn load(bytes: &[u8], source: &mut impl Source) -> Result<Model> {
     for m in &p.materials {
         let n = |key, default| m.num(key).unwrap_or(default) as f32;
         let [r, g, b] = m.color("color").map_or([1.; 3], |c| c.to_array());
+        check(m.name.len() <= 1024 && !m.name.contains('\0'), "bad material name")?;
+        out.material_names.push(m.name.clone());
         out.materials.push(Material {
             color: [r, g, b, n("opacity", 1.)],
             emissive: m

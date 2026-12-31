@@ -51,8 +51,13 @@ async fn test() -> Result<()> {
     bounds.setFromObject(&model.scene)?.getSize(&size);
     assert!((size.toArray()[1] - 3.95).abs() < 1e-4);
     let mixer = AnimationMixer::new(&model.scene);
+    let mesh = model.scene.getObjectByName("Robot").unwrap();
+    assert!(mesh.isSkinnedMesh() && mesh.material().is_some());
+    let claw = mesh.skeleton.getBoneByName("Claw").unwrap();
+    assert_eq!(claw.id(), model.scene.getObjectByName("Claw").unwrap().id());
     let sample = || {
-        let e = model.scene.skeleton.getBoneByName("Claw").unwrap().matrixWorld.elements;
+        model.scene.updateMatrixWorld().unwrap();
+        let e = claw.matrixWorld.get().elements;
         zeus::log(&format!("sample {} {} {} {}", e[0], e[1], e[12], e[13]));
     };
     let wave = mixer.clipAction(&model.animations[0]);
@@ -71,6 +76,17 @@ async fn test() -> Result<()> {
     sample();
     mixer.stopAllAction();
     sample();
+    claw.rotation.z.set(0.35);
+    claw.position.add(&Vector3::new(0.25, 0., 0.));
+    sample();
+    mesh.material().unwrap().borrow_mut().roughness = 0.375;
+    model.scene.updateMatrixWorld()?;
+    let mut material = std::mem::MaybeUninit::uninit();
+    unsafe {
+        assert!(zeus::sys::zeusThreeGet(mesh.id(), material.as_mut_ptr()));
+        assert_eq!(material.assume_init().params[2], 0.375);
+    }
+    let _png = TextureLoader(&renderer).loadAsync("stripes.png").await?;
 
     let texture = TextureLoader(&renderer).loadAsync("tile.ktx2").await?;
     let target = renderer.createRenderTarget(128, 128)?;

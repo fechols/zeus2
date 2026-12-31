@@ -383,3 +383,217 @@ declare module "zeus:pixi" {
         start():void; stop():void; render():void; destroy(options?:boolean|{children?:boolean}):void;
     }
 }
+
+/** Three.js r188 subset supplied by the player. See sdk/three.json. */
+declare module "three" {
+    export const REVISION:"188", FrontSide:0, DoubleSide:2, LoopOnce:2200, LoopRepeat:2201, LoopPingPong:2202;
+    export const NoColorSpace:"", SRGBColorSpace:"srgb", LinearSRGBColorSpace:"srgb-linear", EquirectangularReflectionMapping:303;
+    export const RepeatWrapping:1000, ClampToEdgeWrapping:1001, MirroredRepeatWrapping:1002;
+    export const NearestFilter:1003, NearestMipmapNearestFilter:1004, NearestMipmapLinearFilter:1005;
+    export const LinearFilter:1006, LinearMipmapNearestFilter:1007, LinearMipmapLinearFilter:1008;
+    export const WebGPUCoordinateSystem:2001;
+    export type ColorRepresentation = number|string|Color;
+    export class Color {
+        constructor(color?:ColorRepresentation);
+        constructor(r:number,g:number,b:number);
+        r:number; g:number; b:number; readonly isColor:true;
+        set(color:ColorRepresentation):this; setHex(hex:number):this; getHex():number;
+        setRGB(r:number,g:number,b:number):this; clone():Color;
+    }
+    export class Vector2 {
+        constructor(x?:number,y?:number);
+        x:number; y:number; set(x:number,y:number):this; setScalar(s:number):this; toArray():number[];
+    }
+    export class Vector3 {
+        constructor(x?:number,y?:number,z?:number);
+        x:number; y:number; z:number; set(x:number,y:number,z:number):this; setScalar(s:number):this;
+        add(v:Vector3):this; sub(v:Vector3):this; multiplyScalar(s:number):this;
+        dot(v:Vector3):number; length():number; normalize():this; applyMatrix4(m:Matrix4):this;
+        clone():Vector3; toArray():number[];
+    }
+    export class Euler {
+        constructor(x?:number,y?:number,z?:number,order?:string);
+        x:number; y:number; z:number; order:string; set(x:number,y:number,z:number,order?:string):this;
+    }
+    export class Quaternion {
+        constructor(x?:number,y?:number,z?:number,w?:number);
+        x:number; y:number; z:number; w:number;
+        set(x:number,y:number,z:number,w:number):this; setFromAxisAngle(axis:Vector3,angle:number):this;
+        toArray():number[];
+    }
+    export class Matrix4 {
+        elements:number[]; multiply(m:Matrix4):this; clone():Matrix4;
+    }
+    export class Object3D {
+        readonly isObject3D:true; readonly isMesh?:boolean; readonly isSkinnedMesh?:boolean; readonly isBone?:boolean;
+        readonly type:string; name:string; readonly position:Vector3; readonly quaternion:Quaternion;
+        readonly rotation:Euler; readonly scale:Vector3; parent:Object3D|null; children:Object3D[];
+        matrixWorld:Matrix4; visible:boolean; castShadow:boolean; receiveShadow:boolean;
+        add(...children:Object3D[]):this; remove(...children:Object3D[]):this;
+        traverse(callback:(object:Object3D)=>void):void; getObjectByName(name:string):Object3D|undefined;
+        clone(recursive?:boolean):this; lookAt(x:number,y:number,z:number):void; lookAt(target:Vector3):void;
+        updateMatrixWorld(force?:boolean):void; getWorldPosition(target:Vector3):Vector3;
+    }
+    export class Group extends Object3D { readonly isGroup:true }
+    export class Scene extends Object3D {
+        background:Color|null; environment:Texture|null; environmentIntensity:number;
+    }
+    export class PerspectiveCamera extends Object3D {
+        constructor(fov?:number,aspect?:number,near?:number,far?:number);
+        fov:number; aspect:number; near:number; far:number; projectionMatrix:Matrix4; updateProjectionMatrix():void;
+    }
+    export class OrthographicCamera extends Object3D {
+        constructor(left?:number,right?:number,top?:number,bottom?:number,near?:number,far?:number);
+        left:number; right:number; top:number; bottom:number; near:number; far:number;
+        projectionMatrix:Matrix4; updateProjectionMatrix():void;
+    }
+    export class AmbientLight extends Object3D {
+        constructor(color?:ColorRepresentation,intensity?:number);
+        color:Color; intensity:number;
+    }
+    export class DirectionalLight extends Object3D {
+        constructor(color?:ColorRepresentation,intensity?:number);
+        color:Color; intensity:number; target:Object3D; shadow:{mapSize:Vector2,bias:number,camera:OrthographicCamera};
+    }
+    export class HemisphereLight extends Object3D {
+        constructor(skyColor?:ColorRepresentation,groundColor?:ColorRepresentation,intensity?:number);
+        color:Color; intensity:number; groundColor:Color;
+    }
+    export class PointLight extends Object3D {
+        constructor(color?:ColorRepresentation,intensity?:number,distance?:number,decay?:number);
+        color:Color; intensity:number; distance:number; decay:number;
+    }
+    export class SpotLight extends Object3D {
+        constructor(color?:ColorRepresentation,intensity?:number,distance?:number,angle?:number,penumbra?:number,decay?:number);
+        color:Color; intensity:number; distance:number; decay:number; target:Object3D; angle:number; penumbra:number;
+    }
+    export class Box3 {
+        constructor(min?:Vector3,max?:Vector3);
+        min:Vector3; max:Vector3; setFromObject(o:Object3D,precise?:boolean):this;
+        getSize(target:Vector3):Vector3; getCenter(target:Vector3):Vector3; isEmpty():boolean;
+    }
+    export type TypedArray = Float32Array|Float64Array|Uint8Array|Uint8ClampedArray|Uint16Array|Uint32Array|Int8Array|Int16Array|Int32Array;
+    export class BufferAttribute {
+        constructor(array:TypedArray,itemSize:number,normalized?:boolean);
+        array:TypedArray; itemSize:number; count:number; version:number; set needsUpdate(value:boolean);
+        setX(index:number,value:number):this; setXYZ(index:number,x:number,y:number,z:number):this;
+    }
+    export class BufferGeometry {
+        index:BufferAttribute|null; attributes:Record<string,BufferAttribute>;
+        setAttribute(name:string,attribute:BufferAttribute):this; setIndex(index:BufferAttribute|number[]|null):this;
+        dispose():void;
+    }
+    export class BoxGeometry extends BufferGeometry {
+        constructor(width?:number,height?:number,depth?:number,widthSegments?:number,heightSegments?:number,depthSegments?:number);
+    }
+    export class PlaneGeometry extends BufferGeometry {
+        constructor(width?:number,height?:number,widthSegments?:number,heightSegments?:number);
+    }
+    export class SphereGeometry extends BufferGeometry {
+        constructor(radius?:number,widthSegments?:number,heightSegments?:number,phiStart?:number,phiLength?:number,thetaStart?:number,thetaLength?:number);
+    }
+    export class CylinderGeometry extends BufferGeometry {
+        constructor(top?:number,bottom?:number,height?:number,radialSegments?:number,heightSegments?:number,openEnded?:boolean,thetaStart?:number,thetaLength?:number);
+    }
+    export class ConeGeometry extends BufferGeometry {
+        constructor(radius?:number,height?:number,radialSegments?:number,heightSegments?:number,openEnded?:boolean,thetaStart?:number,thetaLength?:number);
+    }
+    export class TorusGeometry extends BufferGeometry {
+        constructor(radius?:number,tube?:number,radialSegments?:number,tubularSegments?:number,arc?:number,thetaStart?:number,thetaLength?:number);
+    }
+    export class Texture {
+        constructor(image?:unknown);
+        image:{width:number,height:number}; colorSpace:string; mapping:number; flipY:boolean;
+        wrapS:number; wrapT:number; minFilter:number; magFilter:number;
+        set needsUpdate(value:boolean); dispose():void;
+    }
+    export class RenderTarget {
+        constructor(width?:number,height?:number);
+        texture:Texture; width:number; height:number; setSize(width:number,height:number):void; dispose():void;
+    }
+    export interface MaterialOptions {
+        color?:ColorRepresentation; opacity?:number; alphaTest?:number; transparent?:boolean;
+        side?:number; map?:Texture|null; aoMap?:Texture|null; aoMapIntensity?:number; vertexColors?:boolean;
+    }
+    export interface StandardOptions extends MaterialOptions {
+        emissive?:ColorRepresentation; emissiveIntensity?:number; metalness?:number; roughness?:number; normalScale?:Vector2;
+        normalMap?:Texture|null; emissiveMap?:Texture|null; roughnessMap?:Texture|null; metalnessMap?:Texture|null;
+    }
+    export interface MaterialProperties {
+        name:string; visible:boolean; color:Color; opacity:number; alphaTest:number; transparent:boolean; side:number;
+        map:Texture|null; aoMap:Texture|null; aoMapIntensity:number; vertexColors:boolean;
+        set needsUpdate(value:boolean); clone():this; dispose():void;
+    }
+    export interface MeshBasicMaterial extends MaterialProperties {}
+    export class MeshBasicMaterial {
+        constructor(options?:MaterialOptions);
+        readonly isMeshBasicMaterial:true;
+    }
+    export interface MeshStandardMaterial extends MaterialProperties {}
+    export class MeshStandardMaterial {
+        constructor(options?:StandardOptions);
+        readonly isMeshStandardMaterial:true;
+        emissive:Color; emissiveIntensity:number; metalness:number; roughness:number; normalMap:Texture|null; normalScale:Vector2;
+        roughnessMap:Texture|null; metalnessMap:Texture|null; emissiveMap:Texture|null;
+    }
+    export type MeshMaterial = MeshBasicMaterial|MeshStandardMaterial;
+    export class Mesh<G extends BufferGeometry=BufferGeometry,M extends MeshMaterial=MeshMaterial> extends Object3D {
+        constructor(geometry?:G,material?:M);
+        readonly isMesh:true; geometry:G; material:M;
+    }
+    export class Bone extends Object3D { readonly isBone:true }
+    export class Skeleton {
+        constructor(bones?:Bone[],inverseBindMatrices?:Matrix4[]);
+        bones:Bone[]; boneInverses:Matrix4[]; getBoneByName(name:string):Bone|undefined;
+    }
+    export class SkinnedMesh extends Mesh {
+        readonly isSkinnedMesh:true; skeleton:Skeleton; bind(skeleton:Skeleton,bindMatrix?:Matrix4):void;
+    }
+    export class AnimationClip {
+        constructor(name?:string,duration?:number,tracks?:unknown[]);
+        name:string; duration:number;
+    }
+    export class AnimationMixer {
+        constructor(root:Object3D);
+        clipAction(clip:AnimationClip,root?:Object3D):AnimationAction;
+        update(seconds:number):this; setTime(seconds:number):this; stopAllAction():this;
+    }
+    export class AnimationAction {
+        constructor(mixer:AnimationMixer,clip:AnimationClip,root?:Object3D);
+        paused:boolean; time:number; timeScale:number; weight:number;
+        play():this; stop():this; reset():this; setLoop(mode:number,repetitions:number):this;
+        setEffectiveTimeScale(value:number):this; setEffectiveWeight(value:number):this;
+        crossFadeFrom(other:AnimationAction,seconds:number,warp?:boolean):this;
+        crossFadeTo(other:AnimationAction,seconds:number,warp?:boolean):this;
+    }
+    export class TextureLoader {
+        loadAsync(path:string,onProgress?:(e:ProgressEvent)=>void):Promise<Texture>;
+        load(path:string,onLoad?:(texture:Texture)=>void,onProgress?:(e:ProgressEvent)=>void,onError?:(e:unknown)=>void):Texture;
+    }
+}
+declare module "three/webgpu" {
+    export * from "three";
+    import {Object3D,PerspectiveCamera,OrthographicCamera,RenderTarget,Vector2} from "three";
+    export class WebGPURenderer {
+        constructor(options?:{canvas?:HTMLCanvasElement});
+        readonly domElement:HTMLCanvasElement; readonly coordinateSystem:number; readonly initialized:boolean;
+        autoClear:boolean; shadowMap:{enabled:boolean}; readonly backend:{readonly device:GPUDevice|undefined};
+        init():Promise<this>; dispose():Promise<void>;
+        setSize(width:number,height:number,updateStyle?:boolean):void; getSize(out:Vector2):Vector2;
+        setPixelRatio(value?:number):void; getPixelRatio():number; getDrawingBufferSize(out:Vector2):Vector2;
+        setAnimationLoop(callback:((ms:number)=>void)|null):Promise<void>;
+        getAnimationLoop():((ms:number)=>void)|null;
+        setRenderTarget(target:RenderTarget|null):void; getRenderTarget():RenderTarget|null;
+        render(scene:Object3D,camera:PerspectiveCamera|OrthographicCamera):void;
+        encode(scene:Object3D,camera:PerspectiveCamera|OrthographicCamera,encoder:GPUCommandEncoder,target:GPUTexture,load?:boolean):void;
+    }
+}
+declare module "three/addons/loaders/GLTFLoader.js" {
+    import {Group,AnimationClip} from "three";
+    export interface GLTF {scene:Group; scenes:Group[]; animations:AnimationClip[]}
+    export class GLTFLoader {
+        loadAsync(path:string,onProgress?:(e:ProgressEvent)=>void):Promise<GLTF>;
+        parseAsync(data:ArrayBuffer|string,path?:string):Promise<GLTF>;
+        load(path:string,onLoad:(model:GLTF)=>void,onProgress?:(e:ProgressEvent)=>void,onError?:(e:unknown)=>void):void;
+    }
+}

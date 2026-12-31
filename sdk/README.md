@@ -179,7 +179,7 @@ The native upload worker processes writes in order. Fulfillment means the write 
 | [`<av1.h>`](include/av1.h) | Read and seek local IVF, WebM, MP4 and fragmented MP4 video |
 | [`<zeus_vector.h>`](include/zeus_vector.h) | The SVG Vector Graphics Co-Processor: packed and live SVG drawings and immediate paths in a WebGPU frame |
 | [`<zeus_sprite.h>`](include/zeus_sprite.h) | The Sprite Co-Processor: textured sprites in a vector batch, sprite sheets, bitmap fonts and a path builder |
-| [`<zeus_three.h>`](include/zeus_three.h) and [`<three.hpp>`](include/three.hpp) | [Three.js r188 subset](three.md) for C, C++23 and Rust (`zeus::three`) |
+| [`<zeus_three.h>`](include/zeus_three.h) and [`<three.hpp>`](include/three.hpp) | [Three.js r188 subset](three.md) for C, C++23, Rust (`zeus::three`) and JavaScript (`three/webgpu`) |
 | [`<pixi.hpp>`](include/pixi.hpp) | [PixiJS's API](#pixijs) for C++23 over both devices. Rust has it as `zeus::pixi` |
 
 The C library is wasi-libc: `malloc`, `printf`, `pthread` and the rest are there. A game has no files but its own (through `fetchArrayBuffer`) and its saves, no network, and no clock but `performanceNow` and the C library's.
@@ -582,7 +582,7 @@ Compiling SVG is CPU work on the thread that calls. A drawing that changes every
 
 ## Three.js
 
-The console draws 3D scenes through the same Vulkan device as WebGPU. Start with [Orrery in C](examples/orrery/main.c) or [Automaton in C++23](examples/automaton/main.cpp) and [Rust](examples/automaton/main.rs). Automaton loads a skinned robot and advances its animation in the frame callback.
+The console draws 3D scenes through the same Vulkan device as WebGPU. Start with [Orrery in C](examples/orrery/main.c) or [JavaScript](examples/orrery/main.js). Automaton loads a skinned robot, traverses the imported meshes and advances its animation in [JavaScript](examples/automaton/main.js), [C++23](examples/automaton/main.cpp) and [Rust](examples/automaton/main.rs).
 
 Put `.glb` or `.gltf` files and their referenced buffers and images in `game/`. Both `zeus-cart pack` and `zeus-cart validate` check every model. Each original file is stored in checksummed Zstd frames. See the [Three.js guide](three.md) for the renderer, scene graph, model format, materials, lighting and shadow settings. The [shared API list](three.json) tracks the r188 subset.
 

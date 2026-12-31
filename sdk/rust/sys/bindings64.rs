@@ -7805,6 +7805,9 @@ pub const ZEUS_THREE_DIRECTIONAL: _bindgen_ty_7 = 7;
 pub const ZEUS_THREE_POINT: _bindgen_ty_7 = 8;
 pub const ZEUS_THREE_SPOT: _bindgen_ty_7 = 9;
 pub const ZEUS_THREE_HEMISPHERE: _bindgen_ty_7 = 10;
+pub const ZEUS_THREE_BONE: _bindgen_ty_7 = 11;
+pub const ZEUS_THREE_SKINNED_MESH: _bindgen_ty_7 = 12;
+pub const ZEUS_THREE_OBJECT: _bindgen_ty_7 = 13;
 pub type _bindgen_ty_7 = ::core::ffi::c_uint;
 pub const ZEUS_THREE_BOX: _bindgen_ty_8 = 1;
 pub const ZEUS_THREE_PLANE: _bindgen_ty_8 = 2;
@@ -7891,6 +7894,9 @@ unsafe extern "C" {
     ) -> ZeusThree;
 }
 unsafe extern "C" {
+    pub fn zeusThreeSetGeometry(mesh: ZeusThree, source: ZeusThree) -> bool;
+}
+unsafe extern "C" {
     pub fn zeusThreeClone(node: ZeusThree) -> ZeusThree;
 }
 unsafe extern "C" {
@@ -7912,7 +7918,36 @@ unsafe extern "C" {
     pub fn zeusThreeParent(node: ZeusThree) -> ZeusThree;
 }
 unsafe extern "C" {
+    pub fn zeusThreeKind(node: ZeusThree) -> u32;
+}
+unsafe extern "C" {
+    pub fn zeusThreeName(node: ZeusThree, out: *mut ::core::ffi::c_char, room: usize) -> usize;
+}
+unsafe extern "C" {
+    pub fn zeusThreeMaterialIndex(mesh: ZeusThree) -> u32;
+}
+unsafe extern "C" {
+    pub fn zeusThreeMaterialName(
+        mesh: ZeusThree,
+        out: *mut ::core::ffi::c_char,
+        room: usize,
+    ) -> usize;
+}
+unsafe extern "C" {
+    pub fn zeusThreeFind(root: ZeusThree, name: *const ::core::ffi::c_char) -> ZeusThree;
+}
+unsafe extern "C" {
+    pub fn zeusThreeBone(mesh: ZeusThree, index: u32) -> ZeusThree;
+}
+unsafe extern "C" {
     pub fn zeusThreeGet(node: ZeusThree, properties: *mut ZeusThreeProperties) -> bool;
+}
+unsafe extern "C" {
+    pub fn zeusThreeRead(
+        nodes: *const ZeusThree,
+        count: usize,
+        out: *mut ZeusThreeProperties,
+    ) -> bool;
 }
 unsafe extern "C" {
     pub fn zeusThreeUpdate(properties: *const ZeusThreeProperties, count: usize) -> bool;

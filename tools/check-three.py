@@ -253,7 +253,23 @@ def check(work):
             images.append([report["image_sha256"], demo["first_image_sha256"], demo["image_sha256"]])
     assert images[0] == images[1], images
     play(tests / "render.cpp", 3)
-    print("C++ and Rust render identical target, rest and animated frames")
+    native = work / "native.png"
+    (work / "layer.png").rename(native)
+    (game / "main.wasm").unlink()
+    shutil.copyfile(tests / "render.js", game / "main.js")
+    meta.update(kind="js", entry="main.js")
+    (game / "manifest.json").write_text(json.dumps(meta))
+    packed = work / "render-js.zcart"
+    run(cart, "pack", game, "-o", packed)
+    capture = work / "v8.png"
+    result = json.loads(run(bin_dir / "zeus2", packed, "--headless", "--data", work / "data",
+                            "--frames", "3", "--fixed-step", "16.666667", "--screenshot", capture))
+    assert not result["error"] and not result["errors"] and result["presented"], result
+    check_render(capture)
+    probes = [((i + .5)/8, y) for y in (.175, .5, .825) for i in range(8)]
+    for a, b in zip(read_pixels(native, probes), read_pixels(capture, probes)):
+        assert max(abs(x-y) for x,y in zip(a,b)) <= 2, (a,b)
+    print("C++ and Rust match exactly. JavaScript matches the native render probes.")
 
 
 if __name__ == "__main__":

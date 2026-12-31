@@ -44,6 +44,7 @@ WORKSPACE_TEXTS = {
 }
 # Compiled in from source that is not a Cargo package's own.
 NATIVE = [
+    ("Three.js r188", "MIT", ROOT / "assets/three-LICENSE.txt"),
     ("V8", "BSD-3-Clause", ROOT / "assets/v8-LICENSE.txt"),
     ("V8 notices", "see text", ROOT / "assets/v8-LICENSE.v8.txt"),
     ("V8 Strongtalk", "see text", ROOT / "assets/v8-LICENSE.strongtalk.txt"),
@@ -57,7 +58,7 @@ NATIVE = [
     ("Opus (built by opusic-sys)", "BSD-3-Clause", ROOT / "assets/opus-COPYING.txt"),
 ]
 # Those only the player has: the packer has no window, font or sound.
-PLAYER = ("V8", "SDL", "Noto Sans", "web-audio-api", "Opus", "AMD FidelityFX")
+PLAYER = ("Three.js", "V8", "SDL", "Noto Sans", "web-audio-api", "Opus", "AMD FidelityFX")
 TEXTS = re.compile(r"^(licen[sc]e|copying|notice|unlicense)", re.I)
 
 

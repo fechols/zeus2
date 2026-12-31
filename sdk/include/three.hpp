@@ -186,6 +186,9 @@ class BufferGeometry {
 
   public:
     BufferGeometry() = default;
+    static Ref<BufferGeometry> imported(ZeusThree mesh) {
+        return Ref<BufferGeometry>(new BufferGeometry(zeusThreeRetain(mesh)));
+    }
     BufferGeometry &setAttribute(std::string name, BufferAttribute attribute) {
         attributes[std::move(name)] = std::move(attribute);
         geometry = {};
@@ -196,7 +199,7 @@ class BufferGeometry {
         geometry = {};
         return *this;
     }
-    ZeusThree instantiate() {
+    ZeusThree source() {
         if (!geometry) {
             auto &pos = attributes["position"];
             if (pos.itemSize != 3 || pos.array.empty() || pos.array.size() % 3)
@@ -214,8 +217,9 @@ class BufferGeometry {
             geometry = decltype(geometry)(zeusThreeGeometry(pos.array.data(), n, indices.data(), indices.size(),
                                                             data("normal"), data("uv"), data("color")));
         }
-        return geometry ? zeusThreeClone(geometry.get()) : 0;
+        return geometry.get();
     }
+    ZeusThree instantiate() { return source() ? zeusThreeClone(geometry.get()) : 0; }
 };
 struct BoxGeometry : BufferGeometry {
     BoxGeometry(float width = 1, float height = 1, float depth = 1)
@@ -249,6 +253,8 @@ struct Material {
     int side{FrontSide};
     Ref<Texture> map, normalMap, roughnessMap, metalnessMap, emissiveMap, aoMap;
     bool basic{};
+    float normalScale{1}, aoMapIntensity{1};
+    std::string name;
 };
 struct MeshStandardMaterial : Material {
     explicit MeshStandardMaterial(Material params = {}) : Material(params) {}
@@ -268,12 +274,16 @@ class Object3D {
     uint32_t kind;
     Object3D(uint32_t type, ZeusThree owned) : kind(type), id(owned) {}
     friend class WebGPURenderer;
+    friend struct GLTFLoader;
     virtual Object3D *lightTarget() const { return nullptr; }
     virtual void write(ZeusThreeProperties &p) const {}
     virtual Ref<Object3D> duplicate() const { return Ref<Object3D>(new Object3D(kind, zeusThreeClone(id))); }
 
   public:
     const ZeusThree id;
+    const bool isMesh = kind == ZEUS_THREE_MESH || kind == ZEUS_THREE_SKINNED_MESH;
+    const bool isBone = kind == ZEUS_THREE_BONE;
+    const bool isSkinnedMesh = kind == ZEUS_THREE_SKINNED_MESH;
     std::string name;
     Vector3 position, scale{1, 1, 1};
     detail::ObjectEuler rotation{orientation};
@@ -353,6 +363,26 @@ class Object3D {
         write(p);
         return p;
     }
+    void readTransform(const ZeusThreeProperties &p) {
+        position.set(p.position[0], p.position[1], p.position[2]);
+        scale.set(p.scale[0], p.scale[1], p.scale[2]);
+        quaternion.set(p.quaternion[0], p.quaternion[1], p.quaternion[2], p.quaternion[3]);
+    }
+    // Send edits before sampling. Read animated local channels back so the
+    // next render cannot overwrite them with the previous frame's transforms.
+    void animate(uint32_t op, uint32_t clip, uint32_t other, double value) {
+        std::vector<ZeusThreeProperties> data;
+        std::vector<ZeusThree> ids;
+        traverse([&](Object3D &o) {
+            ids.push_back(o.id);
+            data.push_back(o.properties());
+        });
+        if (zeusThreeUpdate(data.data(), data.size()) && zeusThreeAnimate(id, op, clip, other, value) &&
+            zeusThreeRead(ids.data(), ids.size(), data.data())) {
+            size_t i = 0;
+            traverse([&](Object3D &o) { o.readTransform(data[i++]); });
+        }
+    }
     void updateMatrixWorld(bool force = false) {
         std::vector<ZeusThreeProperties> data;
         std::vector<ZeusThree> ids;
@@ -400,7 +430,10 @@ struct Box3 {
     }
     Vector3 &getSize(Vector3 &out) const { return isEmpty() ? out.setScalar(0) : (out = max).sub(min); }
 };
-struct Group : Object3D {};
+struct Group : Object3D {
+    Group() = default;
+    explicit Group(ZeusThree owned) : Object3D(ZEUS_THREE_GROUP, owned) {}
+};
 struct Scene : Object3D {
     Color background{0};
     Ref<Texture> environment;
@@ -422,9 +455,18 @@ struct Scene : Object3D {
 struct Mesh : Object3D {
     Ref<BufferGeometry> geometry;
     Ref<Material> material;
+    mutable ZeusThree boundGeometry{};
+    Mesh(uint32_t kind, ZeusThree owned, Ref<Material> m)
+        : Object3D(kind, owned), geometry(BufferGeometry::imported(owned)), material(std::move(m)),
+          boundGeometry(owned) {}
     explicit Mesh(Ref<BufferGeometry> g, Ref<Material> m = make<MeshBasicMaterial>())
-        : Object3D(ZEUS_THREE_MESH, g ? g->instantiate() : 0), geometry(g), material(m) {}
+        : Object3D(ZEUS_THREE_MESH, g ? g->instantiate() : 0), geometry(g), material(m),
+          boundGeometry(g ? g->source() : 0) {}
     void write(ZeusThreeProperties &p) const override {
+        if (auto source = geometry ? geometry->source() : 0; source && source != boundGeometry) {
+            if (zeusThreeSetGeometry(id, source))
+                boundGeometry = source;
+        }
         if (!material)
             return;
         auto &m = *material;
@@ -440,6 +482,8 @@ struct Mesh : Object3D {
         p.params[1] = m.metalness;
         p.params[2] = m.roughness;
         p.params[3] = m.alphaTest;
+        p.params[4] = m.normalScale;
+        p.params[5] = m.aoMapIntensity;
         int i = 0;
         for (auto &t : {m.map, m.normalMap, m.roughnessMap, m.metalnessMap, m.emissiveMap, m.aoMap})
             p.maps[i++] = raw(t);
@@ -547,39 +591,122 @@ struct SpotLight : Light {
     }
 };
 
-struct Bone {
-    std::string name;
-    Matrix4 matrixWorld;
+struct Bone : Object3D {
+    Bone() : Object3D(ZEUS_THREE_BONE) {}
+    explicit Bone(ZeusThree owned) : Object3D(ZEUS_THREE_BONE, owned) {}
+    Ref<Object3D> duplicate() const override { return make<Bone>(zeusThreeClone(id)); }
 };
 struct Skeleton {
-    ZeusThree root;
-    std::optional<Bone> getBoneByName(const std::string &name) const {
-        Bone bone{name};
-        if (!zeusThreeModelMatrix(root, name.c_str(), bone.matrixWorld.elements.data()))
-            return {};
-        return bone;
+    std::vector<std::weak_ptr<Bone>> bones;
+    Ref<Bone> getBoneByName(std::string_view name) const {
+        for (auto &ref : bones) {
+            if (auto b = ref.lock(); b && b->name == name)
+                return b;
+        }
+        return {};
     }
 };
-struct SkinnedMesh : Object3D {
+struct SkinnedMesh : Mesh {
     Skeleton skeleton;
-    explicit SkinnedMesh(ZeusThree owned) : Object3D(ZEUS_THREE_MESH, owned), skeleton{owned} {}
-    Ref<Object3D> duplicate() const override { return make<SkinnedMesh>(zeusThreeClone(id)); }
+    SkinnedMesh(ZeusThree owned, Ref<Material> m) : Mesh(ZEUS_THREE_SKINNED_MESH, owned, std::move(m)) {}
+    Ref<Object3D> duplicate() const override {
+        auto copy = make<SkinnedMesh>(zeusThreeClone(id), material);
+        copy->skeleton = skeleton;
+        copy->geometry = geometry;
+        return copy;
+    }
 };
 struct AnimationClip {
     std::string name;
     uint32_t index;
 };
 struct GLTF {
-    Ref<SkinnedMesh> scene;
+    Ref<Group> scene;
     std::vector<AnimationClip> animations;
 };
 struct GLTFLoader {
+  private:
+    struct Import {
+        std::map<uint32_t, Ref<Material>> materials;
+        std::map<ZeusThree, Ref<Bone>> bones;
+        std::vector<Ref<SkinnedMesh>> skins;
+        Ref<Material> material(ZeusThree id, const ZeusThreeProperties &p) {
+            auto &cached = materials[zeusThreeMaterialIndex(id)];
+            if (cached)
+                return cached;
+            Material m;
+            char name[1025]{};
+            zeusThreeMaterialName(id, name, sizeof name);
+            m.name = name;
+            m.color = p.color;
+            m.emissive = p.secondary;
+            m.transparent = p.flags & ZEUS_THREE_TRANSPARENT;
+            m.side = p.flags & ZEUS_THREE_DOUBLE_SIDE ? DoubleSide : FrontSide;
+            m.opacity = p.params[0];
+            m.metalness = p.params[1];
+            m.roughness = p.params[2];
+            m.alphaTest = p.params[3];
+            m.normalScale = p.params[4];
+            m.aoMapIntensity = p.params[5];
+            size_t i = 0;
+            for (auto *map : {&m.map, &m.normalMap, &m.roughnessMap, &m.metalnessMap, &m.emissiveMap, &m.aoMap}) {
+                if (auto tex = p.maps[i++]) {
+                    wgpuTextureAddRef(tex);
+                    *map = make<Texture>(tex);
+                }
+            }
+            if (p.flags & ZEUS_THREE_BASIC)
+                cached = make<MeshBasicMaterial>(m);
+            else
+                cached = make<MeshStandardMaterial>(m);
+            return cached;
+        }
+        Ref<Object3D> node(ZeusThree id) {
+            ZeusThreeProperties p{};
+            zeusThreeGet(id, &p);
+            auto kind = zeusThreeKind(id);
+            Ref<Object3D> obj;
+            if (kind == ZEUS_THREE_BONE)
+                obj = bones[id] = make<Bone>(id);
+            else if (kind == ZEUS_THREE_SKINNED_MESH) {
+                auto mesh = make<SkinnedMesh>(id, material(id, p));
+                skins.push_back(mesh);
+                obj = mesh;
+            } else if (kind == ZEUS_THREE_MESH)
+                obj = make<Mesh>(kind, id, material(id, p));
+            else if (kind == ZEUS_THREE_GROUP)
+                obj = make<Group>(id);
+            else
+                obj = Ref<Object3D>(new Object3D(kind, id));
+            char name[1025]{};
+            zeusThreeName(id, name, sizeof name);
+            obj->name = name;
+            obj->readTransform(p);
+            for (uint32_t i = 0; auto child = zeusThreeChild(id, i++);) {
+                auto next = node(zeusThreeRetain(child));
+                next->parent = obj.get();
+                obj->children.push_back(std::move(next));
+            }
+            return obj;
+        }
+        Ref<Group> scene(ZeusThree id) {
+            auto root = std::static_pointer_cast<Group>(node(id));
+            for (auto &mesh : skins) {
+                for (uint32_t i = 0; auto bone = zeusThreeBone(mesh->id, i++);)
+                    mesh->skeleton.bones.push_back(bones.at(bone));
+            }
+            root->updateMatrixWorld();
+            return root;
+        }
+    };
+
+  public:
     zeus::Future<GLTF> loadAsync(const std::string &url) const {
         return {zeusThreeLoadAsync(url.c_str()), [](WebPromise p) -> zeus::Result<GLTF> {
                     auto id = webPromiseTakeThreeModel(p);
                     if (!id)
                         return std::unexpected(WEB_INVALID);
-                    GLTF gltf{make<SkinnedMesh>(id)};
+                    GLTF gltf{Import{}.scene(id)};
                     auto count = zeusThreeClipCount(id);
                     for (uint32_t i = 0; i < count; i++) {
                         size_t n = zeusThreeClipName(id, i, nullptr, 0);
@@ -597,7 +724,7 @@ class AnimationAction {
     Ref<Object3D> root;
     uint32_t index;
     AnimationAction &command(uint32_t op, double value = 0, uint32_t other = 0) {
-        zeusThreeAnimate(root->id, op, index, other, value);
+        root->animate(op, index, other, value);
         return *this;
     }
 
@@ -632,15 +759,15 @@ class AnimationMixer {
         return actions.try_emplace(clip.index, root, clip.index).first->second;
     }
     AnimationMixer &update(double dt) {
-        zeusThreeAnimate(root->id, ZEUS_THREE_UPDATE, 0, 0, dt);
+        root->animate(ZEUS_THREE_UPDATE, 0, 0, dt);
         return *this;
     }
     AnimationMixer &setTime(double t) {
-        zeusThreeAnimate(root->id, ZEUS_THREE_SET_TIME, 0, 0, t);
+        root->animate(ZEUS_THREE_SET_TIME, 0, 0, t);
         return *this;
     }
     AnimationMixer &stopAllAction() {
-        zeusThreeAnimate(root->id, ZEUS_THREE_STOP_ALL, 0, 0, 0);
+        root->animate(ZEUS_THREE_STOP_ALL, 0, 0, 0);
         return *this;
     }
 };

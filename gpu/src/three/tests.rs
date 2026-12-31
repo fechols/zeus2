@@ -50,6 +50,55 @@ fn property_batch_is_atomic_and_checks_guest_ranges() {
 }
 
 #[test]
+fn wide_properties_round_trip_and_reject_truncated_handles() {
+    struct Wide(Ram);
+    impl Memory for Wide {
+        fn wide(&self) -> bool {
+            true
+        }
+        fn read(&self, addr: u64, len: usize) -> Option<Vec<u8>> {
+            self.0.read(addr, len)
+        }
+        fn write(&self, addr: u64, bytes: &[u8]) -> bool {
+            self.0.write(addr, bytes)
+        }
+    }
+    let ram = Wide(Ram::new());
+    let Some((mut e, _, _)) = engine(&ram.0) else { return };
+    let mut three = |args: &[u64]| e.call(&ram, spec::THREE, args);
+    let id = three(&[1, 2]);
+    let p = ram.0.bytes(&[0; 320]);
+    assert_eq!(three(&[10, id, p]), 1);
+    assert!(ram.write(p + 64, &1.25f32.to_le_bytes()));
+    assert_eq!(three(&[9, p, 1]), 1);
+    let ids = ram.0.bytes(&[id as u32, id as u32].map(u32::to_le_bytes).concat());
+    assert_eq!(three(&[23, ids, 2, p]), 1);
+    assert_eq!(ram.read(p + 160 + 64, 4).unwrap(), 1.25f32.to_le_bytes());
+    assert!(ram.write(p + 60, &1u32.to_le_bytes()));
+    assert_eq!(three(&[9, p, 1]), 0);
+    assert_eq!(three(&[6, id]), 1);
+}
+
+#[test]
+fn replacing_geometry_keeps_it_alive_until_the_last_mesh_is_released() {
+    let ram = Ram::new();
+    let Some((mut e, _, _)) = engine(&ram) else { return };
+    let before = e.vram_held();
+    let one = 1f32.to_bits() as u64;
+    let mut three = |args: &[u64]| e.call(&ram, spec::THREE, args);
+    let mesh = three(&[2, 1, one, one, one, 0, 0]);
+    let source = three(&[2, 2, one, one, 0, 0, 0]);
+    assert_eq!(three(&[24, mesh, source]), 1);
+    let copy = three(&[4, mesh]);
+    assert_eq!(three(&[6, source]), 1);
+    assert_eq!(three(&[24, mesh, source]), 0);
+    assert_eq!(three(&[6, mesh]), 1);
+    assert!(e.vram_held() > before);
+    assert_eq!(e.call(&ram, spec::THREE, &[6, copy]), 1);
+    assert_eq!(e.vram_held(), before);
+}
+
+#[test]
 fn instance_memory_uses_aggregate_pages_and_refunds_failures() {
     struct Budget(Arc<Mutex<u64>>);
     impl SharedBudget for Budget {
