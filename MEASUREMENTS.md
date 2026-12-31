@@ -2,9 +2,55 @@
 
 ## V8 player sizes
 
-These size and timing results cover the V8 build before the updated boot badge and the integration of Apple silicon and threers. Remeasure the combined player before release.
+December 31, 2026. We built the players from [`d4c8620`](https://github.com/fechols/zeus2/commit/d4c8620fa5f1abc286beee02fb98fdc51d764a8d) with the [1 GiB JavaScript heap limit](sdk/js/README.md#memory), the updated V8 boot badge and the threers renderer. These players embed V8 158.1.0 with pointer compression and the V8 sandbox. The default distribution build optimizes Rust and native code for size with fat LTO and a single Rust codegen unit. UPX 5.3.1 packs a separate copy. The build verifies an exact unpacking round trip. Each result is one executable, excluding licence files and the developer packer.
 
-December 31, 2026. These players embed V8 158.1.0 with pointer compression and the V8 sandbox. The default distribution build uses Rust and native optimization for size, fat LTO and a single Rust codegen unit. UPX 5.3.1 packs a separate copy. The build verifies an exact unpacking round trip. Each result is one executable, excluding licence files and the developer packer.
+| Platform | Before packing, bytes | Packed, bytes |
+| --- | ---: | ---: |
+| Windows x86-64-v3 | 63,658,496 | 21,591,552 |
+| Linux x86-64-v3 | 67,365,984 | 21,777,296 |
+| Pi 5 AArch64 | 63,978,336 | 20,315,384 |
+
+The Windows limit is 69,000,000 bytes before packing. This build has 5,341,504 bytes of headroom.
+
+~~~sh
+python tools/build.py --out target/dist
+python tools/build.py --platform pi --out target/dist-pi
+~~~
+
+The first command runs on Windows or Linux. The Linux x64 build used WSL. The second command cross-compiles on Linux with the Pi sysroot. The packed Windows and Linux players produced identical boot screenshots using SDL’s dummy display. The Pi cross-build passed the packaging checks. The Windows player also passed [the shipped Chopper 2 v0.2.2 compatibility check](RELEASE_REVIEW.md#v8-migration-and-shipped-wasm32-cartridges).
+
+## Turbo memory
+
+The packed Windows player at `e2b8e55` ran these headless checks with two Turbo ranks. All ranks share [one cartridge budget](sdk/README.md#turbo-cartridges) of 80% of physical RAM. Each rank has its own address space. The wasm64 ceiling is 16 GiB per linear memory. That build used a 256 MiB V8 heap limit per JavaScript rank. The [current limit](sdk/js/README.md#memory) is 1 GiB. Binary buffers have separate backing storage and still consume memory.
+
+| Test per rank | Result |
+| --- | --- |
+| Native wasm64 with 4 GiB + 64 KiB of linear memory | Both ranks wrote their own value at offset `0x100000100`, synchronized and read it back. |
+| JavaScript with a declared wasm64 helper of the same size | Both ranks checked bytes below and above 4 GiB and at the last byte through a `Uint8Array`. |
+| JavaScript with a standalone `ArrayBuffer` or `SharedArrayBuffer` | A single 4 GiB + 64 KiB allocation failed. Keeping five 1 GiB buffers also hit the V8 heap limit. |
+
+The address checks touched a few locations. They do not measure sustained use of 4 GiB of physical RAM per rank. The native probe used a previously built `libzeus64.a` because the merged SDK’s `ZeusThreeProperties` size check blocked a clean wasm64 build.
+
+For an object allocation check, each rank created two containers of 200,000 [`zeus:pixi` sprites](runtime/src/engine/js/pixi.js) with individual labels and transforms. Both ranks kept all 400,000 sprites live through three transform updates. In a separate run, each rank loaded one 400,000-sprite container and the game hit the V8 heap limit while loading another. The sprites used `Texture.EMPTY`. The test covered allocation and updates only. A game also needs space for its assets and other state, especially while loading a new scene.
+
+### JavaScript heap limits
+
+A separate Windows `checks` build varied the V8 maximum while keeping the initial setting at zero. A minimal Turbo cartridge with two ranks reported **1.25 MiB of physical V8 heap per rank** at the first JavaScript checkpoint with each maximum. That measurement excludes the rest of the player. The player now uses the 1 GiB maximum for JavaScript game entries and Turbo ranks. Workers and AudioWorklets retain their 256 MiB limit.
+
+In the same test build, both ranks retained one scene while loading a second, then updated all sprites three times. Each cell describes one run with empty textures and no rendering.
+
+| Sprites per rank across both scenes | 256 MiB | 512 MiB | 1 GiB |
+| --- | --- | --- | --- |
+| 400,000 + 400,000 | Hit heap limit | Passed | Passed |
+| 600,000 + 600,000 | Hit heap limit | Hit heap limit | Passed |
+
+The two-rank worker’s peak working set for 800,000 sprites per rank was 1,102 MiB with the 512 MiB limit and 1,201 MiB with the 1 GiB limit. A higher ceiling allows V8 to grow further under load. These Windows results do not predict frame rates or memory use on the Pi.
+
+The updated packed Windows and Linux players completed both two-rank sprite tests, including 1.2 million live sprites per rank. The [array test](tests/js/heap.js) held 640 MiB of elements in an ordinary JavaScript game and then in each of two simultaneous Turbo ranks on both platforms. Run `python tools/check-js.py --large-heap` to include it in the JavaScript checks. Each player stopped a separate test that tried to keep 1,280 MiB live on a single heap. Both players also passed the two high-address Wasm checks above. The Linux runs used WSL and software Vulkan.
+
+## JavaScript and Wasm on V8
+
+The timing runs below predate the updated boot badge and the integration of Apple silicon and threers. The earlier packed players had these sizes.
 
 | Platform | Before packing, bytes | Packed, bytes |
 | --- | ---: | ---: |
@@ -12,16 +58,7 @@ December 31, 2026. These players embed V8 158.1.0 with pointer compression and t
 | Linux x86-64-v3 | 66,387,040 | 21,375,880 |
 | Pi 5 AArch64 | 63,126,368 | 19,929,956 |
 
-The Windows limit is 69,000,000 bytes before packing. That gives the measured player 10% headroom rounded up to the next decimal MB. The default build checks the unpacked player and reports both sizes.
-
-~~~sh
-python tools/build.py --out target/dist
-python tools/build.py --platform pi --out target/dist-pi
-~~~
-
-The first command runs on the target Windows or Linux host. The Pi result used the second command on Linux with the Pi sysroot. The packed Windows and Linux players ran the JS checks. The packed Pi 5 build ran the JS starter, SPIR-V, media, Workers, AudioWorklets, declared helpers, four-rank Turbo and native wasm64 cartridges on a 2 GB Pi 5.
-
-## JavaScript and Wasm on V8
+The earlier Windows and Linux players ran the JS checks. The earlier Pi 5 build ran the JS starter, SPIR-V, media, Workers, AudioWorklets, declared helpers, four-rank Turbo and native wasm64 cartridges on a 2 GB Pi 5.
 
 December 31, 2026. Each pair below shows **C or C++ compiled to wasm32 / JavaScript**. The examples use the same assets and predeclared shaders. Both cartridges use the packed player on that platform. Each observation covers one six-second run per game. Use these short runs to identify issues for investigation. They do not establish a stable speed ratio or cover every SDK call.
 
@@ -601,7 +638,7 @@ Zap now keeps a loop constant in a spare preserved register, at most one per reg
 
 #### Paired comparisons
 
-The [runner](tools/benchmark-zap.py) alternates which build goes first. Both windowed players used a 1280 × 720 window, a 1920 × 1080 picture and shared presentation. Windows used 15 ranks at 120 Hz and the Pi used four at 60 Hz. The game targets 60 FPS. Rank 1 CPU time per fresh picture is estimated from thread counters sampled every 50 ms. Values in the tables are per-build medians. Percentage changes use the median of ratios within pairs, so they can differ from the ratio of the two medians.
+The [runner](https://github.com/fechols/zeus2/blob/c3cb54d/tools/benchmark-zap.py) alternates which build goes first. Both windowed players used a 1280 × 720 window, a 1920 × 1080 picture and shared presentation. Windows used 15 ranks at 120 Hz and the Pi used four at 60 Hz. The game targets 60 FPS. Rank 1 CPU time per fresh picture is estimated from thread counters sampled every 50 ms. Values in the tables are per-build medians. Percentage changes use the median of ratios within pairs, so they can differ from the ratio of the two medians.
 
 The game score combines p95 picture interval and render CPU time per fresh picture with a geometric mean. The overall score gives equal weight to the game and the geometric mean of all 13 kernels. Lower times are better. The compiler budget is a 5% increase per machine. Physics, headless runs, the adaptive game and the suite without `interp` are separate checks.
 
@@ -693,7 +730,7 @@ These are whole function sizes in bytes from `bench --compile --dump`, including
 
 #### Paired comparisons
 
-The [runner](tools/benchmark-zap.py) used the same fixed Standard scene, shared presentation and scoring as the preceding comparison. Each machine ran seven alternating pairs of flights, five physics pairs, eleven pairs of interruptible game compilations and five pairs of the complete kernel suite. The Pi ran 30-second flights. Other desktop jobs interrupted every initial 30-second Windows flight, so the Windows comparison used 16 seconds per flight. Runs that overlapped other detected games or builds were retried. The tables show per-build medians and the median of the change within each pair. Lower times are faster.
+The [runner](https://github.com/fechols/zeus2/blob/c3cb54d/tools/benchmark-zap.py) used the same fixed Standard scene, shared presentation and scoring as the preceding comparison. Each machine ran seven alternating pairs of flights, five physics pairs, eleven pairs of interruptible game compilations and five pairs of the complete kernel suite. The Pi ran 30-second flights. Other desktop jobs interrupted every initial 30-second Windows flight, so the Windows comparison used 16 seconds per flight. Runs that overlapped other detected games or builds were retried. The tables show per-build medians and the median of the change within each pair. Lower times are faster.
 
 | Game compilation | Before | After | Paired change | Native bytes before | Native bytes after |
 | --- | ---: | ---: | ---: | ---: | ---: |
