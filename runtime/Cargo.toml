@@ -10,7 +10,8 @@ canary = ["zap/canary"]
 
 [dependencies]
 zap = { path = "../zap" }
-zeus-cart = { path = "../cart" }
+zeus-cart = { path = "../cart", features = ["models"] }
+zeus-three = { path = "../three" }
 zeus-gpu = { path = "../gpu" }
 zeus-audio = { path = "../audio" }
 zeus-video = { path = "../video" }

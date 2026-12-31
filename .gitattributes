@@ -3,6 +3,7 @@
 *.ttf binary
 *.ttc binary
 *.zcart binary
+*.glb binary
 *.wasm binary
 *.spv binary
 *.ktx2 binary

@@ -1264,3 +1264,64 @@ A mote is 48×48 pixels, alpha blended, and all of them overlap in the lower two
 - **Antialiasing costs fill rate too.** With `antialias` 5,000 motes fall to 54.6 FPS. 20,000 small ones still hold 59.98.
 - **The scene costs the game little.** A `Sprite` object for every mote, or the Rust layer, changes the rate by about 2 FPS at 10,000 and nothing below the fill limit. The render thread column is for the sRGB particle runs. Past one batch of about 23,800 sprites the layer records further batches into the same picture.
 
+## Direct glTF loading
+
+On a 2 GB Pi 5 the skinned Automaton rig took **1.84 ms** to load from either GLB or split glTF. The GLB with a 1024 × 1024 PNG took **47.49 ms**. The player now decodes that PNG and generates the mip chain on the asset worker. The textured cartridge shrank by 69% and the worker's peak resident memory fell by about 10 MiB compared with the earlier offline conversion. Load textures before the first frame that needs them.
+
+### Method
+
+[benchmark-three.py](tools/benchmark-three.py) times the await of `GLTFLoader.loadAsync` after renderer initialization. That interval includes reading model resources, parsing, texture preparation and submitting uploads. `startup_ms` measures through receipt of the first picture, including the console's cartridge checks. The worker peak is the process high-water mark sampled every 12 ms over the full run, using Windows peak working set or Linux `VmHWM`. It includes the runtime, graphics driver and shared pages. It excludes the parent process and discrete GPU memory.
+
+Each row uses six fresh release processes, headless at 1280 × 720, 100 frames at a fixed 16.666667 ms simulation step. The first launch is shown separately. Other columns are medians of the following five runs. Filesystem and driver caches were left intact. The earlier rows used the same example, camera and load timer with the pre-change player, SDK and offline model converter. Treat small startup and frame-time differences as run-to-run variation. Linux ran on Mesa software Vulkan in WSL on the same Ryzen 9 5900XT desktop as the Windows RTX 5080 tests. Pi 5 used V3D.
+
+| System | Model | First load / startup (ms) | Load (ms) | Startup (ms) | Worker peak (KiB) | Frame p50 / p95 (µs) |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| Pi 5 | Earlier rig | 1.63 / 760 | 1.54 | 479 | 77,056 | 4,035 / 5,618 |
+| Pi 5 | GLB | 1.71 / 485 | 1.84 | 473 | 70,928 | 4,005 / 5,697 |
+| Pi 5 | glTF + BIN | 1.57 / 484 | 1.84 | 480 | 70,848 | 3,988 / 6,064 |
+| Pi 5 | Earlier textured | 18.22 / 482 | 19.47 | 499 | 88,656 | 4,018 / 5,606 |
+| Pi 5 | Textured GLB | 48.04 / 530 | 47.49 | 525 | 78,304 | 3,808 / 5,249 |
+| Windows | Earlier rig | 1.75 / 478 | 1.70 | 439 | 193,028 | 1,319 / 1,740 |
+| Windows | GLB | 1.37 / 449 | 1.23 | 444 | 193,308 | 1,340 / 1,757 |
+| Windows | glTF + BIN | 1.21 / 474 | 1.24 | 446 | 193,400 | 1,386 / 1,721 |
+| Windows | Earlier textured | 14.58 / 444 | 13.10 | 508 | 199,884 | 1,507 / 1,957 |
+| Windows | Textured GLB | 31.06 / 471 | 31.25 | 482 | 194,568 | 1,378 / 1,728 |
+| Linux | Earlier rig | 2.27 / 943 | 1.46 | 754 | 163,860 | 12,360 / 17,885 |
+| Linux | GLB | 5.25 / 626 | 5.57 | 533 | 166,044 | 8,905 / 13,875 |
+| Linux | glTF + BIN | 5.44 / 532 | 5.40 | 533 | 162,712 | 8,866 / 13,389 |
+| Linux | Earlier textured | 115.56 / 762 | 94.28 | 689 | 185,948 | 10,911 / 16,801 |
+| Linux | Textured GLB | 120.26 / 680 | 110.72 | 644 | 178,168 | 9,223 / 14,168 |
+
+The original GLB is 72,312 bytes. Its final picture matched the split model and earlier rig on each device. [The textured fixture](tests/three/fixtures.py) is 472,344 bytes. Its pixels changed with the sampler and sRGB mip fixes. The texture is synthetic and highly compressible. Other textures will have different compression ratios and decode costs.
+
+| Model | Earlier cartridge (bytes) | Direct cartridge (bytes) | Model GPU allocation (bytes) |
+| --- | ---: | ---: | ---: |
+| GLB | 279,293 | 282,418 | 90,720 |
+| glTF + BIN | — | 282,209 | 90,720 |
+| Textured GLB | 1,003,037 | 312,352 | 5,683,124 |
+
+These are whole C++ cartridges with the load timer, using the default Zstd level 1. An independent libzstd reader verified each frame checksum and recovered the original bytes.
+
+| File in cartridge | Original (bytes) | Zstd frames (bytes) |
+| --- | ---: | ---: |
+| Rig GLB | 72,312 | 3,877 |
+| Split rig glTF | 2,756 | 823 |
+| Split rig BIN | 69,852 | 2,922 |
+| Textured GLB | 472,344 | 33,810 |
+
+GPU figures count 1,080 vertices at 80 bytes each, 1,080 32-bit indices and, where present, 5,592,404 bytes of RGBA8 mip levels. These payload sizes are unchanged by the storage format. They exclude render targets, transient frame buffers, alignment and driver overhead.
+
+| Release player before UPX | Earlier (bytes) | Direct (bytes) |
+| --- | ---: | ---: |
+| Windows x64 | 18,725,888 | 19,521,536 |
+| Linux x64 | 16,394,024 | 17,075,880 |
+| Pi 5 arm64 | 14,356,568 | 14,967,936 |
+
+### Reproducing the direct loads
+
+Use a checkout with the WASI SDK and set `ZEUS_BIN` to the directory containing `zeus-cart`. Windows memory sampling requires `psutil`. To measure on a second device, copy the script and three cartridges to it and run only the second command with its player path. Add `--software-gpu` for a software Vulkan device.
+
+```sh
+python3 tools/benchmark-three.py --build target/bench-three
+python3 tools/benchmark-three.py --prebuilt target/bench-three --player target/release/zeus2
+```

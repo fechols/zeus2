@@ -84,7 +84,7 @@ def exercise(player, carts, root):
                     check(r["fixed_step_ms"] == float(flags[flags.index("--fixed-step") + 1]), log)
         return r, log
 
-    for game in ("hello", "save", "input", "compress", "tone", "orbit", "spin", "fxaa", "texture", "video", "stress", "vectors", "pixi", "sprites"):
+    for game in ("hello", "save", "input", "compress", "tone", "orbit", "spin", "fxaa", "texture", "video", "stress", "vectors", "orrery", "automaton", "pixi", "sprites"):
         assets = read_cart(carts / (game + ".zcart"))
         meta = json.loads(assets["manifest.json"])
         check(meta["version"] == 3, f"{game} needs a v3 manifest")
@@ -101,7 +101,7 @@ def exercise(player, carts, root):
             flags += ["--fixed-step", "16.666667"]
         r, log = run(game, *flags)
         check(r["undeclared_pipelines"] == 0, log)
-        if game in ("spin", "fxaa", "stress", "texture", "video", "vectors", "pixi", "sprites"):
+        if game in ("spin", "fxaa", "stress", "texture", "video", "vectors", "orrery", "automaton", "pixi", "sprites"):
             image = r["first_image_sha256"]
             check(image and r["presented"] > 1 and r["image_sha256"], log)
             if game != "texture":
@@ -112,7 +112,7 @@ def exercise(player, carts, root):
             check("effect: pad 0" in log and "pointerdown touch" in log and "pointerdown pen" in log, log)
             for point in ("100,25", "320,180", "160,115"):
                 check(f"at {point} moved 0,0" in log, log)
-        if game in ("pixi", "sprites"):
+        if game in ("automaton", "pixi", "sprites"):
             check("for C++ running" in log, log)
         if game == "compress":
             check("compression: all well" in log, log)

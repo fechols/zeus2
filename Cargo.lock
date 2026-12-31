@@ -320,6 +320,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "console_error_panic_hook"
+version = "0.1.7"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a06aeb73f470f66dcdbf7223caeebb85984942f22f1adb2a088cf9668146bbbc"
+dependencies = [
+ "cfg-if",
+ "wasm-bindgen",
+]
+
+[[package]]
 name = "const-oid"
 version = "0.10.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1940,6 +1950,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0c790de23124f9ab44544d7ac05d60440adc586479ce501c1d6d7da3cd8c9cf5"
 
 [[package]]
+name = "slotmap"
+version = "1.1.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "bdd58c3c93c3d278ca835519292445cb4b0d4dc59ccfdf7ceadaab3f8aeb4038"
+dependencies = [
+ "version_check",
+]
+
+[[package]]
 name = "smallvec"
 version = "1.16.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2188,6 +2207,30 @@ checksum = "1ad99c4c6d32803332c548b1af0540b357b3f5fc0be8f6c6bfe8b2e6ae784070"
 dependencies = [
  "cfg-if",
 ]
+
+[[package]]
+name = "threers"
+version = "0.1.8"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a0be9f3ba09bd8db305de5d1f23de1f0511580214d6c74f14038098238ff9b12"
+dependencies = [
+ "console_error_panic_hook",
+ "futures-channel",
+ "js-sys",
+ "log",
+ "slotmap",
+ "threers-math",
+ "wasm-bindgen",
+ "wasm-bindgen-futures",
+ "web-sys",
+ "web-time",
+]
+
+[[package]]
+name = "threers-math"
+version = "0.1.8"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "447fe20992548b0e45ac6cfdc9417044bed1ad398a7aff0c948b520a6b491237"
 
 [[package]]
 name = "time"
@@ -2538,6 +2581,16 @@ name = "web-sys"
 version = "0.3.108"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "9c9d4be7b2cd23cc3846041f92aad9858065ac34a8c384770c82e5f6a5a2f937"
+dependencies = [
+ "js-sys",
+ "wasm-bindgen",
+]
+
+[[package]]
+name = "web-time"
+version = "1.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "5a6580f308b1fad9207618087a65c04e7a10bc77e02c8e84e9b00dd4b12fa0bb"
 dependencies = [
  "js-sys",
  "wasm-bindgen",
@@ -2946,6 +2999,7 @@ dependencies = [
  "wat",
  "zeus-gpu-abi",
  "zeus-spirv",
+ "zeus-three",
  "zeus-vector",
  "zstd",
 ]
@@ -2961,6 +3015,7 @@ dependencies = [
  "wgpu",
  "zeus-gpu-abi",
  "zeus-spirv",
+ "zeus-three",
  "zeus-vector",
 ]
 
@@ -2990,6 +3045,7 @@ dependencies = [
  "zeus-audio",
  "zeus-cart",
  "zeus-gpu",
+ "zeus-three",
  "zeus-video",
 ]
 
@@ -3000,6 +3056,16 @@ dependencies = [
  "cc",
  "cmake",
  "zeus-gpu-abi",
+]
+
+[[package]]
+name = "zeus-three"
+version = "0.2.1"
+dependencies = [
+ "bytemuck",
+ "png 0.18.1",
+ "threers",
+ "zune-jpeg",
 ]
 
 [[package]]
@@ -3091,4 +3157,19 @@ checksum = "c3f4089cda6dda4dc43c43dd9f8964140064fd2f752f3da46c3a483c3c175160"
 dependencies = [
  "cc",
  "pkg-config",
+]
+
+[[package]]
+name = "zune-core"
+version = "0.5.6"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7a0c9618cb48dd637f299644aee840956c4e0a4c758e53740bed4f0a780c595a"
+
+[[package]]
+name = "zune-jpeg"
+version = "0.5.19"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e39092388c778273591853da532df6a144145767ed5e4f7ab7c909e1bd59ca15"
+dependencies = [
+ "zune-core",
 ]

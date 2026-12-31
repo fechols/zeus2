@@ -140,6 +140,9 @@ def write(package, target, out, cargo=("cargo",), *, upx=None):
             licence = "AGPL-3.0-only, includes BSD-2-Clause portions"
         lines.append(f"  {name}  ({licence})  {p.get('repository') or ''}".rstrip())
         files = texts(Path(p["manifest_path"]).parent) or WORKSPACE_TEXTS.get(name, [])
+        if p["name"] == "threers":
+            # Its NOTICE names this licence, packaged under the shader source.
+            files.append(APACHE)
         if p["name"] == "rav1d-safe":
             # 8212d28d833e47f4d94897ec0a50047ae287bb18 includes COPYING in Git only.
             files = [f for f in files if f.name != "LICENSE-COMMERCIAL"]

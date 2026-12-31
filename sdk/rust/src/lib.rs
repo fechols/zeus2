@@ -14,6 +14,7 @@ pub use zeus_sys as sys;
 pub mod gpu;
 pub mod media;
 pub mod pixi;
+pub mod three;
 pub mod turbo;
 pub mod vector;
 

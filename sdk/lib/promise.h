@@ -12,6 +12,7 @@ enum {
     PREP_WATCH_AUDIO_STATE = 14,
     PREP_SOURCE_ENDED = 15,
     PREP_RESET_GAMEPAD = 20,
+    PREP_THREE_MODEL = 21,
 };
 typedef bool (*WebPoll)(WebPromise);
 typedef void (*WebDrop)(uintptr_t);

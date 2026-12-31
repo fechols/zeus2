@@ -5,6 +5,7 @@ edition = "2024"
 license = "MIT"
 
 [dependencies]
+zeus-three = { path = "../three" }
 zeus-spirv = { path = "../spirv" }
 zeus-gpu-abi = { path = "../gpu-abi" }
 zeus-vector = { path = "../vector" }

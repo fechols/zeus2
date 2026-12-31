@@ -328,6 +328,34 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(feature = "tool")]
+    #[test]
+    fn model_files_use_checked_zstd_across_chunk_boundaries() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        std::fs::write(root.path().join(MANIFEST), b"{}")?;
+        // Exercise the archive layer independently of glTF validation.
+        let bytes = vec![b' '; CHUNK + 4096];
+        for name in ["scene.gltf", "scene.glb"] {
+            std::fs::write(root.path().join(name), &bytes)?;
+        }
+        let mut packed = tempfile::NamedTempFile::new()?;
+        pack(root.path(), packed.as_file_mut(), crate::PackOptions::default())?;
+        let data = std::fs::read(packed.path())?;
+        let archive = Archive::open(&data)?;
+        for name in ["scene.gltf", "scene.glb"] {
+            let frames = &archive.files[name].frames;
+            assert_eq!(frames.len(), 2);
+            for (range, raw) in frames.iter().zip(bytes.chunks(CHUNK)) {
+                let frame = &data[range.clone()];
+                assert_eq!(frame[..4], [0x28, 0xb5, 0x2f, 0xfd]);
+                assert_ne!(frame[4] & 4, 0, "missing Zstd checksum");
+                assert!(frame.len() < raw.len());
+            }
+            assert_eq!(archive.file(name)?.as_slice(), bytes);
+        }
+        Ok(())
+    }
+
     #[test]
     fn checks_directory_and_every_file_even_when_unused() {
         let frames = [

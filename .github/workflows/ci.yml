@@ -75,6 +75,8 @@ jobs:
             python tools/check-languages.py --build-only
           else
             python3 tools/check-languages.py
+            npm ci --prefix tests/three --ignore-scripts --no-audit --no-fund
+            python3 tools/check-three.py
             python3 tools/check-audio.py
           fi
       - name: Packed player and worker isolation

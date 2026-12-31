@@ -59,6 +59,7 @@ Zeus 2 is a **retro game console for Windows, Linux, Raspberry Pi 5 and Apple si
 - **WASM32 only.** [Zap](zap/README.md) compiles game code to native machine instructions before play, with support for SIMD and multithreading.
 - **WebGPU over Vulkan 1.3.** Cartridges use exactly **SPIR-V 1.6** for vertex, fragment and compute shaders.
 - **Web Audio, KTX2 textures and compression** are built into the player.
+- **[Three.js 3D](sdk/three.md)** for C, C++23 and Rust cartridges. Build a scene in code or load animated `.gltf` and `.glb` files directly from a cartridge. Try [Orrery](sdk/examples/orrery) and [Automaton](sdk/examples/automaton).
 - **[Vector graphics](sdk/README.md#vector-graphics) and [sprites](sdk/README.md#pixijs).** SVG artwork and textured sprites are drawn by the console on the GPU, with PixiJS's API for C++23 and Rust games.
 - **[Tiled AV1 video](sdk/README.md#av1-video)** with asynchronous WebCodecs callbacks, 8-bit SDR up to 4K and direct uploads to WebGPU textures.
 - **Sandboxed games.** Each game runs in its own restricted process. The console manages saves and file access.
@@ -245,7 +246,7 @@ Native Pi builds automatically select Cortex-A76. For a Pi 5 cross-build on x64 
 
 The pinned nightly rebuilds the Rust standard library with the target CPU and optimization flags. [The build script](tools/build.py) uses one codegen unit, fat LTO, symbol stripping and panic unwinding. It checks direct imports, the embedded outline and the active player dependency tree. It enforces a **30,000,000-byte limit** on the Windows player.
 
-Run the workspace tests with Cargo. To build and play all the examples, install the [SDK prerequisites](sdk/README.md#what-you-need) and run the example check in a POSIX shell such as Git Bash on Windows. The language tests also need the Rust game target.
+The [Three.js parity checks](sdk/three.md#checking-parity) also use Node.js and a pinned development copy of Three.js. Run the workspace tests with Cargo. To build and play all the examples, install the [SDK prerequisites](sdk/README.md#what-you-need) and run the example check in a POSIX shell such as Git Bash on Windows. The language tests also need the Rust game target.
 
 ```sh
 cargo test --locked --profile checks --workspace --features zeus-cart/tool
@@ -256,7 +257,11 @@ python tools/check-video.py
 python tools/check-audio.py
 rustup target add wasm32-wasip1-threads
 python tools/check-languages.py
+npm ci --prefix tests/three --ignore-scripts
+python tools/check-three.py
 ```
+
+The [Three.js checks](sdk/three.md#checking-parity) use Node.js and the pinned r188 package to compare the C, C++ and Rust cartridges against upstream. Run [the glTF benchmark](MEASUREMENTS.md#direct-gltf-loading) to measure model loading, startup and worker memory on the target machine.
 
 The video check requires FFmpeg. It remuxes the bundled example into IVF and ordinary and fragmented MP4, runs ordinary and Turbo cartridges, checks seeking and single-tile rejection and compares texture readback with CPU copies. Add `--threads 1 4 --tiles 2x2` to measure decoding with libaom test clips. Run again with `--tiles 2x1` for comparison.
 

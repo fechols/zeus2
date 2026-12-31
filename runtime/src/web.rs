@@ -297,6 +297,7 @@ fn prepare(c: &mut Call<'_>, a: &[u64]) -> Result<u64> {
     const WATCH_AUDIO_STATE: u32 = 14;
     const SOURCE_ENDED: u32 = 15;
     const RESET_GAMEPAD: u32 = 20;
+    const THREE_MODEL: u32 = 21;
     const INVALID: u64 = 3 << 32;
     const ABORTED: u64 = 5 << 32;
     let op = a[0] as u32;
@@ -340,6 +341,50 @@ fn prepare(c: &mut Call<'_>, a: &[u64]) -> Result<u64> {
             u64::from(sh.audio.watch_state(owner, context, callback, user))
         }
         (SOURCE_ENDED, &[node]) => sh.audio.ended(node).map_or(ABORTED, u64::from),
+        (THREE_MODEL, args) => {
+            use super::jobs;
+            use zeus_cart::model::{Error, Input};
+            // Snapshot path bytes before returning to Wasm. The one-word
+            // variant owns a reference to an immutable, self-contained file.
+            enum Request<B> {
+                Path(String),
+                Buffer(B),
+            }
+            let request = match *args {
+                [id] if id <= u32::MAX as u64 => {
+                    let Some(b) = sh.jobs.buffer(owner, id as u32) else { return Ok(INVALID) };
+                    Request::Buffer(b)
+                }
+                [at, len] if len <= 1024 => {
+                    let Ok(path) = text(c, at, len) else { return Ok(INVALID) };
+                    Request::Path(path)
+                }
+                _ => return Ok(INVALID),
+            };
+            sh.jobs.submit(sh, owner, Worker::Assets, move |s, _| {
+                let closing = || s.jobs.closing.load(Acquire);
+                if closing() {
+                    return Ok(Value::Error(jobs::ABORTED));
+                }
+                let input = match &request {
+                    Request::Buffer(bytes) => Input::Buffer(bytes.as_ref().as_ref()),
+                    Request::Path(path) => Input::Path(path),
+                };
+                let mut scratch = s.gpu.lock().unwrap().three_decode_budget();
+                let model = match s.game.model(input, |n| !closing() && scratch(n)) {
+                    _ if closing() => return Ok(Value::Error(jobs::ABORTED)),
+                    Ok(m) => m,
+                    Err(Error::Missing(_)) => return Ok(Value::Error(jobs::MISSING)),
+                    Err(Error::Invalid(_)) => return Ok(Value::Error(jobs::INVALID)),
+                    Err(Error::Quota) => return Ok(Value::Error(jobs::QUOTA)),
+                };
+                let mut gpu = s.gpu.lock().unwrap();
+                if closing() {
+                    return Ok(Value::Error(jobs::ABORTED));
+                }
+                Ok(gpu.three_model(model).map_or(Value::Error(jobs::REFUSED), Value::Number))
+            })
+        }
         (WRITE_BUFFER, [_, _, _, _, _, _]) | (WRITE_TEXTURE, [_, _, _, _, _]) => {
             let Some(bytes) = sh.jobs.buffer(owner, words[3] as u32) else {
                 return Ok(INVALID);

@@ -12,7 +12,7 @@ fn srgb(f: F) -> bool {
     matches!(f, F::Rgba8UnormSrgb | F::Bgra8UnormSrgb)
 }
 
-pub(super) fn supported(f: F) -> bool {
+pub(crate) fn supported(f: F) -> bool {
     matches!(f, F::Rgba8Unorm | F::Bgra8Unorm | F::Rgba8UnormSrgb | F::Bgra8UnormSrgb)
 }
 
@@ -69,7 +69,7 @@ macro_rules! spv {
     };
 }
 
-fn module(d: &Device, label: &str, bytes: &[u8]) -> wgpu::ShaderModule {
+pub(in crate) fn module(d: &Device, label: &str, bytes: &[u8]) -> wgpu::ShaderModule {
     let words = bytes.as_chunks::<4>().0.iter().map(|w| u32::from_le_bytes(*w)).collect::<Vec<_>>();
     // SAFETY: the words are the checked-in output of glslc, which spirv-val
     // passed for Vulkan 1.3. Nothing of a cartridge's is in them.
