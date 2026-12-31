@@ -73,13 +73,13 @@ Zeus 2 is a **retro game console for Windows, Linux, Raspberry Pi 5 and Apple si
 
 ## Player sizes
 
-We measured the standalone V8 players built from [`d4c8620`](https://github.com/fechols/zeus2/commit/d4c8620fa5f1abc286beee02fb98fdc51d764a8d) on December 31, 2026. Sizes use decimal MB and exclude the SDK and licence files. See [exact byte counts and build settings](MEASUREMENTS.md#v8-player-sizes).
+We measured the standalone V8 players built from `ef68561` on December 31, 2026. Sizes use decimal MB and exclude the SDK and licence files. See [exact byte counts and build settings](MEASUREMENTS.md#v8-player-sizes).
 
 | Platform | CPU target | Unpacked player | UPX packed |
 | --- | --- | ---: | ---: |
 | Windows | x86-64-v3 | 63.66 MB | **21.59 MB** |
 | Linux | x86-64-v3 | 67.37 MB | **21.78 MB** |
-| Raspberry Pi 5 | Cortex-A76, 64-bit Linux | 63.98 MB | **20.32 MB** |
+| Raspberry Pi 5 | Cortex-A76, 64-bit Linux | 64.04 MB | **20.32 MB** |
 
 These three players include SDL3 and need **Vulkan 1.3** for games. Windowed games require synchronized Vulkan presentation (FIFO), including with `--copy`. A software renderer can show the library and settings. For testing games on software Vulkan, such as Mesa’s lavapipe under WSL, opt in with `--software-gpu` or `ZEUS_SOFTWARE_GPU=1`. See [Security](SECURITY.md) for the implications of running game shaders on the CPU.
 
@@ -199,8 +199,6 @@ Import `Sprite` from [`zeus:pixi`](sdk/js/README.md#drawing-and-built-in-modules
 
 For **C17, C++23 or Rust**, install the [SDK prerequisites](sdk/README.md#what-you-need) and choose a [starter](sdk/README.md#a-first-picture). The default target is wasm32. For [native wasm64](sdk/README.md#native-wasm64), set up the threaded toolchain on x86-64 Linux or WSL and set `ZEUS_TARGET=wasm64` before creating and building the project.
 
-> **Known wasm64 build issue at `e2b8e55`.** A clean SDK build stops at the `ZeusThreeProperties` size check in [`three.c`](sdk/lib/three.c), even for games that do not use 3D. The player can still run existing wasm64 cartridges.
-
 | Language | Create a game | Run with live reload |
 | --- | --- | --- |
 | C17 | `zeus-cart new mygame` | `sh sdk/dev.sh mygame` |
@@ -307,9 +305,9 @@ npm ci --prefix tests/three --ignore-scripts
 python tools/check-three.py
 ```
 
-On a host with enough free RAM, add `--large-heap` to `python tools/check-js.py` to hold 640 MiB of JavaScript arrays in an ordinary game and then in each of two Turbo ranks.
+The [Linux CI job](.github/workflows/ci.yml) checks the generated Rust bindings, pthreads, Turbo and Three.js property transfers at both guest widths on every push and pull request. To reproduce it on Linux or WSL, install the [wasm64 toolchain](sdk/README.md#native-wasm64) and run `python3 tools/check-widths.py --widths 32 64`.
 
-The Wasm tests exercise threads and Turbo in C, C++ and Rust. With the [wasm64 toolchain](sdk/README.md#native-wasm64) installed on Linux or WSL, run `python tools/check-widths.py --widths 64` as well.
+Nightly and manual CI runs also exercise large memories. On a host with sufficient RAM, add `--high` to the width check to address more than 4 GiB per rank in native wasm64 and JavaScript Turbo games. Add `--large-heap` to `python3 tools/check-js.py` to hold 640 MiB of ordinary arrays in a single game and then in each of two ranks.
 
 The [Three.js checks](sdk/three.md#checking-parity) compare C, C++ and Rust cartridges against the pinned Three.js r188 package. Run [the glTF benchmark](MEASUREMENTS.md#direct-gltf-loading) to measure model loading, startup and worker memory on the target machine.
 

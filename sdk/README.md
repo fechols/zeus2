@@ -356,7 +356,7 @@ Use `--lang c` and `main.c` for C17. C++23 links against the sysroot's WebAssemb
 
 Setting `ZEUS_TARGET=wasm64` during project creation writes `"kind": "wasm64"`. For an existing native project, update the manifest and rebuild all objects at the chosen width. For an older Rust project copy the generated `.cargo/wasm64.sh` from a fresh project using the same SDK. Use `unset ZEUS_TARGET` to return to wasm32 builds.
 
-To test both ABIs in a checkout run `python3 tools/check-widths.py` with the check-profile binaries in `target/checks`. The optional `--high` test commits over 4 GiB, writes above the 32-bit boundary and passes the pointer to a host import. `python3 tools/check-js.py` exercises the JS entry, Worker, audio, video and Turbo paths. Both accept `--software-gpu` for a trusted software Vulkan test host.
+To test both ABIs in a checkout run `python3 tools/check-widths.py` with the check-profile binaries in `target/checks`. The optional `--high` test creates 4 GiB + 64 KiB of linear memory per rank. It exercises host calls with high addresses and checks independent values on two Turbo ranks, both in a native game and through a declared JavaScript wasm64 helper. The two memories must fit together in 80% of host RAM. Use a machine with at least 12 GiB and two available cores for this test. `python3 tools/check-js.py` exercises the JS entry, Worker, audio, video and Turbo paths. Both accept `--software-gpu` for a trusted software Vulkan test host.
 
 ## Cartridge profile
 

@@ -5,6 +5,9 @@ name: CI
 on:
   push:
   pull_request:
+  schedule:
+    - cron: '23 8 * * *'
+  workflow_dispatch:
 permissions:
   contents: read
 jobs:
@@ -12,7 +15,8 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [windows-latest, ubuntu-24.04]
+        # Scheduled and manual runs exercise the large-memory Linux checks.
+        os: ${{ fromJSON((github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') && '["ubuntu-24.04"]' || '["windows-latest","ubuntu-24.04"]') }}
     runs-on: ${{ matrix.os }}
     # The runners have no GPU: games run on Mesa's software Vulkan, which a
     # player's console refuses unless it is started with --software-gpu.
@@ -69,11 +73,24 @@ jobs:
           echo "$digest  sdk.tar.gz" | sha256sum --check -
           mkdir -p "$HOME/opt"
           tar -xzf sdk.tar.gz -C "$HOME/opt"
-      - name: Check generated Rust bindings
+      - name: Cache the threaded wasm64 sysroot
         if: runner.os == 'Linux'
+        uses: actions/cache@v4
+        with:
+          path: ~/opt/zeus2-wasm/sysroot64
+          key: sysroot64-wasi35-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('tools/wasm64-toolchain.sh', 'sdk/libc/wasi-libc-zeus-wasm64.patch') }}
+      - name: Prepare native wasm64 and check both Rust bindings
+        if: runner.os == 'Linux'
+        shell: bash
         run: |
+          if [[ ! -s "$HOME/opt/zeus2-wasm/sysroot64/ZEUS" ]]; then
+            bash tools/wasm64-toolchain.sh
+          fi
+          bash tools/setup-rust64.sh
           cargo install --locked bindgen-cli --version 0.73.2
-          python3 tools/rust-sdk.py --check
+          for width in wasm32 wasm64; do
+            ZEUS_TARGET="$width" python3 tools/rust-sdk.py --check --out target/abi
+          done
       - name: Test the C, C++ and Rust SDKs
         shell: bash
         env:
@@ -87,11 +104,32 @@ jobs:
             npm ci --prefix tests/three --ignore-scripts --no-audit --no-fund
             python3 tools/check-three.py
             python3 tools/check-audio.py
-            python3 tools/check-js.py --software-gpu
             python3 sdk/js/examples.py
             python3 tools/check-js-examples.py --software-gpu
-            python3 tools/check-widths.py --widths 32 --software-gpu
           fi
+      - name: Test both guest widths, Turbo and JavaScript
+        if: runner.os == 'Linux'
+        shell: bash
+        env:
+          ZEUS_BIN: target/checks
+          LARGE: ${{ github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' }}
+        run: |
+          mkdir -p target/qualification
+          wasm=()
+          js=()
+          if [[ "$LARGE" == true ]]; then
+            wasm+=(--high)
+            js+=(--large-heap)
+          fi
+          python3 -u tools/check-widths.py --widths 32 64 --software-gpu "${wasm[@]}" 2>&1 | tee target/qualification/widths.log
+          python3 -u tools/check-js.py --software-gpu "${js[@]}" 2>&1 | tee target/qualification/js.log
+      - name: Save qualification logs
+        if: runner.os == 'Linux' && (failure() || github.event_name == 'schedule' || github.event_name == 'workflow_dispatch')
+        uses: actions/upload-artifact@v4
+        with:
+          name: linux-widths-${{ github.sha }}
+          path: target/qualification/*.log
+          if-no-files-found: ignore
       - name: Packed player and worker isolation
         run: python tools/check-upx.py
       - name: Licences of what is compiled in
@@ -107,6 +145,7 @@ jobs:
           done
   # SDK compile only. Signed XPC and real display tests run on a development Mac.
   macos-sdk:
+    if: github.event_name == 'push' || github.event_name == 'pull_request'
     runs-on: xcode-27
     steps:
       - uses: actions/checkout@v5
@@ -127,6 +166,7 @@ jobs:
           cargo build --locked --profile checks -p zeus2
   # No package with a known vulnerability, and no licence the notices do not cover.
   deny:
+    if: github.event_name == 'push' || github.event_name == 'pull_request'
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v5

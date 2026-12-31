@@ -1,5 +1,17 @@
 # Zeus 2 release review
 
+## Linux guest widths and memory
+
+Before release, run [CI](.github/workflows/ci.yml) manually on the candidate ref and record the workflow URL, commit and `linux-widths-<sha>` artifact. Check the actual revision in the run. A push or pull request covers both ABIs and the ordinary JavaScript suite. The scheduled and manual jobs also require both high-address Turbo checks and the large JavaScript heap suite to finish. Insufficient runner RAM is a failed qualification. Use a larger runner and repeat it.
+
+To reproduce the extra checks on x64 Linux with [both SDK toolchains](sdk/README.md#native-wasm64) and the checks binaries, run the following. Add `--software-gpu` for Mesa software Vulkan.
+
+~~~sh
+export ZEUS_BIN=target/checks
+python3 tools/check-widths.py --widths 32 64 --high
+python3 tools/check-js.py --large-heap
+~~~
+
 ## V8 migration and shipped wasm32 cartridges
 
 Keep backward compatibility as a release requirement. Run the packed candidate on each target with the original [Chopper 2 v0.2.2 cartridge](https://github.com/fechols/chopper2/releases/tag/v0.2.2) and the [Zeus 2 v0.2.1 player](https://github.com/fechols/zeus2/releases/tag/v0.2.1). Use an idle machine with hardware Vulkan and run one player at a time on the 2 GB Pi.
