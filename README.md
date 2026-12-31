@@ -73,13 +73,13 @@ Zeus 2 is a **retro game console for Windows, Linux, Raspberry Pi 5 and Apple si
 
 ## Player sizes
 
-We measured the standalone V8 players built from [`d4c8620`](https://github.com/fechols/zeus2/commit/d4c8620fa5f1abc286beee02fb98fdc51d764a8d) on December 31, 2026. Sizes use decimal MB and exclude the SDK and licence files. See [exact byte counts and build settings](MEASUREMENTS.md#v8-player-sizes).
+We measured the size-optimized players on December 31, 2026, using the game code at [`82562ec`](https://github.com/fechols/zeus2/commit/82562ec1ca997fc883799df830216bb4881720bd) and the [new distribution build](https://github.com/fechols/zeus2/commit/758d793). Sizes use decimal MB and exclude the SDK and licence files. See [the comparison with the previous V8 builds](MEASUREMENTS.md#optimizing-the-distribution-for-size).
 
 | Platform | CPU target | Unpacked player | UPX packed |
 | --- | --- | ---: | ---: |
-| Windows | x86-64-v3 | 63.66 MB | **21.59 MB** |
-| Linux | x86-64-v3 | 67.37 MB | **21.78 MB** |
-| Raspberry Pi 5 | Cortex-A76, 64-bit Linux | 63.98 MB | **20.32 MB** |
+| Windows | x86-64-v3 | 57.78 MB | **20.36 MB** |
+| Linux | x86-64-v3 | 61.04 MB | **20.62 MB** |
+| Raspberry Pi 5 | Cortex-A76, 64-bit Linux | 61.29 MB | **19.42 MB** |
 
 These three players include SDL3 and need **Vulkan 1.3** for games. Windowed games require synchronized Vulkan presentation (FIFO), including with `--copy`. A software renderer can show the library and settings. For testing games on software Vulkan, such as Mesa’s lavapipe under WSL, opt in with `--software-gpu` or `ZEUS_SOFTWARE_GPU=1`. See [Security](SECURITY.md) for the implications of running game shaders on the CPU.
 
@@ -221,7 +221,7 @@ Distribution builds use **`-Os`** for both executables and the code they ship. T
 
 `tools/build-v8.py --ensure` checks the archive, matching Rust bindings and build metadata in `target/zeus-v8/158.1.0-os-v1`. It can restore them from `~/.cache/zeus2` across worktrees. Set `ZEUS_BUILD_CACHE` to move the shared cache. Each target has its own entries keyed by the pinned sources and build settings. The script checks both files by SHA-256 before reuse. The previous `-O2` archives are incompatible with this build.
 
-On a cache miss, the script tries the pinned `v8-158.1.0-os-v1` release when available. Set `ZEUS_V8_URL` to the directory containing its `.xz` files to use a mirror. If the files are unavailable, it builds from source in a private directory under your home folder. Allow over an hour for a first build. Run `--ensure` for each required target before going offline. The standalone packer has no V8 dependency.
+On a cache miss, the script tries the pinned [`v8-158.1.0-os-v1` release](https://github.com/fechols/zeus2/releases/tag/v8-158.1.0-os-v1). Set `ZEUS_V8_URL` to the directory containing its `.xz` files to use a mirror. If the files are unavailable, it builds from source in a private directory under your home folder. Allow over an hour for a first build. Run `--ensure` for each required target before going offline. The standalone packer has no V8 dependency.
 
 ### Apple silicon macOS
 
@@ -372,9 +372,9 @@ python3 benchmark.py --s zeus2-s --z zeus2-z --o2 zeus2-2 --cart stress.zcart --
 python3 benchmark.py --s zeus2-s --z zeus2-z --o2 zeus2-2 --cart stress.zcart --seconds 6 --display-refresh --output window.json
 ```
 
-To compare two releases built with the same flags, substitute `--baseline path/to/previous-player` for `--z zeus2-z`.
+To compare two releases built with the same flags, substitute `--baseline path/to/previous-player` for `--z zeus2-z`. Add `--fullscreen` to a display run with `--seconds` to watch the comparison. For asynchronous cartridges such as JavaScript Stress, use `--headless-seconds 5` to count completed pictures over five seconds of play. Some input ticks can pass while a worker is busy without producing a picture.
 
-Each candidate warms up once. Five measured rounds rotate the order. The script selects the lowest median elapsed time headlessly or the highest median FPS in a window, breaking ties by file size. Only `--stage` copies the winner. Measurements and all five samples are written as JSON. Tests use private temporary settings and saves.
+Each candidate warms up once. Five measured rounds rotate the order. The script selects the lowest median elapsed time for a fixed number of frames or the highest median FPS for timed runs, breaking ties by file size. Only `--stage` copies the winner. Measurements and all five samples are written as JSON. Tests use private temporary settings and saves.
 
 </details>
 

@@ -1,5 +1,72 @@
 # Zeus 2 release measurements
 
+## Optimizing the distribution for size
+
+December 31, 2026. The two builds used the same Zeus 2 sources at [`82562ec`](https://github.com/fechols/zeus2/commit/82562ec1ca997fc883799df830216bb4881720bd), the same size-optimized Rust and native dependencies, and the same UPX 5.3.1 options. Only V8 changed. The comparison build used the project's previous `-O2` archives. The new build used [sandboxed V8 158.1.0 built with `-Os`](https://github.com/fechols/zeus2/releases/tag/v8-158.1.0-os-v1), including the snapshot generator, compiler, C++ bindings and Rust components. Both configurations have pointer compression and the V8 sandbox enabled. Runtime JIT code is outside these compiler settings.
+
+All sizes are bytes. The separate `zeus-cart` executable has no V8 dependency and stays unpacked. Each UPX round trip reproduced the linked player byte for byte.
+
+| Platform | Linked, old V8 | Linked, new V8 | Packed, old V8 | Packed, new V8 | Packed savings | zeus-cart |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Windows x64 | 63,932,416 | 57,776,640 | 21,672,448 | 20,360,704 | 1,311,744 (6.1%) | 5,427,200 |
+| Linux x64 | 67,628,128 | 61,041,888 | 21,854,248 | 20,621,680 | 1,232,568 (5.6%) | 4,049,608 |
+| Raspberry Pi 5 | 64,240,480 | 61,291,360 | 20,389,112 | 19,422,108 | 967,004 (4.7%) | 3,861,104 |
+
+Windows and Linux target x86-64-v3. The Pi build was cross-compiled for Cortex-A76 in WSL. The player audits checked 721, 762 and 771 C and C++ commands respectively and the Rust flags for 257, 254 and 253 target libraries, including the rebuilt standard library. The packer audits checked 333, 336 and 335 native compile commands. The wasm64 guest library build used `-Os` on all 2,093 commands.
+
+### Linked code and build cache
+
+The `.text` section holds machine code. We used its virtual size in the Windows PE header and the section sizes from `size -A -d` on the Linux and Pi ELF files, before packing. The two rightmost columns give the sizes of the uncompressed V8 static libraries in the build cache. They include object files and metadata the linker can discard. The cache takes more disk space even though all three players are smaller.
+
+| Platform | Previous .text | New .text | Code saved | Previous V8 archive | New V8 archive |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Windows x64 | 42,692,806 | 36,649,222 | 6,043,584 (14.2%) | 250,024,770 | 301,157,774 |
+| Linux x64 | 42,239,568 | 35,014,224 | 7,225,344 (17.1%) | 177,053,164 | 194,768,222 |
+| Raspberry Pi 5 | 38,536,460 | 34,520,716 | 4,015,744 (10.4%) | 175,819,906 | 201,174,030 |
+
+### Stress playback
+
+Each pair used the same packed Stress cartridge and an empty data directory per build. [The benchmark](tools/benchmark.py) ran one warmup and five measured runs per build, alternating order. Each run used `--headless-seconds 5`. The JavaScript game can wait for its workers without presenting a picture, so the rate counts completed pictures over actual play time. Each sample required audio, a changing image and zero reported errors or undeclared pipelines. The results are medians. Paired values show the old V8 first. Startup measures time to first picture inside the player.
+
+| Test host | Game | Old pictures/s | New pictures/s | Startup ms | Frame p95 ms |
+| --- | --- | ---: | ---: | ---: | ---: |
+| Windows, RTX 5080 | Wasm | 436.03 | 440.18 | 353 / 347 | 3.19 / 3.13 |
+| Windows, RTX 5080 | JavaScript | 263.14 | 258.99 | 394 / 402 | 4.75 / 4.81 |
+| WSL, llvmpipe | Wasm | 14.95 | 14.93 | 416 / 408 | 68.22 / 68.10 |
+| WSL, llvmpipe | JavaScript | 14.01 | 14.06 | 452 / 458 | 73.31 / 71.78 |
+| Pi 5, V3D | Wasm | 96.97 | 97.05 | 158 / 157 | 10.76 / 10.30 |
+| Pi 5, V3D | JavaScript | 79.98 | 81.29 | 224 / 225 | 13.82 / 13.80 |
+
+The Windows tests used the hardware Vulkan driver. WSL used Mesa software rendering. The Pi tests ran on a physical 2 GB Raspberry Pi 5. Small differences in these short runs can reflect normal variation.
+
+### Pi 5 code size and fullscreen playback
+
+The Pi player saved **3.83 MiB of code**. The unwind tables (`.eh_frame` and `.eh_frame_hdr`) grew by 1,102,640 bytes. The whole linked file shrank by 2,949,120 bytes. On the test Pi, Linux reported 64 KiB of instruction cache and 512 KiB of L2 per core with 2 MiB of shared L3. The code reduction is 1.91 times the L3 capacity. How much code executes frequently depends on the game.
+
+For a fixed 120 pictures of Wasm Stress, both packed players produced the same first image. The median elapsed time went from 1,397 to 1,387 ms, startup from 159 to 158 ms and frame p95 from 10.92 to 10.70 ms.
+
+For fullscreen playback, both packed players drew at 1280 ? 720 on a 1920 ? 1080 display. We used `--seconds 12 --fullscreen --display-refresh` with the same warmup and alternating order as above. The player excludes the first two seconds after the first picture from display timing. Pairs show medians with the previous V8 first. Underruns are totals across all five measured runs.
+
+| Game | Previous FPS | New FPS | Picture interval p50 ms | Picture interval p95 ms | Audio underruns |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Wasm | 54.60 | 54.80 | 17.35 / 17.30 | 29.27 / 29.26 | 1 / 0 |
+| JavaScript | 52.21 | 52.09 | 17.90 / 17.95 | 28.44 / 28.85 | 0 / 0 |
+
+The Pi reported no throttling (`vcgencmd get_throttled` returned `0x0`). Both players logged a Mesa file-open diagnostic with an empty path. The player reports identified V3D 7.1.10.2 with Mesa 26.2.8 and recorded zero game errors and zero undeclared pipelines in every run.
+
+### Pi 5 instruction-cache counters
+
+We repeated the fullscreen comparison using the unpacked players to exclude UPX startup. The Pi's Cortex-A76 counters covered user-space execution in the player and its descendants from launch to exit, including V8, generated code, rendering, and startup. A title card identified each game and build before the measured process started. There was one warmup and five measured runs per game and build, alternating order. All four events ran for the full counting interval. The maximum temperature sampled after a run was 76.0 ?C, with no throttling reported.
+
+Each entry is a median of per-run values, with the previous V8 first. We read `l1i_cache_refill`, `l1i_cache`, `inst_retired` and `cpu_cycles` via Linux `perf_event_open` using the event numbers in `/sys/bus/event_source/devices/armv8_cortex_a76/events`. Refills per picture use `pictures_submitted` to include the two seconds of play excluded from FPS. All rates cover the whole process tree.
+
+| Game | L1 instruction refills per picture | Change | Refills per 1,000 instructions | Refills / cache accesses | FPS |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Wasm | 100,291 / 94,626 | ?5.65% | 6.01 / 5.73 | 1.83% / 1.77% | 55.20 / 54.70 |
+| JavaScript | 558,374 / 536,282 | ?3.96% | 8.70 / 8.39 | 2.97% / 2.89% | 51.94 / 51.62 |
+
+Both games had fewer median refills per picture with the smaller player. The fullscreen FPS differences were below 1%. The baseline Wasm player had one audio underrun in these measured runs. The other runs had none.
+
 ## Three.js r188 on V8
 
 December 31, 2026. These measurements used the 3D worktree based on `e2b8e55`, before the 1 GiB JavaScript heap change in `d4c8620`. The combined player includes the [39-type Three.js subset](sdk/three.json), native glTF loading, the WASM bindings and the SPIR-V renderer. Release builds used `-Os`. The size check used the project's UPX 5.3.1 settings and verified exact unpacking on all three binaries.

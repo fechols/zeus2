@@ -19,15 +19,17 @@ def main():
     parser.add_argument("--o2", type=Path, help="include the optional -O2 comparison")
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--frames", type=int, default=120)
-    mode.add_argument("--seconds", type=int, help="measure windowed play instead of headless throughput")
+    mode.add_argument("--seconds", type=int, help="measure playback on the display")
+    mode.add_argument("--headless-seconds", type=int, help="time asynchronous games that skip frames while workers run")
     parser.add_argument("--fixed-step", type=float, help="use fixed frame times (ms) and compare final images")
-    parser.add_argument("--display-refresh", action="store_true", help="use display-synchronized presentation in temporary windowed settings")
+    parser.add_argument("--fullscreen", action="store_true", help="use fullscreen for timed display comparisons")
+    parser.add_argument("--display-refresh", action="store_true", help="synchronize playback with the display using temporary settings")
     parser.add_argument("--stage", type=Path, help="copy the winning executable here")
     args = parser.parse_args()
-    if args.display_refresh and not args.seconds:
-        parser.error("--display-refresh requires --seconds")
-    if args.fixed_step is not None and (args.seconds is not None or not 0 < args.fixed_step < float("inf")):
-        parser.error("--fixed-step requires a positive finite interval and headless play")
+    if (args.display_refresh or args.fullscreen) and not args.seconds:
+        parser.error("--display-refresh and --fullscreen require --seconds")
+    if args.fixed_step is not None and (args.seconds or args.headless_seconds or not 0 < args.fixed_step < float("inf")):
+        parser.error("--fixed-step requires a positive finite interval and a fixed number of frames")
     candidates = {"s": args.s.resolve()}
     if args.baseline:
         candidates["baseline"] = args.baseline.resolve()
@@ -37,7 +39,7 @@ def main():
         return opt if opt == "baseline" else "-O" + opt
     if args.o2:
         candidates["2"] = args.o2.resolve()
-    if args.frames < 2 or (args.seconds is not None and args.seconds <= 2):
+    if args.frames < 2 or any(n is not None and n <= 2 for n in (args.seconds, args.headless_seconds)):
         parser.error("Use at least two frames or more than two seconds.")
     samples = {opt: [] for opt in candidates}
     results = {"samples": samples, "builds": {}}
@@ -45,9 +47,17 @@ def main():
         results["seconds"] = args.seconds
         results["display_refresh"] = args.display_refresh
         options = ["--seconds", str(args.seconds)]
+        results["fullscreen"] = args.fullscreen
+        if args.fullscreen:
+            options.append("--fullscreen")
         metrics = ("fps", "interval_p50_us", "interval_p95_us", "render_p50_us",
                    "readback_p50_us", "upload_p50_us", "audio_underruns")
         identity = ("driver", "picture", "output")
+    elif args.headless_seconds:
+        results["headless_seconds"] = args.headless_seconds
+        options = ["--headless", "--seconds", str(args.headless_seconds)]
+        metrics = ("startup_ms", "play_ms", "presented", "fps", "frame_p50_us", "frame_p95_us")
+        identity = ("driver", "sha256", "picture")
     else:
         results["frames"] = args.frames
         options = ["--headless", "--frames", str(args.frames)]
@@ -78,6 +88,8 @@ def main():
             results["order"].append("".join(order))
             for opt in order:
                 report.unlink(missing_ok=True)
+                if args.fullscreen:
+                    print(args.cart.name, f"round {trial}" if trial else "warmup", label(opt), flush=True)
                 start = time.perf_counter()
                 # Read to EOF so wait(timeout) polling cannot quantize short launches.
                 subprocess.run([candidates[opt], args.cart.resolve(), *options,
@@ -86,10 +98,19 @@ def main():
                 wall = (time.perf_counter() - start) * 1000
                 run = json.loads(report.read_text(encoding="utf-8"))
                 failed = run["errors"] or run["undeclared_pipelines"] or not run["presented"]
-                if not args.seconds:
-                    failed |= (run["presented"] != args.frames or not run["first_image_sha256"] or
-                               not run["audio_frames"] or not run["audio_peak"] or
-                               (args.fixed_step is not None and not run["image_sha256"]))
+                if args.seconds:
+                    failed |= run["end_reason"] != "seconds" or (args.fullscreen and not run["fullscreen"])
+                else:
+                    failed |= not run["first_image_sha256"] or not run["audio_frames"] or not run["audio_peak"]
+                    if args.headless_seconds:
+                        # A tick spent waiting for a worker can produce no image.
+                        # Count only completed pictures over actual play time.
+                        failed |= (run["end_reason"] != "seconds" or not run["play_ms"] or
+                                   not run["image_sha256"] or run["image_sha256"] == run["first_image_sha256"])
+                        run["fps"] = 1000 * run["presented"] / max(1, run["play_ms"])
+                    else:
+                        failed |= (run["presented"] != args.frames or
+                                   (args.fixed_step is not None and not run["image_sha256"]))
                 if failed:
                     raise SystemExit(f"Stress run failed for {label(opt)} {run}")
                 for key in identity:
@@ -109,7 +130,7 @@ def main():
 
     def score(opt):
         stats = results["builds"][opt]
-        return (-stats["fps"] if args.seconds else stats["elapsed_ms"], stats["bytes"])
+        return (-stats["fps"] if args.seconds or args.headless_seconds else stats["elapsed_ms"], stats["bytes"])
 
     winner = min(candidates, key=score)
     results["winner"] = winner
