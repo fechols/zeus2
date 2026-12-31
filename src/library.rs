@@ -192,10 +192,60 @@ impl Default for Console {
         }
     }
 }
+/// The live player's periodic playtime checkpoint can take longer than an
+/// input tick to sync. Only one snapshot may be writing at a time. If the
+/// disk falls behind, coalesce further requests into the latest state.
+#[derive(Default)]
+pub struct Playtime {
+    charged: u64,
+    pending: bool,
+    writer: Option<std::thread::JoinHandle<Result<()>>>,
+}
+
+impl Playtime {
+    pub fn update(&mut self, settings: &mut Settings, root: &Path, seconds: u64) -> Result<()> {
+        // Family limits take effect immediately, independent of disk speed.
+        self.pending |= settings.charge(seconds, &mut self.charged);
+        if self.writer.as_ref().is_some_and(|w| !w.is_finished()) {
+            return Ok(());
+        }
+        self.drain();
+        if std::mem::take(&mut self.pending) {
+            let snapshot = settings.clone();
+            let root = root.to_owned();
+            self.writer = Some(std::thread::Builder::new().name("playtime".into()).spawn(move || snapshot.save(&root))?);
+        }
+        Ok(())
+    }
+
+    /// Join the old writer before any explicit save. Even a failed
+    /// checkpoint must leave the latest settings free to publish.
+    pub fn drain(&mut self) {
+        if let Some(w) = self.writer.take() {
+            match w.join() {
+                Ok(Ok(())) => {}
+                Ok(Err(e)) => eprintln!("zeus2: the time played is not kept: {e:#}"),
+                Err(_) => eprintln!("zeus2: the playtime writer stopped unexpectedly"),
+            }
+        }
+    }
+
+    pub fn finish(&mut self, settings: &mut Settings, root: &Path, seconds: u64) -> Result<()> {
+        self.drain();
+        settings.account(root, seconds, &mut self.charged, true)
+    }
+}
+
+impl Drop for Playtime {
+    fn drop(&mut self) {
+        self.drain();
+    }
+}
+
 impl Settings {
-    /// Charge only whole seconds of active play. A slow frame can skip a
-    /// checkpoint boundary. Always persist the final partial interval.
-    pub fn account(&mut self, root: &Path, seconds: u64, charged: &mut u64, finish: bool) -> Result<()> {
+    /// Charge whole seconds of active play. A slow frame can cross a
+    /// checkpoint boundary without landing exactly on it.
+    fn charge(&mut self, seconds: u64, charged: &mut u64) -> bool {
         let old = *charged;
         if seconds > old {
             let p = self.active();
@@ -203,7 +253,11 @@ impl Settings {
             p.seconds = p.seconds.saturating_add(seconds - old);
             *charged = seconds;
         }
-        if finish || seconds / 10 > old / 10 {
+        seconds / 10 > old / 10
+    }
+
+    pub fn account(&mut self, root: &Path, seconds: u64, charged: &mut u64, finish: bool) -> Result<()> {
+        if self.charge(seconds, charged) || finish {
             self.save(root)?;
         }
         Ok(())
@@ -223,6 +277,8 @@ impl Settings {
             height,
             memory_bytes: *crate::sandbox::MEMORY_LIMIT,
             record_pipelines: false,
+            #[cfg(all(target_os = "macos", feature = "canary"))]
+            canary: std::env::var_os("ZEUS_ZAP_CANARY").is_some_and(|v| v == "1"),
             share: None,
             software_gpu: false,
             layout: vec![],
@@ -398,6 +454,9 @@ impl Settings {
     }
 }
 pub fn removable() -> Vec<PathBuf> {
+    #[cfg(target_os = "macos")]
+    return crate::macos::removable();
+    #[cfg(not(target_os = "macos"))]
     sysinfo::Disks::new_with_refreshed_list()
         .list()
         .iter()
@@ -662,6 +721,51 @@ mod tests {
         assert!(!s.player().expired());
         s.account(root, 12, &mut charged, true)?;
         assert!(Settings::load(root)?.player().expired());
+        Ok(())
+    }
+
+    #[test]
+    fn live_checkpoints_never_replace_newer_settings() -> Result<()> {
+        let folder = tempfile::tempdir()?;
+        let root = folder.path();
+        let mut s = Settings::load(root)?;
+        let mut time = Playtime::default();
+        s.active().minutes = 1;
+        s.active().seconds = 48;
+        time.update(&mut s, root, 11)?;
+        time.drain();
+        assert_eq!(Settings::load(root)?.player().seconds, 59);
+        time.update(&mut s, root, 12)?;
+        assert!(s.player().expired());
+        time.update(&mut s, root, 20)?;
+        s.console.mute = true;
+        time.finish(&mut s, root, 24)?;
+        let latest = Settings::load(root)?;
+        assert!(latest.console.mute);
+        assert_eq!(latest.player().seconds, 72);
+        Ok(())
+    }
+
+    #[test]
+    fn slow_playtime_writer_coalesces_queued_checkpoints() -> Result<()> {
+        let folder = tempfile::tempdir()?;
+        let root = folder.path();
+        let mut s = Settings::load(root)?;
+        let (tx, rx) = std::sync::mpsc::channel();
+        let mut time = Playtime::default();
+        time.writer = Some(std::thread::spawn(move || {
+            rx.recv_timeout(std::time::Duration::from_secs(3))?;
+            Ok(())
+        }));
+        time.update(&mut s, root, 10)?;
+        time.update(&mut s, root, 21)?;
+        assert!(time.pending);
+        assert_eq!(s.player().seconds, 21);
+        tx.send(())?;
+        time.drain();
+        time.update(&mut s, root, 22)?;
+        time.drain();
+        assert_eq!(Settings::load(root)?.player().seconds, 22);
         Ok(())
     }
 

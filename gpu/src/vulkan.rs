@@ -10,7 +10,7 @@ pub(super) fn instance(desc: wgpu::InstanceDescriptor) -> Result<wgpu::Instance,
     use wgpu::hal::vulkan::Instance;
     // SAFETY: trusted loader and the instance/extensions from that same loader.
     unsafe {
-        let entry = ash::Entry::load_from(crate::share::LOADER)
+        let entry = ash::Entry::load_from(crate::share::loader())
             .map_err(|e| format!("Install vulkan-loader and molten-vk: {e}"))?;
         let version = entry.try_enumerate_instance_version().map_err(|e| e.to_string())?
             .unwrap_or(vk::API_VERSION_1_0);

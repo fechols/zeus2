@@ -67,6 +67,7 @@ pub struct Bench {
     /// The player allowed a GPU that is a program for the games.
     pub software_gpu: bool,
     pub fullscreen: bool,
+    pub benchmark_1080p: bool,
     /// Copy each of the game's pictures, even where they could be shared.
     pub copy: bool,
     pub seconds: Option<f64>,
@@ -176,9 +177,12 @@ impl Stats {
         }
         self.last = Some(now);
     }
-    fn report(mut self, elapsed: Duration, ui: &Ui, picture: (u32, u32), fullscreen: bool) -> serde_json::Value {
+    fn report(mut self, elapsed: Duration, ui: &Ui, picture: (u32, u32)) -> serde_json::Value {
         let seconds = self.first.map_or(0., |f| elapsed.saturating_sub(f).as_secs_f64() - WARMUP).max(0.);
-        let hz = ui.canvas.window().get_display().and_then(|d| d.get_mode()).map_or(0., |m| m.refresh_rate);
+        let window = ui.canvas.window();
+        let fullscreen = window.fullscreen_state() != sdl3::video::FullscreenType::Off;
+        let mode = window.get_display().and_then(|d| d.get_mode()).ok();
+        let hz = mode.as_ref().map_or(0., |m| m.refresh_rate);
         let presented = self.series[0].len() as u64;
         self.series.iter_mut().for_each(|v| v.sort_unstable());
         let [interval, render, readback, upload, present] = &self.series;
@@ -188,6 +192,7 @@ impl Stats {
             "startup": self.startup, "ready_ms": self.ready_ms,
             "startup_ms": self.first.map_or(0, |d| self.ready_ms + d.as_millis()),
             "driver": self.driver, "fullscreen": fullscreen, "refresh_hz": hz,
+            "desktop_mode": mode.map(|m| [m.w, m.h]), "viewport": ui.scaler.last_viewport,
             "output": ui.canvas.output_size().unwrap_or_default(), "picture": picture,
             "warmup_seconds": WARMUP, "seconds": seconds,
             "play_ms": elapsed.as_millis(),
@@ -260,7 +265,7 @@ struct Player {
     /// The sensors the game has started.
     sensors: u8,
     gestures: gestures::Gestures,
-    accounted: u64,
+    playtime: library::Playtime,
     preview: bool,
     /// Keep the game's clock continuous across takeover, bill only active play.
     preview_time: Duration,
@@ -291,7 +296,7 @@ impl Player {
             settings.launched(launch::measured(&self.session.digest, &self.session.launching, startup, first.as_millis()));
         }
         if bench.collect {
-            *report = self.stats.report(elapsed, ui, self.size, bench.fullscreen);
+            *report = self.stats.report(elapsed, ui, self.size);
             report["display_size"] = serde_json::json!(ui.scaler.simulated);
             report["scaling"] = serde_json::json!(self.scaling);
             report["effective_scaling"] = serde_json::json!(ui.scaler.effective);
@@ -304,7 +309,7 @@ impl Player {
         if bench.collect {
             report["guest_exit_status"] = guest_exit.into();
         }
-        settings.account(root, elapsed.as_secs(), &mut self.accounted, true)?;
+        self.playtime.finish(settings, root, elapsed.as_secs())?;
         stop
     }
     /// The on-screen keyboard is up.
@@ -903,6 +908,7 @@ fn start(
     }
     ui.forget();
     ui.scaler.fallbacks = 0;
+    ui.scaler.last_viewport = None;
     let (start, path) = (Instant::now(), path.into());
     Ok(Player {
         stats: Stats::default(),
@@ -932,7 +938,7 @@ fn start(
         keyboard: Default::default(),
         sensors: 0,
         gestures: Default::default(),
-        accounted: 0,
+        playtime: Default::default(),
         preview,
         preview_time: Duration::ZERO,
         gain: if preview { 0. } else { 1. },
@@ -1017,7 +1023,7 @@ pub fn run(cart: Option<PathBuf>, mut roots: Vec<PathBuf>, script: Option<String
         }
         // SAFETY: QOS_CLASS_USER_INTERACTIVE applies to this thread only.
         unsafe { pthread_set_qos_class_self_np(0x21, 0); }
-        if let Err(e) = video.vulkan_load_library(zeus_gpu::share::LOADER) {
+        if let Err(e) = video.vulkan_load_library(zeus_gpu::share::loader()) {
             eprintln!("zeus2: Vulkan loader unavailable: {e}");
         }
     }
@@ -1082,7 +1088,13 @@ pub fn run(cart: Option<PathBuf>, mut roots: Vec<PathBuf>, script: Option<String
             settings.active().name = format!("{} 1", strings[locale]["player"]);
         }
     }
-    if roots.is_empty() {
+    #[cfg(target_os = "macos")]
+    let mut files = crate::macos::Menu::new();
+    #[cfg(target_os = "macos")]
+    let finder = crate::macos::desktop();
+    #[cfg(not(target_os = "macos"))]
+    let finder = false;
+    if roots.is_empty() && !finder {
         roots.push(std::env::current_dir()?);
         roots.push(std::env::current_exe()?.parent().unwrap().to_owned());
     }
@@ -1120,7 +1132,7 @@ pub fn run(cart: Option<PathBuf>, mut roots: Vec<PathBuf>, script: Option<String
     let measured = bench.seconds.is_some() || bench.collect || script.is_some();
     let run = until_closed(|| {
         let c = settings.console;
-        ui.scaler.simulated = bench.display_size.or(c.simulated());
+        ui.scaler.simulated = if bench.benchmark_1080p { None } else { bench.display_size.or(c.simulated()) };
         // All SDL video, touch, pen and controller calls stay on this thread.
         // Deliver events to the game at the sample boundary. Keep a copy for
         // the shell's next draw (menus, focus, shortcuts and gestures).
@@ -1201,7 +1213,10 @@ pub fn run(cart: Option<PathBuf>, mut roots: Vec<PathBuf>, script: Option<String
         }
         // A display plugged in or reset mid-game has a mode of its own: full
         // screen asks for the console's again, unless it still has it.
-        if std::mem::take(&mut redisplay) && (c.mode >= 2 || bench.fullscreen) && crate::display::asked(&video) && !desktop.as_ref().is_some_and(|d| d.current()) {
+        if std::mem::take(&mut redisplay) && (c.mode >= 2 || bench.fullscreen)
+            && (crate::display::incompatible(ui.canvas.window())
+                || crate::display::asked(&video) && !desktop.as_ref().is_some_and(|d| d.current()))
+        {
             applied = None
         }
         if applied != Some(c) {
@@ -1212,20 +1227,31 @@ pub fn run(cart: Option<PathBuf>, mut roots: Vec<PathBuf>, script: Option<String
                 let changed = (|| -> Result<(), String> {
                     if c.mode >= 2 || bench.fullscreen {
                         desktop = None;
-                        // Explicit timed fullscreen runs use the console's 1080p
-                        // mode on macOS, including on an ultrawide desktop.
-                        let benchmark = cfg!(target_os = "macos") && bench.fullscreen && bench.seconds.is_some();
-                        if c.mode == 3 || (!benchmark && crate::display::desktop_wide(window)) {
-                            // The desktop's own mode: the game is scaled to it.
-                            window.set_display_mode(None).map_err(|e| e.to_string())?
-                        } else {
+                        // Clear stale exclusive modes even if the new display query fails.
+                        window.set_display_mode(None).map_err(|e| e.to_string())?;
+                        if c.mode != 3 {
                             // A display that will not change its mode still shows the game, scaled.
                             desktop = crate::display::enter(&video, window).unwrap_or_else(|e| {
                                 eprintln!("zeus2: keeping the desktop's display mode: {e:#}");
                                 None
                             })
                         }
-                        window.set_fullscreen(true).map_err(|e| e.to_string())?
+                        #[cfg(target_os = "macos")]
+                        if bench.benchmark_1080p {
+                            // AppKit centers a size-limited fullscreen content view.
+                            // Restrict the benchmark drawable, never the monitor's aspect.
+                            let (w, h) = crate::display::SIZE;
+                            let density = window.pixel_density();
+                            window.set_maximum_size((w as f32 / density).round() as u32, (h as f32 / density).round() as u32)
+                                .map_err(|e| e.to_string())?;
+                        }
+                        window.set_fullscreen(true).map_err(|e| e.to_string())?;
+                        // Cocoa enters a fullscreen Space asynchronously. Read the
+                        // final drawable size before the cartridge configures its scene.
+                        #[cfg(target_os = "macos")]
+                        if !window.sync() {
+                            return Err(sdl3::get_error().to_string());
+                        }
                     } else {
                         window.set_fullscreen(false).map_err(|e| e.to_string())?;
                         desktop = None;
@@ -1305,6 +1331,13 @@ pub fn run(cart: Option<PathBuf>, mut roots: Vec<PathBuf>, script: Option<String
                 pointed = Some(Instant::now());
             }
             match e {
+                #[cfg(target_os = "macos")]
+                Event::DropFile { ref filename, .. } if finder => {
+                    let path = PathBuf::from(filename);
+                    if path.extension().is_some_and(|s| s.eq_ignore_ascii_case("zcart")) {
+                        files.open = Some(path);
+                    }
+                }
                 Event::Quit { .. } => quit = true,
                 Event::KeyDown { keycode: Some(Keycode::F11), repeat: false, .. } => settings.console.mode = other,
                 Event::KeyDown { keycode: Some(Keycode::Return), keymod, repeat: false, .. } if keymod.intersects(Mod::LALTMOD | Mod::RALTMOD) => settings.console.mode = other,
@@ -1371,6 +1404,22 @@ pub fn run(cart: Option<PathBuf>, mut roots: Vec<PathBuf>, script: Option<String
                 _ => {}
             }
         }
+        #[cfg(target_os = "macos")]
+        let switching = {
+            if files.poll(&mut roots, &root, &settings, player.is_none() && opening.is_none(), &mut refresh)? {
+                return Ok(false);
+            }
+            if player.is_none() && let Some(path) = files.open.take() {
+                preview.clear(sound.as_ref());
+                preview.release(&mut ui);
+                stopped = None;
+                opening = Some(Opening::new(&path, None, false, ""));
+                input.silence();
+            }
+            files.open.is_some()
+        };
+        #[cfg(not(target_os = "macos"))]
+        let switching = false;
         let rebuilt = opening.is_none() && watch.as_mut().is_some_and(Watch::rebuilt);
         // A player who has looked away, or whose controller has gone, finds the game waiting.
         if std::mem::take(&mut input.lost) | away
@@ -1538,7 +1587,7 @@ pub fn run(cart: Option<PathBuf>, mut roots: Vec<PathBuf>, script: Option<String
             }
             let elapsed = p.play_elapsed();
             // (The time is counted in any case; only its being kept can fail.)
-            if let Err(e) = settings.account(&root, elapsed.as_secs(), &mut p.accounted, false) {
+            if let Err(e) = p.playtime.update(&mut settings, &root, elapsed.as_secs()) {
                 eprintln!("zeus2: the time played is not kept: {e:#}");
             }
             let restart = control == Some(Control::Restart) || rebuilt;
@@ -1546,7 +1595,7 @@ pub fn run(cart: Option<PathBuf>, mut roots: Vec<PathBuf>, script: Option<String
                 "time_limit"
             } else if restart {
                 "restart"
-            } else if control == Some(Control::Quit) {
+            } else if switching || control == Some(Control::Quit) {
                 "quit"
             } else if bench.seconds.is_some_and(|s| elapsed.as_secs_f64() >= s) {
                 "seconds"
@@ -1618,7 +1667,7 @@ pub fn run(cart: Option<PathBuf>, mut roots: Vec<PathBuf>, script: Option<String
             } else {
                 Some(Err(anyhow::anyhow!("{}", strings[&settings.locale]["fifoRequired"])))
             };
-            if cart.is_some() && !bench.dev_saves && !bench.watch && o.expected.is_none()
+            if (cart.is_some() || finder) && !bench.dev_saves && !bench.watch && o.expected.is_none()
                 && let Some(Ok(s)) = &ready
                 && settings.player().can_play(&s.manifest)
                 && settings.player().changed(&s.manifest.id, &s.digest)
@@ -1705,9 +1754,13 @@ pub fn run(cart: Option<PathBuf>, mut roots: Vec<PathBuf>, script: Option<String
                 let (tx, rx) = crossbeam_channel::bounded(1);
                 scanning = Some(rx);
                 let (mut dirs, previous, root) = (roots.clone(), library.clone(), root.clone());
+                #[cfg(target_os = "macos")]
+                let backup_folders = files.backups.clone();
+                #[cfg(not(target_os = "macos"))]
+                let backup_folders = Vec::new();
                 std::thread::spawn(move || {
-                    let disks = library::removable();
-                    dirs.extend(disks.iter().cloned());
+                    let disks = if finder { backup_folders } else { library::removable() };
+                    if !finder { dirs.extend(disks.iter().cloned()); }
                     let scan = library::scan(&dirs, previous);
                     if let Err(e) = library::remember(&root, &scan.items) {
                         eprintln!("zeus2: the shelf is not remembered: {e:#}")
@@ -1795,6 +1848,7 @@ pub fn run(cart: Option<PathBuf>, mut roots: Vec<PathBuf>, script: Option<String
         // Keep what the menus changed; in a game only the console's settings are changed by hand.
         if c != settings.console || player.is_none() && saved != serde_json::to_string(&settings)? {
             // A full disk is said, and is no reason to end a game being played.
+            if let Some(p) = &mut player { p.playtime.drain(); }
             if let Err(e) = settings.save(&root) {
                 eprintln!("zeus2: the settings are not kept: {e:#}");
                 menu.message = format!("{} ({e:#})", strings[&settings.locale]["settingsFailed"]);

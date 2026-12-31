@@ -39,7 +39,8 @@ bool zeusIsAttractMode(void);
 void zeusLoadingProgress(float fraction);
 bool documentHidden(void);                       /* document.hidden */
 /* Suggested surface dimensions in game pixels. renderHeight overrides the
- * console preset. With maxAspectRatio, re-read these on EVENT_RESIZE.
+ * console preset. aspectRatio fixes the shape. With maxAspectRatio,
+ * re-read these on EVENT_RESIZE.
  * Presenting at a different size is allowed. */
 int32_t windowInnerWidth(void);
 int32_t windowInnerHeight(void);

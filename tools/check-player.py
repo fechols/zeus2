@@ -139,10 +139,14 @@ def exercise(player, carts, root):
     meta = json.loads(files["manifest.json"])
     del meta["maxAspectRatio"], meta["renderHeight"]
     shaped = root / "shaped.zcart"
-    for extra, expected in (({}, [1280, 720]), ({"maxAspectRatio": "43:18", "renderHeight": 360}, [860, 360])):
+    for extra, display, expected in (
+        ({}, "5120x1440", [1280, 720]),
+        ({"maxAspectRatio": "43:18", "renderHeight": 360}, "5120x1440", [860, 360]),
+        ({"aspectRatio": "43:18", "renderHeight": 360}, "1920x1080", [860, 360]),
+    ):
         files["manifest.json"] = json.dumps({**meta, **extra}).encode()
         write_cart(shaped, files)
-        r, log = run(shaped, "--display-size", "5120x1440", "--dev-saves")
+        r, log = run(shaped, "--display-size", display, "--dev-saves")
         check(r["picture"] == expected, log)
 
     # Compare the same tick with and without FXAA. Cycle point -> bilinear

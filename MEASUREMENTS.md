@@ -2,11 +2,47 @@
 
 ## Chopper 2 on Apple M1
 
+### Signed App Sandbox build
+
+December 31, 2026. Local Apple Development release build on top of `77b70e8` on an M1 with 8 GiB RAM, macOS 27.0 and MoltenVK 1.4.2. The signed CLI launched five fresh playback processes in an unlocked desktop session. The runs used a new Zeus profile and existing system caches. The timer measures the first picture submitted by the player. It excludes process startup and window creation.
+
+| Stage | Median |
+| --- | ---: |
+| Snapshot and verification | 328 ms |
+| WASM compilation | 55.6 ms |
+| Device setup | 26.3 ms |
+| Shader module creation | 11.7 ms |
+| Pipeline creation | 16.2 ms |
+| Game setup after worker ready | 2,152 ms |
+| First picture | **2,290 ms** |
+| Including snapshot and verification | **2,646 ms** |
+
+First pictures took 2,409, 2,318, 2,169, 2,172 and 2,290 ms. Each run shared every submitted image. Each row is an independent median. Pipeline time fell from 1,723 ms with the previous discovery policy to 16.2 ms with the warm service identity. In an earlier series with the checks build, three fresh headless processes took 1,736, 15.8 and 15.8 ms to prepare pipelines. These results are consistent with cache reuse. No OS cache was inspected or cleared. To repeat the windowed series after staging Chopper 2, use `sh tools/macos.sh startup`.
+
+#### Fullscreen results on a 3440 × 1440 desktop at 60 Hz
+
+Chopper 2 `c12b574` passed all five automated groups and both 82-second flights on the unlocked M1. Each flight used seven CPU ranks, a fresh profile and CoreAudio. Zeus kept the desktop at 3440 × 1440 in both runs.
+
+| Flight | Scene | Cartridge picture | Fullscreen drawable | First picture | Rendered / presented FPS | p99 interval | Shared / submitted |
+| --- | --- | --- | --- | ---: | ---: | ---: | ---: |
+| Strict 1080p | 1280 × 720 | 1920 × 1080 | 1920 × 1080 | 2.280 s | 59.97 / 59.97 | 17.01 ms | 4,795 / 4,795 |
+| Automatic ultrawide | 1720 × 720 | 2580 × 1080 | 3440 × 1440 | 2.368 s | 59.97 / 59.97 | 17.03 ms | 4,789 / 4,789 |
+
+Both runs sampled 9,845 input ticks with **zero host misses, input gaps, missed PCM frames or audio underruns**. Each measured minute had 7,200 solves at 120 Hz, a 60 Hz world and a lowest five-second render rate of 59.80 FPS. The player estimated two repeated refreshes in each run. There were no undeclared pipelines. All submitted pictures used IOSurface.
+
+`sh tools/macos.sh benchmark` uses the unmodified `check.py measure --fps 60` test. AppKit centered the 1920 × 1080 drawable. The separate ultrawide run used `--fullscreen --seconds 82` and `check.py measure --fps 60 --desktop` with independent checks for fullscreen at 59–61 Hz, a 1720 × 720 scene, a 2580 × 1080 picture, a full 3440 × 1440 viewport, shared images and CoreAudio.
+
+Zeus's own screenshots confirmed that Automatic filled the screen and `--display-size 1920x1080` drew a centered 2560 × 1440 picture with 440 black pixels on each side. A fixed 32:9 Spin cartridge in a 1280 × 720 window produced 180 black rows above and below the picture. All pixels in those bars were black.
+
+The first locked-screen attempt stayed at 1280 × 720 and failed. An unlocked run before moving playtime checkpoints off the input thread recorded two missed ticks and one underrun. A diagnostic build traced two missed ticks to synchronous 10.4 ms and 16.1 ms checkpoints. The release writes snapshots on a background thread, joins the writer before explicit saves and flushes the final playtime on exit.
+
+### Earlier custom sandbox measurements
+
 December 31, 2026. Local arm64 release build from the macOS changes on top of `c3cb54d`, macOS 27.0, 8 GiB RAM, MoltenVK 1.4.2 and CoreAudio. Chopper 2 at `c12b574` ran with seven CPU ranks and its default adaptive detail. The scene rendered at 1280×720, with FXAA and the HUD composited for 1920×1080 output.
 
 ### Startup
 
-Letting Metal locate the cache directory cut median time to the first picture by **9.370 s (68.7%)**. The [worker policy](SECURITY.md#where-the-checks-run) keeps cache contents inaccessible. Each series started with a fresh Zeus profile and reused it across separate windowed player processes. The macOS caches were left in place.
+Letting Metal locate the cache directory cut median time to the first picture by **9.370 s (68.7%)**. That earlier worker policy kept cache contents inaccessible. Each series started with a fresh Zeus profile and reused it across separate windowed player processes. The macOS caches were left in place.
 
 | Median elapsed time | Original policy, 3 runs | Directory discovery, 5 runs |
 | --- | ---: | ---: |

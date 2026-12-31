@@ -7,7 +7,7 @@ Zeus 2 packs a wasm32 program, SPIR-V 1.6 shaders and game data in one `.zcart` 
 - For a Rust game, install Rust with Cargo and run `rustup target add wasm32-wasip1-threads`. The packaged SDK includes the bindings and support archive. A source checkout builds that archive with Python and WASI SDK 35.
 - For C17 or C++23, use [wasi-sdk 35](https://github.com/WebAssembly/wasi-sdk/releases), at `$WASI_SDK` (by default `~/opt/wasi-sdk-35.0-x86_64-windows`, `~/opt/wasi-sdk-35.0-arm64-macos` or `~/opt/wasi-sdk-35.0-x86_64-linux`).
 - `glslc` and `spirv-val` from the Vulkan SDK to rebuild shader binaries. The starter and examples build without them.
-- `zeus-cart` and `zeus2`. On Apple silicon [build both locally](../README.md#apple-silicon-macos) and add `target/release` to your path. The SDK download has the packer for each platform in `bin/windows-x64`, `bin/linux-x64` and `bin/pi5-arm64`, next to this `sdk` folder. Put that folder on your `PATH`. The player is a separate download: put `zeus2` on your `PATH` too, or copy it beside `zeus-cart`. In a source checkout, build both as the main README says.
+- `zeus-cart` and `zeus2`. On Apple silicon [build both locally](../README.md#apple-silicon-macos) and add `target/release` to your path, or use the macOS developer ZIP. Keep its `zeus2` link beside `Zeus 2 CLI.app` and `zeus-cart`. The SDK download has the packer for each platform in `bin/windows-x64`, `bin/linux-x64` and `bin/pi5-arm64`, next to this `sdk` folder. Put that folder on your `PATH`. The player is a separate download: put `zeus2` on your `PATH` too, or copy it beside `zeus-cart`. In a source checkout, build both as the main README says.
 
 The C and C++ scripts use a POSIX shell such as Git Bash on Windows. The Rust workflow runs directly from a terminal.
 
@@ -377,7 +377,8 @@ Port libraries that expect open files by passing a buffer or using their memory-
 | `turbo` | Optional boolean, defaults to false. Set to true for private ranks |
 | `buffering` | Optional. Defaults to `"triple"`. Use `"double"` to request lower display latency |
 | `renderHeight` | Optional integer from 1 through 2160. Defaults to the console preset height |
-| `maxAspectRatio` | Optional string of the form `"width:height"`, from `"16:9"` (default) through `"32:9"` |
+| `maxAspectRatio` | Adapt to the drawable up to this `"width:height"` limit, from `"16:9"` (default) through `"32:9"` |
+| `aspectRatio` | Keep a fixed `"width:height"` from `"16:9"` through `"32:9"`. Mutually exclusive with `maxAspectRatio` |
 | `scaling` | Optional `"integer"`, `"point"`, `"bilinear"` (default), `"bicubic"` or `"fsr1"` |
 | `fsrSharpness` | Optional sharpening gain from 0 through 1, default 0.5. Zero skips the sharpening pass |
 | `shaders` | Every `.spv` file in the game: all are built before play |
@@ -403,7 +404,9 @@ A pixel art game can fix the height at 360 lines, allow widths up to the shape i
 
 Read `windowInnerWidth()` and `windowInnerHeight()` when configuring the surface. Rust has `zeus::picture_size()`. These are game pixels. A cartridge can still choose its own surface dimensions. Zeus displays the entire submitted picture at its actual aspect.
 
-The width follows the drawable aspect, clamped between 16:9 and the game's limit, rounded to a whole pixel within that limit. At 360p the example gets 640 × 360 on a 16:9 display and 860 × 360 on both 3440 × 1440 and 5120 × 1440 displays. It gets side bars on the latter. A game tested through 32:9 can use 1280 × 360 there. Use an exact ratio such as `"43:18"` for 3440 × 1440. The label “21:9” covers several different monitor shapes.
+With `maxAspectRatio` the width follows the drawable aspect, clamped between 16:9 and the game's limit, rounded to a whole pixel within that limit. At 360p the example gets 640 × 360 on a 16:9 display and 860 × 360 on both 3440 × 1440 and 5120 × 1440 displays. It gets side bars on the latter. A game tested through 32:9 can use 1280 × 360 there. Use an exact ratio such as `"43:18"` for 3440 × 1440. The label “21:9” covers several different monitor shapes.
+
+For a fixed composition, replace `"maxAspectRatio": "43:18"` with `"aspectRatio": "32:9"`. The suggested picture stays 1280 × 360 on every screen at this render height, including in headless runs. Zeus rounds the fixed width to the nearest pixel. On a 1920 × 1080 output the picture fills 1920 × 540 with 270 black pixels above and below. Conversely, a 16:9 picture on a 3440 × 1440 output fills 2560 × 1440 with 440 black pixels on either side. Integer scaling can leave additional space.
 
 When a new width has held steady for 150 ms, Zeus sends `EVENT_RESIZE`. Read the dimensions again, request `webSurfaceConfigureAsync` and continue drawing at the old size until the request succeeds. Then update the projection, size-dependent textures and HUD layout. See [Spin](examples/spin/main.c), its [surface helper](examples/surface.h) and [Stress](examples/stress/main.c) for a depth buffer example. Rust's `gpu::Screen` configures the initial size and offers `screen.resize().await` for later changes. Pointer and virtual keyboard coordinates follow the picture currently on screen.
 

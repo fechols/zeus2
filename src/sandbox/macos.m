@@ -1,146 +1,300 @@
-// Keep ABI-sensitive Mach message layouts and process setup in the SDK.
+// XPC carries capabilities only. The bounded Rust wire protocol still
+// handles frames, input, audio and save requests over one-way pipes.
 #import <Foundation/Foundation.h>
 #import <IOSurface/IOSurface.h>
-#include <mach/mach.h>
-#include <servers/bootstrap.h>
-#include <spawn.h>
+#import <Security/Security.h>
 #include <libproc.h>
-#include <errno.h>
+#include <stdatomic.h>
+#include <xpc/xpc.h>
+#include <fcntl.h>
+#include <unistd.h>
+
+#define ROOT_ID @"io.github.fechols.zeus2"
+enum { SLOTS = 4, MAX_RINGS = 32 };
+typedef int (*Worker)(bool, const int *, size_t);
+static Worker runWorker;
+static BOOL inspecting;
+static dispatch_queue_t jobs;
+static _Atomic bool started;
+static NSString *hostID;
+
+static bool authenticate(xpc_connection_t connection, NSString *identifier) {
+    // Fail closed on a mis-signed helper. XPC pins both the peer's signing
+    // identifier and its membership in our own team, in each direction.
+    SecCodeRef code;
+    CFDictionaryRef info = NULL;
+    if (SecCodeCopySelf(kSecCSDefaultFlags, &code)) return false;
+    OSStatus rc = SecCodeCopySigningInformation(code, kSecCSSigningInformation, &info);
+    CFRelease(code);
+    if (rc || !info) return false;
+    NSDictionary *signing = CFBridgingRelease(info);
+    NSDictionary *entitlements = signing[(__bridge NSString *)kSecCodeInfoEntitlementsDict];
+    NSString *own = NSBundle.mainBundle.bundleIdentifier;
+    if (![own isEqual:ROOT_ID @".cli"] && ![own isEqual:ROOT_ID @".tests"] &&
+        ![entitlements[@"com.apple.security.app-sandbox"] isEqual:@YES]) return false;
+    xpc_peer_requirement_t requirement =
+        xpc_peer_requirement_create_team_identity(identifier.UTF8String, NULL);
+    if (!requirement) return false;
+    xpc_connection_set_peer_requirement(connection, requirement);
+    return true;
+}
+
+static void configureVulkan(void) {
+    NSString *manifest = [NSBundle.mainBundle.resourcePath stringByAppendingPathComponent:@"vulkan/icd.d/MoltenVK_icd.json"];
+    setenv("VK_DRIVER_FILES", manifest.fileSystemRepresentation, 1);
+    setenv("VK_LOADER_LAYERS_DISABLE", "~all~", 1);
+    unsetenv("VK_INSTANCE_LAYERS");
+}
+
+@interface ZeusJob : NSObject
+@property (atomic) int status;
+@property (atomic) BOOL cancelled;
+@property (nonatomic, strong) xpc_connection_t connection;
+@end
+@implementation ZeusJob
+@end
+
+// The caller retains the job until it has drained the session. An XPC
+// interruption is terminal. Never replay a cartridge after a crash.
+void *zeus_start(const size_t *handles, size_t count, bool inspect, uint64_t limit) {
+    @autoreleasepool {
+        // A preview may still own the displayed IOSurface while the
+        // next game starts. Two distinct launchd services allow that
+        // handoff without reusing a process or another game's JIT.
+        static _Atomic unsigned turn;
+        NSString *suffix = inspect ? @".inspect" :
+            ((atomic_fetch_add(&turn, 1) & 1) ? @".next" : @".play");
+        NSString *service = [NSBundle.mainBundle.bundleIdentifier stringByAppendingString:suffix];
+        if (!service || count != (inspect ? 4 : 8)) return NULL;
+        xpc_connection_t c = xpc_connection_create(service.UTF8String, NULL);
+        if (!c) return NULL;
+        if (!authenticate(c, service)) {
+            // XPC requires activation even when configuration failed.
+            xpc_connection_set_event_handler(c, ^(xpc_object_t event) { (void)event; });
+            xpc_connection_cancel(c);
+            xpc_connection_activate(c);
+            return NULL;
+        }
+        ZeusJob *job = [ZeusJob new];
+        job.connection = c;
+        job.status = -1;
+        xpc_connection_set_event_handler(c, ^(xpc_object_t event) {
+            // The reply handler also gets a terminal error if the peer dies.
+            if (xpc_get_type(event) != XPC_TYPE_ERROR) xpc_connection_cancel(c);
+        });
+        xpc_connection_resume(c);
+        xpc_object_t open = xpc_dictionary_create_empty();
+        xpc_object_t fds = xpc_array_create_empty();
+        for (size_t i = 0; i < count; ++i) xpc_array_set_fd(fds, XPC_ARRAY_APPEND, (int)handles[i]);
+        xpc_dictionary_set_value(open, "open", fds);
+        xpc_dictionary_set_uint64(open, "limit", limit);
+        xpc_connection_send_message_with_reply(c, open, NULL, ^(xpc_object_t reply) {
+            int status = 1;
+            if (xpc_get_type(reply) == XPC_TYPE_DICTIONARY) {
+                xpc_object_t code = xpc_dictionary_get_value(reply, "code");
+                if (code && xpc_get_type(code) == XPC_TYPE_INT64 && xpc_int64_get_value(code)==0)
+                    status = 0;
+            } else if (!job.cancelled && xpc_get_type(reply) == XPC_TYPE_ERROR) {
+                fprintf(stderr, "zeus2: %s: %s\n", service.UTF8String,
+                    xpc_dictionary_get_string(reply, XPC_ERROR_KEY_DESCRIPTION));
+            }
+            // The host can be joining an audio or save pipe reader before
+            // dropping the job. Release the peer (and all remaining writer
+            // references) as soon as its authenticated reply arrives.
+            xpc_connection_cancel(c);
+            job.status = status;
+        });
+        return (__bridge_retained void *)job;
+    }
+}
+
+int zeus_status(void *p) { return ((__bridge ZeusJob *)p).status; }
+void zeus_stop(void *p) {
+    ZeusJob *job = (__bridge ZeusJob *)p;
+    job.cancelled = YES;
+    xpc_connection_cancel(job.connection);
+}
+void zeus_close(void *p) {
+    ZeusJob *job = (__bridge_transfer ZeusJob *)p;
+    job.cancelled = YES;
+    xpc_connection_cancel(job.connection);
+}
+
+int zeus_send(void *p, uint64_t generation, const mach_port_t *ports) {
+    @autoreleasepool {
+        ZeusJob *job = (__bridge ZeusJob *)p;
+        if (job.status != -1) return EPIPE;
+        xpc_object_t msg = xpc_dictionary_create_empty();
+        xpc_object_t images = xpc_array_create_empty();
+        for (int i = 0; i < SLOTS; ++i) {
+            IOSurfaceRef surface = IOSurfaceLookupFromMachPort(ports[i]);
+            if (!surface) return EINVAL;
+            xpc_object_t image = IOSurfaceCreateXPCObject(surface);
+            CFRelease(surface);
+            if (!image) return EINVAL;
+            xpc_array_append_value(images, image);
+        }
+        xpc_dictionary_set_value(msg, "images", images);
+        xpc_dictionary_set_uint64(msg, "generation", generation);
+        xpc_connection_send_message(job.connection, msg);
+        return 0;
+    }
+}
+
+static dispatch_semaphore_t ready;
+static NSMutableArray *rings;
+
+int zeus_receive(uint64_t generation, mach_port_t *out) {
+    @autoreleasepool {
+        if (!ready || dispatch_semaphore_wait(ready, dispatch_time(DISPATCH_TIME_NOW, 5*NSEC_PER_SEC))) return ETIMEDOUT;
+        xpc_object_t message;
+        @synchronized (rings) {
+            message = rings.firstObject;
+            [rings removeObjectAtIndex:0];
+        }
+        if (generation != xpc_dictionary_get_uint64(message, "generation")) return EINVAL;
+        xpc_object_t images = xpc_dictionary_get_array(message, "images");
+        if (!images || xpc_array_get_count(images) != SLOTS) return EINVAL;
+        for (int i = 0; i < SLOTS; ++i) {
+            IOSurfaceRef surface = IOSurfaceLookupFromXPCObject(xpc_array_get_value(images, i));
+            out[i] = surface ? IOSurfaceCreateMachPort(surface) : MACH_PORT_NULL;
+            if (surface) CFRelease(surface);
+            if (!MACH_PORT_VALID(out[i])) {
+                while (i) mach_port_deallocate(mach_task_self(),out[--i]);
+                return EINVAL;
+            }
+        }
+        return 0;
+    }
+}
+
+// A watchdog independent of the game loop can stop a blocked runtime.
+// launchd owns the service PID. The client never signals a recycled PID.
+static void watch(uint64_t limit) {
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED,0), ^{
+        for (;;) {
+            struct rusage_info_v2 info;
+            if (proc_pid_rusage(getpid(), RUSAGE_INFO_V2, (rusage_info_t *)&info) ||
+                info.ri_phys_footprint > limit) _exit(1);
+            usleep(40000);
+        }
+    });
+}
+
+static int execute(xpc_object_t fds) {
+    size_t n = xpc_array_get_count(fds);
+    if (n != (inspecting ? 4 : 8)) _exit(1);
+    int args[8];
+    for (size_t i = 0; i < n; i++) {
+        args[i] = xpc_array_dup_fd(fds, i);
+        if (args[i] < 3) _exit(1);
+    }
+    if ((fcntl(args[3], F_GETFL) & O_ACCMODE) != O_RDONLY) _exit(1);
+    for (int i=0; i<3; ++i) if (dup2(args[i],i) < 0) _exit(1);
+    int result = runWorker(inspecting, args+3, n-3);
+    fflush(NULL);
+    for (size_t i=0; i<n; i++) close(args[i]);
+    // A reusable inspector must not retain any client's pipes.
+    int nullfd = open("/dev/null",O_RDWR);
+    if (nullfd < 0) _exit(1);
+    for (int i=0; i<3; ++i) if (dup2(nullfd,i)<0) _exit(1);
+    close(nullfd);
+    return result;
+}
+
+@interface ZeusClient : NSObject
+@property (atomic) BOOL active;
+@end
+@implementation ZeusClient
+@end
+static void acceptClient(xpc_connection_t peer) {
+    if (!authenticate(peer, hostID)) _exit(1);
+    ZeusClient *client = [ZeusClient new];
+    xpc_connection_set_event_handler(peer, ^(xpc_object_t m) {
+        @autoreleasepool {
+            if (xpc_get_type(m) == XPC_TYPE_ERROR) {
+                if (client.active || !inspecting) _exit(client.active ? 1 : 0);
+                return;
+            }
+            if (xpc_get_type(m) != XPC_TYPE_DICTIONARY) _exit(1);
+            xpc_object_t fds = xpc_dictionary_get_array(m, "open");
+            if (fds) {
+                if (client.active) _exit(1);
+                bool first = !atomic_exchange(&started, true);
+                if (!first && !inspecting) { xpc_connection_cancel(peer); return; }
+                uint64_t limit = xpc_dictionary_get_uint64(m, "limit");
+                if (!limit) _exit(1);
+                if (first) watch(limit);
+                client.active = YES;
+                dispatch_async(jobs, ^{
+                    @autoreleasepool {
+                        xpc_object_t reply = xpc_dictionary_create_reply(m);
+                        if (!reply) _exit(1);
+                        int result = execute(fds);
+                        xpc_dictionary_set_int64(reply,"code",result);
+                        client.active = NO;
+                        xpc_connection_send_message(peer,reply);
+                        // Stay alive for XPC to authenticate the reply. The
+                        // host releases the connection after reading it.
+                    }
+                });
+            } else {
+                if (inspecting || !client.active) _exit(1);
+                @synchronized (rings) {
+                    if (rings.count >= MAX_RINGS) _exit(1);
+                    [rings addObject:m];
+                }
+                dispatch_semaphore_signal(ready);
+            }
+        }
+    });
+    xpc_connection_resume(peer);
+}
+
+// Resolve each role from the code-signed bundle. No command-line option
+// can turn the unsandboxed developer host into a cartridge interpreter.
+int zeus_role(void) {
+    @autoreleasepool {
+        NSString *name = NSBundle.mainBundle.bundleIdentifier;
+        if (!name) return 0;
+        if ([name isEqual:ROOT_ID] || [name isEqual:ROOT_ID @".tests.gui"]) { configureVulkan(); return 1; }
+        if ([name isEqual:ROOT_ID @".cli"] || [name isEqual:ROOT_ID @".tests"]) {
+            configureVulkan(); return 2;
+        }
+        if ([name hasSuffix:@".inspect"]) return 3;
+        if ([name hasSuffix:@".play"] || [name hasSuffix:@".next"]) return 4;
+        return 0;
+    }
+}
+
+void zeus_service(Worker fn, bool inspect) {
+    @autoreleasepool {
+        inspecting = inspect;
+        runWorker = fn;
+        NSString *name = NSBundle.mainBundle.bundleIdentifier;
+        hostID = [name substringToIndex:[name rangeOfString:@"." options:NSBackwardsSearch].location];
+        if (![hostID isEqual:ROOT_ID] && ![hostID isEqual:ROOT_ID @".cli"] &&
+            ![hostID isEqual:ROOT_ID @".tests"] && ![hostID isEqual:ROOT_ID @".tests.gui"]) _exit(1);
+        if (!inspect) configureVulkan();
+        jobs = dispatch_queue_create("io.github.fechols.zeus2.work",DISPATCH_QUEUE_SERIAL);
+        ready = dispatch_semaphore_create(0);
+        rings = [NSMutableArray array];
+    }
+    xpc_main(acceptClient);
+}
+
 
 mach_port_t zeus_surface(uint32_t width, uint32_t height) {
     @autoreleasepool {
         NSDictionary *props = @{
-            (id)kIOSurfaceWidth: @(width), (id)kIOSurfaceHeight: @(height),
-            (id)kIOSurfaceBytesPerElement: @4, (id)kIOSurfacePixelFormat: @((uint32_t)'RGBA'),
-            (id)kIOSurfaceBytesPerRow: @(IOSurfaceAlignProperty(kIOSurfaceBytesPerRow, width * 4))
+            (__bridge id)kIOSurfaceWidth: @(width), (__bridge id)kIOSurfaceHeight: @(height),
+            (__bridge id)kIOSurfaceBytesPerElement: @4, (__bridge id)kIOSurfacePixelFormat: @((uint32_t)'RGBA'),
+            (__bridge id)kIOSurfaceBytesPerRow: @(IOSurfaceAlignProperty(kIOSurfaceBytesPerRow, width * 4))
         };
-        IOSurfaceRef surface = IOSurfaceCreate((CFDictionaryRef)props);
+        IOSurfaceRef surface = IOSurfaceCreate((__bridge CFDictionaryRef)props);
         if (!surface) return MACH_PORT_NULL;
         mach_port_t port = IOSurfaceCreateMachPort(surface);
         CFRelease(surface);
         return port;
     }
-}
-
-// No post-fork work in a multithreaded Cocoa process. Even an inherited
-// descriptor with CLOEXEC cleared by the caller is closed unless listed.
-int zeus_spawn(pid_t *pid, const char *path, char **argv, char **env,
-               const size_t *handles, size_t count) {
-    posix_spawnattr_t attr;
-    posix_spawn_file_actions_t actions;
-    int err = posix_spawnattr_init(&attr);
-    if (err) return err;
-    err = posix_spawn_file_actions_init(&actions);
-    if (!err) {
-        err = posix_spawnattr_setflags(&attr, POSIX_SPAWN_CLOEXEC_DEFAULT);
-        // Support pre-26 SDKs and deployment targets.
-#pragma clang diagnostic push
-#pragma clang diagnostic ignored "-Wdeprecated-declarations"
-        if (!err) err = posix_spawn_file_actions_addchdir_np(&actions, "/");
-#pragma clang diagnostic pop
-        for (size_t i = 0; !err && i < count; ++i) {
-            int fd = (int)handles[i];
-            err = i < 3 ? posix_spawn_file_actions_adddup2(&actions, fd, (int)i)
-                        : posix_spawn_file_actions_addinherit_np(&actions, fd);
-        }
-        if (!err) err = posix_spawn(pid, path, &actions, &attr, argv, env);
-        posix_spawn_file_actions_destroy(&actions);
-    }
-    posix_spawnattr_destroy(&attr);
-    return err;
-}
-
-uint64_t zeus_footprint(pid_t pid) {
-    struct rusage_info_v2 info;
-    if (proc_pid_rusage(pid, RUSAGE_INFO_V2, (rusage_info_t *)&info)) return UINT64_MAX;
-    return info.ri_phys_footprint;
-}
-
-// A random, single-use rendezvous. Only the newly spawned worker can
-// register its delivery endpoint. The endpoint accepts grants from the
-// parent only. Neither party exchanges task ports.
-mach_port_t zeus_listen(const char *name) {
-    mach_port_t listener = MACH_PORT_NULL;
-    if (bootstrap_check_in(bootstrap_port, name, &listener)) return MACH_PORT_NULL;
-    return listener;
-}
-
-void zeus_close_port(mach_port_t port, bool receiver) {
-    if (receiver) mach_port_mod_refs(mach_task_self(), port, MACH_PORT_RIGHT_RECEIVE, -1);
-    else mach_port_deallocate(mach_task_self(), port);
-}
-
-enum { HELLO = 710, GRANT = 711, SLOTS = 4 };
-typedef struct {
-    mach_msg_header_t header;
-    mach_msg_body_t body;
-    mach_msg_port_descriptor_t rights[SLOTS];
-    uint64_t generation;
-} Packet;
-
-static int transmit(mach_port_t dst, mach_msg_id_t id, uint64_t generation,
-                    const mach_port_t *rights, int n) {
-    Packet msg = {0};
-    msg.header.msgh_bits = MACH_MSGH_BITS(MACH_MSG_TYPE_COPY_SEND, 0) | MACH_MSGH_BITS_COMPLEX;
-    msg.header.msgh_remote_port = dst;
-    msg.header.msgh_id = id;
-    msg.body.msgh_descriptor_count = n;
-    msg.generation = generation;
-    for (int i = 0; i < n; i++) {
-        msg.rights[i].type = MACH_MSG_PORT_DESCRIPTOR;
-        msg.rights[i].disposition = id == HELLO ? MACH_MSG_TYPE_MAKE_SEND : MACH_MSG_TYPE_COPY_SEND;
-        msg.rights[i].name = rights[i];
-    }
-    return mach_msg(&msg.header, MACH_SEND_MSG | MACH_SEND_TIMEOUT, sizeof(msg), 0,
-                    MACH_PORT_NULL, 250, MACH_PORT_NULL);
-}
-
-static int receive_ports(mach_port_t src, pid_t sender, mach_msg_id_t id,
-                         uint64_t generation, mach_port_t *ports, int n) {
-    struct { Packet msg; mach_msg_audit_trailer_t trailer; } buffer = {0};
-    Packet *msg = &buffer.msg;
-    int err = mach_msg(&msg->header, MACH_RCV_MSG | MACH_RCV_TIMEOUT |
-        MACH_RCV_TRAILER_TYPE(MACH_MSG_TRAILER_FORMAT_0) |
-        MACH_RCV_TRAILER_ELEMENTS(MACH_RCV_TRAILER_AUDIT), 0, sizeof(buffer), src,
-        id == HELLO ? 5000 : 0, MACH_PORT_NULL);
-    if (err) return err;
-    if (msg->header.msgh_size != sizeof(Packet) || msg->header.msgh_id != id ||
-        !(msg->header.msgh_bits & MACH_MSGH_BITS_COMPLEX) || msg->header.msgh_remote_port ||
-        msg->body.msgh_descriptor_count != (unsigned)n || msg->generation != generation ||
-        buffer.trailer.msgh_trailer_size < sizeof(buffer.trailer) ||
-        (pid_t)buffer.trailer.msgh_audit.val[5] != sender) goto invalid;
-    for (int i = 0; i < n; i++) {
-        if (msg->rights[i].type != MACH_MSG_PORT_DESCRIPTOR ||
-            msg->rights[i].disposition != MACH_MSG_TYPE_PORT_SEND ||
-            !MACH_PORT_VALID(msg->rights[i].name)) goto invalid;
-        ports[i] = msg->rights[i].name;
-    }
-    return 0;
-invalid:
-    mach_msg_destroy(&msg->header);
-    return EINVAL;
-}
-
-mach_port_t zeus_connect(const char *name) {
-    mach_port_t server, port = MACH_PORT_NULL;
-    if (bootstrap_look_up(bootstrap_port, name, &server)) return MACH_PORT_NULL;
-    if (!mach_port_allocate(mach_task_self(), MACH_PORT_RIGHT_RECEIVE, &port) &&
-        transmit(server, HELLO, 0, &port, 1)) {
-        zeus_close_port(port, true);
-        port = MACH_PORT_NULL;
-    }
-    zeus_close_port(server, false);
-    return port;
-}
-
-int zeus_accept(mach_port_t src, pid_t pid, mach_port_t *client) {
-    return receive_ports(src, pid, HELLO, 0, client, 1);
-}
-
-int zeus_send(mach_port_t dst, uint64_t generation, const mach_port_t *ports) {
-    return transmit(dst, GRANT, generation, ports, SLOTS);
-}
-
-int zeus_receive(mach_port_t src, pid_t pid, uint64_t generation, mach_port_t *ports) {
-    return receive_ports(src, pid, GRANT, generation, ports, SLOTS);
 }

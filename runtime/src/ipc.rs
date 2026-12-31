@@ -18,6 +18,9 @@ pub struct Launch {
     pub available_bytes: u64,
     /// Report every pipeline the cart makes, for its pipeline list.
     pub record_pipelines: bool,
+    // XPC services do not inherit the developer's environment.
+    #[cfg(all(target_os = "macos", feature = "canary"))]
+    pub canary: bool,
     pub software_gpu: bool,
     /// Physical device and driver UUIDs. No sharing in headless or copy mode.
     pub share: Option<([u8; 16], [u8; 16])>,

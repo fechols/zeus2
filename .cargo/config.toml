@@ -12,7 +12,7 @@ rustflags = ["-C", "target-cpu=x86-64-v3"]
 rustflags = ["-C", "target-cpu=cortex-a76"]
 
 [env]
-CMAKE_TOOLCHAIN_FILE_aarch64_apple_darwin = { value = "tools/sdl.cmake", relative = true }
+CMAKE_TOOLCHAIN_FILE_aarch64_apple_darwin = { value = "tools/sdl-macos.cmake", relative = true }
 CFLAGS_x86_64_pc_windows_msvc = "/O1 /Os /arch:AVX2"
 CXXFLAGS_x86_64_pc_windows_msvc = "/O1 /Os /arch:AVX2"
 CFLAGS_x86_64_unknown_linux_gnu = "-Os -march=x86-64-v3"

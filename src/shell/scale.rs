@@ -149,6 +149,8 @@ pub struct Scaler<'a> {
     scratch: Option<Texture<'a>>,
     size: Size,
     pub simulated: Option<Size>,
+    /// Last successfully drawn destination in physical output pixels.
+    pub last_viewport: Option<[u32; 4]>,
     pub effective: Scaling,
     pub fallbacks: u64,
 }
@@ -275,16 +277,21 @@ impl<'a> Scaler<'a> {
                 return None;
             }
         }
+        self.last_viewport = Some([to.x as u32, to.y as u32, size.0, size.1]);
         let density = canvas.window().pixel_density().max(0.01);
-        Some(View {
-            x: to.x / density,
-            y: to.y / density,
-            // Invert the actual pixel-aligned rectangle on each axis.
-            scale_x: to.w / input.0 as f32 / density,
-            scale_y: to.h / input.1 as f32 / density,
-            window_width: output.0 as f32 / density,
-            window_height: output.1 as f32 / density,
-        })
+        Some(input_view(to, input, output, density))
+    }
+}
+
+fn input_view(to: SDL_FRect, input: Size, output: Size, density: f32) -> View {
+    View {
+        x: to.x / density,
+        y: to.y / density,
+        // Invert the actual pixel-aligned rectangle on each axis.
+        scale_x: to.w / input.0 as f32 / density,
+        scale_y: to.h / input.1 as f32 / density,
+        window_width: output.0 as f32 / density,
+        window_height: output.1 as f32 / density,
     }
 }
 
@@ -306,6 +313,27 @@ mod tests {
         assert_eq!((to.x, to.y, scale), (0., 30., 0.5));
         let (to, _) = placement(input, (3440, 1440), Scaling::Bilinear);
         assert_eq!((to.x, to.w), (440., 2560.));
+    }
+
+    #[test]
+    fn fit_fixed_pictures_and_map_input_across_both_axes() {
+        for (input, output, expected) in [
+            ((1280, 720), (3440, 1440), (440., 0., 2560., 1440.)),
+            ((2560, 720), (1920, 1080), (0., 270., 1920., 540.)),
+            ((1720, 720), (3440, 1440), (0., 0., 3440., 1440.)),
+            ((1280, 720), (1920, 1200), (0., 60., 1920., 1080.)),
+        ] {
+            let to = viewport(input, output, None, Scaling::Bilinear).0;
+            assert_eq!((to.x, to.y, to.w, to.h), expected);
+            for density in [1., 2.] {
+                let view = input_view(to, input, output, density);
+                assert_eq!(view.picture_position((to.x / density, to.y / density)), (0., 0.));
+                assert_eq!(
+                    view.picture_position((view.window_width / 2., view.window_height / 2.)),
+                    (input.0 as f32 / 2., input.1 as f32 / 2.)
+                );
+            }
+        }
     }
 
     #[test]

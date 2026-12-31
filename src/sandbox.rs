@@ -30,7 +30,7 @@ use std::{
 };
 use zeus_cart::Manifest;
 use zeus_runtime::ipc::{self, Frame, Output, Reply, Request};
-/// Per-cartridge budget of 80% of physical RAM. On macOS the launcher
+/// Per-cartridge budget of 80% of physical RAM. On macOS the service
 /// enforces it by sampling physical footprint, including compressed pages.
 pub static MEMORY_LIMIT: LazyLock<u64> = LazyLock::new(|| {
     let mut s = sysinfo::System::new();
@@ -84,11 +84,35 @@ fn inherited(n: usize) -> io::Result<File> {
     }
 }
 
+#[cfg(target_os = "macos")]
+pub fn role() -> i32 {
+    extern "C" fn run(inspect: bool, fds: *const i32, count: usize) -> i32 {
+        if !inspect {
+            unsafe extern "C" { fn zap_single_module_process(); }
+            // SAFETY: one playback request per service process.
+            unsafe { zap_single_module_process() };
+        }
+        // SAFETY: the service lends this array for the duration of the callback.
+        let args = unsafe { std::slice::from_raw_parts(fds, count) };
+        let args: Vec<_> = args.iter().map(|&fd| fd as usize).collect();
+        match worker_handles(inspect, &args) {
+            Ok(()) => 0,
+            Err(e) => { eprintln!("{e:#}"); 1 }
+        }
+    }
+    platform::role(run)
+}
+
+#[cfg(not(target_os = "macos"))]
 pub fn worker(inspect: bool) -> Result<()> {
     let args = std::env::args()
         .skip(2)
         .map(|arg| arg.parse::<usize>())
         .collect::<Result<Vec<_>, _>>()?;
+    worker_handles(inspect, &args)
+}
+
+fn worker_handles(inspect: bool, args: &[usize]) -> Result<()> {
     let play_handles = if cfg!(target_os = "linux") { 6 } else { 5 };
     ensure!(args.len() == if inspect { 1 } else { play_handles }, "invalid worker handles");
     let file = inherited(args[0])?;
@@ -97,9 +121,10 @@ pub fn worker(inspect: bool) -> Result<()> {
     #[cfg(target_os = "linux")]
     let delivery_fd = pictures.as_ref().map(std::os::fd::AsRawFd::as_raw_fd);
     #[cfg(target_os = "macos")]
-    let pictures = (!inspect).then(platform::connect).transpose()?;
-    #[cfg(not(target_os = "linux"))]
+    let pictures = (!inspect).then_some(platform::Receiver);
+    #[cfg(windows)]
     let delivery_fd = None;
+    #[cfg(not(target_os = "macos"))]
     platform::enter(inspect, delivery_fd)?;
     // The whole cartridge is verified here. Say how far that is, a
     // hundredth at a time, to the console that is launching it.

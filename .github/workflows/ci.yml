@@ -36,12 +36,14 @@ jobs:
           sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
       - uses: dtolnay/rust-toolchain@stable
         with:
-          components: rustfmt
+          components: rustfmt, clippy
           targets: wasm32-wasip1-threads
       - uses: Swatinem/rust-cache@v2
         with:
           # Cargo cannot see changes to the SDL toolchain's included CMake file.
           prefix-key: zeus-${{ hashFiles('tools/sdl*.cmake', 'tools/sdl*.h') }}
+      - name: Reject deprecated Rust API use in workspace code
+        run: cargo clippy --locked --workspace --all-targets --features zeus-cart/tool --no-deps -- -A clippy::all -D deprecated
       - run: cargo test --locked --profile checks --workspace --features zeus-cart/tool
       - name: Install WASI SDK 35
         shell: bash
@@ -88,6 +90,25 @@ jobs:
           for package in walkdir memmap2 tempfile; do
             grep -q "^  $package " THIRD-PARTY-zeus-cart.txt
           done
+  # SDK compile only. Signed XPC and real display tests run on a development Mac.
+  macos-sdk:
+    runs-on: xcode-27
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          submodules: true
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+        with:
+          prefix-key: zeus-apple-${{ hashFiles('tools/sdl*.cmake', 'tools/sdl*.h') }}
+      - name: Compile Apple Silicon bridges against the macOS 27 SDK
+        run: |
+          test "$(uname -m)" = arm64
+          test "$(xcrun --sdk macosx --show-sdk-version | cut -d. -f1)" -ge 27
+          cargo clippy --locked --workspace --all-targets --features zeus-cart/tool --no-deps -- -A clippy::all -D deprecated
+          cargo build --locked --profile checks -p zeus2
   # No package with a known vulnerability, and no licence the notices do not cover.
   deny:
     runs-on: ubuntu-24.04

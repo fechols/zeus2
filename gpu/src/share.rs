@@ -5,7 +5,16 @@ use ash::vk;
 use wgpu::hal;
 
 #[cfg(target_os = "macos")]
-pub const LOADER: &str = "/opt/homebrew/opt/vulkan-loader/lib/libvulkan.dylib";
+pub fn loader() -> std::path::PathBuf {
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(dir) = exe.parent().and_then(std::path::Path::parent)
+        && dir.ends_with("Contents")
+    {
+        return dir.join("Frameworks/libvulkan.dylib");
+    }
+    // Standalone Cargo test binaries have no app resources.
+    "/opt/homebrew/opt/vulkan-loader/lib/libvulkan.dylib".into()
+}
 
 #[cfg(windows)]
 const HANDLE: vk::ExternalMemoryHandleTypeFlags = vk::ExternalMemoryHandleTypeFlags::OPAQUE_WIN32;

@@ -142,6 +142,11 @@ pub struct View {
     pub window_width: f32,
     pub window_height: f32,
 }
+impl View {
+    pub fn picture_position(self, (x, y): (f32, f32)) -> (f32, f32) {
+        ((x - self.x) / self.scale_x, (y - self.y) / self.scale_y)
+    }
+}
 /// Track only events actually handed to this game. A release while the
 /// console menu owns the devices will never reach the game on its own.
 #[derive(Default)]
@@ -397,7 +402,7 @@ impl Input {
         if v.scale_x <= 0. || v.scale_y <= 0. {
             return;
         }
-        let (x, y) = ((at.0 - v.x) / v.scale_x, (at.1 - v.y) / v.scale_y);
+        let (x, y) = v.picture_position(at);
         let slot = usize::from(kind != MOUSE);
         // A pointer that has just come down has not moved yet.
         let moved = moved.or((ty == POINTERDOWN).then_some((0., 0.)));

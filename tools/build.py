@@ -169,6 +169,11 @@ def main():
     print(f"{path}: {size:,} bytes  Rust -O{opt}  native {env['ZEUS_NATIVE_OPT']}")
     if not options.cart:
         audit(path, system, env)
+        if system == "macos":
+            # Keep the size-optimized build usable with the same signed
+            # hosts and services as the normal local development build.
+            subprocess.run([sys.executable, ROOT / "tools/macos.py", "--out", path.parent],
+                           env=dict(env, RUSTUP_TOOLCHAIN=NIGHTLY), check=True)
     if options.out:
         options.out.mkdir(exist_ok=True, parents=True)
         upx = None
@@ -182,6 +187,13 @@ def main():
                   f"UPX {player_upx.VERSION} {' '.join(settings)}")
         else:
             shutil.copy2(path, options.out)
+            if system == "macos" and not options.cart:
+                for app in ("Zeus 2.app", "Zeus 2 CLI.app"):
+                    dest = options.out / app
+                    if dest.exists():
+                        shutil.rmtree(dest)
+                    subprocess.run(["ditto", path.parent / app, dest], check=True)
+                    subprocess.run(["codesign", "--verify", "--deep", "--strict", dest], check=True)
         shutil.copy2(ROOT / "LICENSE", options.out)
         for project in ("spirv-tools", "spirv-headers"):
             shutil.copy2(ROOT / "vendor" / project / "LICENSE", options.out / (project + "-LICENSE.txt"))

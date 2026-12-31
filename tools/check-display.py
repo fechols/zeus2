@@ -105,6 +105,58 @@ def check_resize_shutdown(player, cart, root):
         print(mode, "resize cancelled and pagehide save committed", flush=True)
 
 
+def check_fullscreen_aspect(player, cart, root, require_shared):
+    """A timed game uses the same desktop aspect as interactive play."""
+    data = root / "fullscreen"
+    data.mkdir()
+    subprocess.run([player, cart, "--data", data, "--dev-saves", "--fullscreen",
+                    "--seconds", "3", "--report", data / "report"], check=True,
+                   stdout=subprocess.DEVNULL, timeout=45)
+    report = json.loads((data / "report").read_bytes())
+    assert report["fullscreen"] and report["display_size"] is None and not report["errors"], report
+    dw, dh = report["desktop_mode"]
+    w, h = report["output"]
+    # The desktop can be in logical points on a high-density display.
+    if dw * 9 > dh * 16:
+        assert abs(w * dh - h * dw) <= max(dw, dh), report
+    width = min(2560, max(1280, (720 * w + h // 2) // h))
+    assert report["picture"] == [width, 720], report
+    x, y, vw, vh = report["viewport"]
+    assert w - vw - 2 * x in (0, 1) and h - vh - 2 * y in (0, 1), report
+    assert abs(vw * 720 - vh * width) <= width and (vw == w or vh == h), report
+    if require_shared:
+        assert 0 < report["shared_pictures"] == report["pictures_submitted"], report
+    print("Timed fullscreen", report["desktop_mode"], report["picture"], "at", report["viewport"], flush=True)
+
+
+def check_fixed_aspects(player, cart, root, require_shared):
+    """Real windows in both shapes. Use Spin's ordinary resize and presentation path."""
+    files = read_cart(cart)
+    manifest = json.loads(files["manifest.json"])
+    del manifest["maxAspectRatio"]
+    for ratio, width, window, rect in (
+        ("32:9", 2560, "1280x720", (0, 180, 1280, 360)),
+        ("16:9", 1280, "1280x540", (160, 0, 960, 540)),
+    ):
+        data = root / f"fixed-{width}"
+        data.mkdir()
+        game = data / "fixed.zcart"
+        files["manifest.json"] = json.dumps(dict(manifest, aspectRatio=ratio)).encode()
+        write_cart(game, files)
+        script = f"wait:800 resize:{window} wait:1200 shot:fixed wait:9000"
+        subprocess.run([player, game, "--data", data, "--dev-saves", "--seconds", "3",
+                        "--shell-script", script, "--report", data / "report"], check=True,
+                       stdout=subprocess.DEVNULL, timeout=45)
+        report = json.loads((data / "report").read_bytes())
+        assert not report["errors"] and report["picture"] == [width, 720], report
+        w, h = png_size(data / "shots/fixed.png")
+        assert [w, h] == report["output"] and w * int(window.split("x")[1]) == h * 1280, report
+        assert report["viewport"] == [round(n * w / 1280) for n in rect], report
+        if require_shared:
+            assert 0 < report["shared_pictures"] == report["pictures_submitted"], report
+        print("Fixed", ratio, "in", report["output"], "at", report["viewport"], flush=True)
+
+
 def check_scaling(player, cart, root, require_shared):
     """Exercise each real presenter, including EASU beyond 2x, live and simulated widths."""
     files = read_cart(cart)
@@ -165,6 +217,8 @@ if __name__ == "__main__":
     with tempfile.TemporaryDirectory() as tmp:
         root = Path(tmp)
         player, game = args.player.resolve(), args.spin.resolve()
+        check_fullscreen_aspect(player, game, root, args.require_shared)
+        check_fixed_aspects(player, game, root, args.require_shared)
         check_scaling(player, game, root, args.require_shared)
         resize = game.with_name("resize.zcart")
         if resize.exists():

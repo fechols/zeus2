@@ -33,7 +33,6 @@ tempfile = "3"
 crossbeam-channel = "0.5"
 time = { version = "0.3", features = ["local-offset"] }
 argon2 = "0.5"
-sysinfo = { version = "0.39", default-features = false, features = ["disk", "system"] }
 png = "0.18"
 fs2 = "0.4"
 getrandom = "0.4"
@@ -45,6 +44,12 @@ sdl3-sys = { version = "=0.7.4", features = ["no-sdl-gpu"], default-features = f
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security_Isolation", "Win32_Security_Authorization", "Win32_System_JobObjects", "Win32_Security", "Win32_System_Threading", "Win32_Storage_FileSystem", "Win32_System_Registry", "Win32_UI_WindowsAndMessaging"] }
+
+[target.'cfg(not(target_os = "macos"))'.dependencies]
+sysinfo = { version = "0.39", default-features = false, features = ["disk", "system"] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+sysinfo = { version = "0.39", default-features = false, features = ["apple-sandbox", "system"] }
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"

@@ -36,4 +36,13 @@ __attribute__((constructor)) static void local_input_probe(void) {
     // device initialization or a window that briefly lost focus.
     send_input(1600);
     send_input(5500);
+    if (getenv("ZEUS_FINDER_TEST")) {
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 8 * NSEC_PER_SEC),
+                       dispatch_get_main_queue(), ^{
+            NSMenu *menu = [NSApp.mainMenu itemWithTitle:@"File"].submenu;
+            if ([menu itemWithTitle:@"Open Cartridge…"] && [menu itemWithTitle:@"Add Games Folder…"])
+                fprintf(stderr, "Zeus file menu present\n");
+            [NSApp terminate:nil];
+        });
+    }
 }

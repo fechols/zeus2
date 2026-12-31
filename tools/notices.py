@@ -18,6 +18,14 @@ APACHE = ROOT / "vendor/spirv-tools/LICENSE"
 # exact revisions in .cargo_vcs_info.json. The last two Apache texts match
 # SPIRV-Tools after the same whitespace normalization used by hold().
 WORKSPACE_TEXTS = {
+    # https://github.com/madsmtm/objc2/blob/d7d2fa23ceaa5e6096c923b081040e5d81b3b9df/LICENSE.md
+    # Same declaration at the objc2-encode and framework-crates revisions.
+    # Include the full MIT text referenced by the common declaration.
+    **{name: [ROOT / "assets/objc2-LICENSE.md"] for name in (
+        "objc2 0.6.5", "objc2-encode 4.1.0", "objc2-foundation 0.3.2",
+        "objc2-core-foundation 0.3.2", "objc2-io-kit 0.3.2", "objc2-metal 0.3.2",
+        "objc2-quartz-core 0.3.2",
+    )},
     # These exact releases offer Apache-2.0 but omit its text.
     "atomig-macro 0.4.0": [APACHE],
     "enough 0.4.5": [APACHE],
@@ -68,7 +76,7 @@ def collect(package, target, cargo=("cargo",)):
         return subprocess.check_output([*cargo, *args], cwd=ROOT, text=True, encoding="utf-8")
 
     flags = features(package)
-    meta = json.loads(run("metadata", "--locked", "--format-version", "1", *flags))
+    meta = json.loads(run("metadata", "--locked", "--format-version", "1", "--filter-platform", target, *flags))
     known = {(p["name"], p["version"]): p for p in meta["packages"]}
     tree = run("tree", "--locked", "-p", package, "--target", target,
                "--prefix", "none", "-e", "normal,build", "--format", "{p}", *flags)

@@ -18,6 +18,7 @@ static void probe_key(const Event *event) {
 }
 
 int main(void) {
+    printf("Zeus input probe started\n");
     addEventListener(EVENT_KEYDOWN, probe_key);
     addEventListener(EVENT_KEYUP, probe_key);
     addEventListener(EVENT_POINTERDOWN, pointer);

@@ -3,7 +3,7 @@ use anyhow::{Result, bail, ensure};
 use std::io;
 
 pub(crate) struct Reservation {
-    // The whole mapping: `guard` inaccessible bytes, `reserve` usable ones,
+    // During compilation: `guard` inaccessible bytes, `reserve` usable ones,
     // `guard` inaccessible bytes again.
     whole: *mut u8,
     guard: usize,
@@ -219,6 +219,27 @@ impl Reservation {
         ensure!(len <= self.reserve, "code outside reservation");
         if len == 0 {
             return Ok(());
+        }
+        #[cfg(target_os = "macos")]
+        if execute {
+            unsafe extern "C" {
+                fn zap_needs_jit() -> i32;
+                fn zap_publish(src: *const u8, len: usize, reserve: usize, guard: usize) -> *mut u8;
+            }
+            // SAFETY: process-wide setting fixed before compiling. Relocations
+            // are relative to the image. Entry addresses are built after seal.
+            if unsafe { zap_needs_jit() != 0 } {
+                self.seal(len, false)?;
+                let guard = self.guard;
+                let reserve = len.next_multiple_of(65536);
+                // SAFETY: the C publisher copies these initialized pages into
+                // a fresh MAP_JIT mapping with UDF padding on each side.
+                // Assignment drops the original staging reservation.
+                let whole = unsafe { zap_publish(self.as_ptr(), len, reserve, guard) };
+                ensure!(!whole.is_null(), "could not publish hardened JIT code: {}", io::Error::last_os_error());
+                *self = Self { whole, guard, reserve };
+                return Ok(());
+            }
         }
         // SAFETY: the mapping is private and the compiler has finished writing.
         #[cfg(windows)]

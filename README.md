@@ -121,9 +121,9 @@ Press Play to take over the running game, even during startup. Moving to another
 
 The hints at the bottom of the shelf name the buttons of the controller last used (Xbox, PlayStation or Nintendo), or the keys. A game without cover art gets a pixel-art cartridge based on its ID. It keeps the same design across updates and language changes.
 
-**Fullscreen** keeps an ultrawide desktop at its current resolution and refresh rate. On other displays it requests 1920 × 1080 when available. **Fullscreen windowed** always keeps the desktop resolution. F11 and Alt+Enter return to whichever of the two you used last.
+**Fullscreen** requests 1920 × 1080 only on a desktop with the same aspect ratio. All other desktops keep their current mode, including 16:10, ultrawide and portrait displays. Zeus fits the whole picture and draws black bars on the sides or above and below it. **Fullscreen windowed** always keeps the desktop resolution. F11 and Alt+Enter return to whichever of the two you used last.
 
-**Aspect ratio** in Settings and the pause menu lets you try a different display shape. Automatic follows the window or fullscreen display. Choose 16:9 on an ultrawide monitor, or try 21:9, 32:9, 2560 × 1080, 3440 × 1440 or 3840 × 1600 on a 16:9 screen. The setting is saved. Zeus centers the simulated display, fits the game inside it and fills unused space with black. Menus use the real window. Existing games keep their 16:9 recommendation until they opt into wider play.
+**Aspect ratio** in Settings and the pause menu lets you try a different display shape. Automatic follows the window or fullscreen display. Choose 16:9 on an ultrawide monitor, or try 21:9, 32:9, 2560 × 1080, 3440 × 1440 or 3840 × 1600 on a 16:9 screen. The setting is saved. Zeus centers the simulated display, fits the game inside it and fills unused space with black. Menus use the real window. Games can follow the display up to a declared limit or keep a fixed picture, including ultrawide on a 16:9 screen. The default is 16:9.
 
 For a temporary override, run `zeus2 spin.zcart --display-size 3440x1440`. The numbers specify the simulated aspect in any window, fullscreen or headless run. See the [SDK display guide](sdk/README.md#picture-size-and-scaling) for game-specific limits and filters. Try [FXAA](sdk/examples/fxaa) to compare all five filters with F or the top face button.
 
@@ -152,7 +152,7 @@ If Zeus cannot keep that copy, it stops the operation. If the local saves are da
 <details>
 <summary>Data folders and language support</summary>
 
-Zeus 2 keeps your library, settings, saves and screenshots in `%APPDATA%\Zeus 2` on Windows, `~/Library/Application Support/Zeus 2` on macOS or `$XDG_DATA_HOME/Zeus 2` on Linux (default `~/.local/share/Zeus 2`). Use `--data DIR` to keep a separate library. Repeat `--games DIR` to browse multiple folders.
+Zeus 2 keeps your library, settings, saves and screenshots in `%APPDATA%\Zeus 2` on Windows, `~/Library/Application Support/Zeus 2` for the macOS CLI or `$XDG_DATA_HOME/Zeus 2` on Linux (default `~/.local/share/Zeus 2`). Use `--data DIR` to keep a separate library. Repeat `--games DIR` to browse multiple folders. The Finder app keeps its own library in its App Sandbox Application Support directory.
 
 Zeus stores profiles and settings in `library.json.zst` and the shelf index in `shelf/list.json.zst`. A damaged settings file stops startup and stays available for recovery. The shelf can be rebuilt from the cartridges. Cached covers use PNG's own checksums. Keep each `.zst` save catalog together with its sibling `.files` folder when moving data by hand.
 
@@ -186,7 +186,7 @@ Run `zeus-cart new --lang rust mygame`, `zeus-cart new --lang cpp mygame` or `ze
 
 ### Apple silicon macOS
 
-Run from a native arm64 terminal with Xcode or its command line tools, Rustup, Python 3 and Homebrew under `/opt/homebrew`. This local build uses SDL3 with Cocoa and CoreAudio, and Vulkan over Metal through MoltenVK. It produces two unpacked executables. Keep the Homebrew Vulkan loader and MoltenVK installed.
+Target macOS 27 or later on Apple silicon. Install Xcode 27, Rustup, Python 3 and Homebrew under `/opt/homebrew`. In Xcode, sign in and create an **Apple Development** signing certificate with its private key on this Mac. With several valid identities, set `ZEUS_SIGN_IDENTITY` to the chosen fingerprint from `security find-identity -v -p codesigning`. Run from a native arm64 terminal.
 
 ```sh
 git submodule update --init --recursive
@@ -197,7 +197,9 @@ sh tools/macos.sh build
 target/release/zeus2 path/to/game.zcart
 ```
 
-On startup macOS may print `sandbox_extension_issue_file failed` for `com.apple.metalfe` or `com.apple.gpuarchiver`. These two diagnostics are expected on the tested M1. The [worker sandbox](SECURITY.md#where-the-checks-run) lets Metal locate the user cache directory while keeping its contents inaccessible.
+Open `target/release/Zeus 2.app` or double-click a `.zcart`. **File → Open Cartridge** and dragging a cartridge onto the window work too. **Add Games Folder** adds a folder to the shelf. **Add Backup Folder** selects a writable destination for the backup and restore controls. **Forget Folders** clears saved grants. Unmounted folders can be restored at the next launch. The terminal tools remain `target/release/zeus2` and `target/release/zeus-cart`. Keep `Zeus 2 CLI.app` beside the launcher. SDL3 uses Cocoa and CoreAudio. Both hosts bundle the Vulkan loader and MoltenVK, so installed copies can run without Homebrew.
+
+To migrate, close the previous player. In a new Finder library, before playing, choose **File → Import Previous Library**. Select your previous `~/Library/Application Support/Zeus 2` folder (use Shift-Command-G in the panel to enter the path). Zeus checks a staged copy of the settings and saves, including undo sets, and copies screenshots. Reopen the app after it closes, then add the folders containing your games. The source stays intact and the terminal library continues to work independently. Import does not merge profiles.
 
 The [SDK](sdk/README.md#what-you-need) and full checks also use WASI SDK 35 for arm64 macOS. Extract it under `~/opt`, set `WASI_SDK` to its directory or keep it at `target/macos-tools/wasi-sdk-35.0-arm64-macos`. Run the following in an unlocked desktop session. The display tests open windows, switch fullscreen modes and play sound. The test script uses `caffeinate -d` to keep the display awake for the duration of the checks.
 
@@ -209,7 +211,9 @@ target/release/zeus2 --games target/games
 
 `test` covers the workspace, process isolation, packed examples, saves, C, C++ and Rust, audio, video, and real display tests requiring shared pictures. A separate test build posts local AppKit keyboard and mouse events to its own window and checks that they reach the cartridge. Use `--copy` on a player invocation to diagnose presentation with pixel copies. Both paths use synchronized Vulkan presentation.
 
-With the optional Chopper 2 checkout at `../chopper2` or `$CHOPPER2`, run `sh tools/macos.sh chopper` for its additional tests or `sh tools/macos.sh all` for both suites. The script stages the game under `target/macos`, checks the test cartridges, then runs the ordinary 720p game for 82 seconds. Keep the game in the foreground on a display supporting 1920×1080 at 60 Hz. Timed `--fullscreen` runs request that mode even on ultrawide displays. Normal fullscreen play keeps the ultrawide desktop. Run `sh tools/macos.sh benchmark` to repeat the measurement with fresh save data. The script prints the path to the JSON and game log. See [M1 measurements](MEASUREMENTS.md#chopper-2-on-apple-m1) for the tested configuration and results.
+`sh tools/macos.sh audit` checks the signed bundles and their SDK imports. `sh tools/macos.sh package` creates a locally signed, drag-to-Applications DMG and a separate developer ZIP in `target/macos/local/`. See [macOS packaging and compatibility](docs/macos.md) for Developer ID signing, notarization, third-party API warnings and the release checklist.
+
+With the optional Chopper 2 checkout at `../chopper2` or `$CHOPPER2`, run `sh tools/macos.sh chopper` for its additional tests or `sh tools/macos.sh all` for both suites. The script stages the game under `target/macos`, checks the test cartridges, then runs the ordinary 720p game for 82 seconds. Keep the game in the foreground on an unlocked 60 Hz display with room for 1920×1080. The benchmark alone uses `--fullscreen-1080p` to request a centered 1920×1080 drawable on macOS. Regular `--fullscreen` runs follow the same aspect rules with or without a time limit. After a build, `sh tools/macos.sh scenarios` runs only the automated Chopper checks. Use `sh tools/macos.sh startup` to collect five fresh windowed launch profiles from the last staged game. Run `sh tools/macos.sh benchmark` to repeat the measurement with fresh save data. The script prints the path to the JSON and game log. See [M1 measurements](MEASUREMENTS.md#chopper-2-on-apple-m1) for the tested configuration and results.
 
 ### Windows, Linux and Raspberry Pi 5
 

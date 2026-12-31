@@ -50,7 +50,7 @@ impl Gpu {
         #[cfg(not(target_os = "macos"))]
         let entry = unsafe { ash::Entry::load() }?;
         #[cfg(target_os = "macos")]
-        let entry = unsafe { ash::Entry::load_from(share::LOADER) }?;
+        let entry = unsafe { ash::Entry::load_from(share::loader()) }?;
         let mut count = 0;
         // SAFETY: SDL's own list, valid while its video is.
         let names = unsafe { SDL_Vulkan_GetInstanceExtensions(&mut count) };

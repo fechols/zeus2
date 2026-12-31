@@ -375,6 +375,8 @@ pub unsafe fn play(
         us
     };
     let (mut config, room) = compiler(launch.available_bytes.min(launch.memory_bytes), program.len() as u64)?;
+    #[cfg(all(target_os = "macos", feature = "canary"))]
+    { config.canary = launch.canary; }
     let pins = if game.manifest.turbo {
         config.sparse = true;
         config.interruptible = true;
