@@ -12,3 +12,8 @@
 *.flac binary
 *.obu binary
 *.webm binary
+sdk/rust/std/clang text eol=lf
+sdk/rust/std/toolchain text eol=lf
+# A blank context line in a unified diff consists of one space.
+sdk/libc/*.patch whitespace=-blank-at-eol
+sdk/rust/std/*.patch whitespace=-blank-at-eol

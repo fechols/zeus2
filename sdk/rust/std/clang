@@ -1,0 +1,11 @@
+#!/usr/bin/env bash
+# A WASI reactor exports its cdylib symbols from a standalone module.
+set -euo pipefail
+args=()
+for arg in "$@"; do
+    case "$arg" in
+        -shared|-nodefaultlibs) ;;
+        *) args+=("$arg") ;;
+    esac
+done
+exec "$WASI_SDK/bin/clang" "${args[@]}"

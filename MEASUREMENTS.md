@@ -1,8 +1,72 @@
 # Zeus 2 release measurements
 
+## V8 player sizes
+
+December 31, 2026. These players embed V8 158.1.0 with pointer compression and the V8 sandbox. The default distribution build uses Rust and native optimization for size, fat LTO and a single Rust codegen unit. UPX 5.3.1 packs a separate copy. The build verifies an exact unpacking round trip. Each result is one executable, excluding licence files and the developer packer.
+
+| Platform | Before packing, bytes | Packed, bytes |
+| --- | ---: | ---: |
+| Windows x86-64-v3 | 62,498,816 | 21,178,880 |
+| Linux x86-64-v3 | 66,387,040 | 21,375,880 |
+| Pi 5 AArch64 | 63,126,368 | 19,929,956 |
+
+The Windows limit is 69,000,000 bytes before packing. That gives the measured player 10% headroom rounded up to the next decimal MB. The default build checks the unpacked player and reports both sizes.
+
+~~~sh
+python tools/build.py --out target/dist
+python tools/build.py --platform pi --out target/dist-pi
+~~~
+
+The first command runs on the target Windows or Linux host. The Pi result used the second command on Linux with the Pi sysroot. The packed Windows and Linux players ran the JS checks. The packed Pi 5 build ran the JS starter, SPIR-V, media, Workers, AudioWorklets, declared helpers, four-rank Turbo and native wasm64 cartridges on a 2 GB Pi 5.
+
+## JavaScript and Wasm on V8
+
+December 31, 2026. Each pair below shows **C or C++ compiled to wasm32 / JavaScript**. The examples use the same assets and predeclared shaders. Both cartridges use the packed player on that platform. Each observation covers one six-second run per game. Use these short runs to identify issues for investigation. They do not establish a stable speed ratio or cover every SDK call.
+
+### Real-time presentation
+
+The player excludes two seconds after the first picture from FPS and frame interval measurements. Both hosts ran the windowed player with normal display and audio settings. Windows used an RTX 5080 with 1280×720 window output. The 2 GB Pi 5 used V3D with 576×324 window output. Compare each pair on the same host. Hardware Linux x64 is still outstanding.
+
+| Host | Example | FPS | p95 interval, ms | Audio underruns | Missed input ticks |
+| --- | --- | ---: | ---: | ---: | ---: |
+| Windows | spin | 60.01 / 60.02 | 17.14 / 17.26 | 0 / 0 | 0 / 0 |
+| Windows | sprites | 60.01 / 60.20 | 17.19 / 17.38 | 0 / 0 | 0 / 0 |
+| Windows | video | 60.08 / 60.16 | 17.43 / 17.54 | 0 / 0 | 0 / 0 |
+| Windows | stress | 60.07 / 60.05 | 17.78 / 18.03 | 0 / 0 | 0 / 0 |
+| Pi 5 | spin | 59.99 / 59.98 | 16.74 / 16.80 | 0 / 0 | 0 / 1 |
+| Pi 5 | sprites | 59.98 / 59.99 | 16.74 / 16.82 | 0 / 0 | 0 / 0 |
+| Pi 5 | video | 59.99 / 59.75 | 17.07 / 16.94 | 0 / 0 | 0 / 2 |
+| Pi 5 | stress | 60.00 / 58.27 | 18.14 / 20.80 | 0 / 0 | 0 / 1 |
+
+Stress uses 250 cubes, four compute workers and an audio worklet. The JavaScript version pipelines its worker jobs. Both sides were measured again after this change. In an earlier six-second Pi run, JavaScript Stress missed three input ticks and ran at 58.51 FPS. The table gives the subsequent release check using the same 28 cartridges on both hardware platforms. Check controls and sound on the physical systems before release.
+
+### Headless runs
+
+Each cell gives the player’s **p95 frame time in microseconds** for graphics, or the **audio peak** for the audio-only rows. Headless playback measures work without the desktop display. Flight used two ranks. WSL used llvmpipe with `--software-gpu`. The other two systems used hardware Vulkan.
+
+| Example | Windows | Pi 5 | WSL |
+| --- | ---: | ---: | ---: |
+| spin | 2122 / 2320 | 4426 / 4473 | 5897 / 6141 |
+| texture | 2245 / 2363 | 5020 / 5770 | 20484 / 20408 |
+| pixi | 1324 / 1544 | 4940 / 5269 | 11278 / 11631 |
+| sprites | 2659 / 3375 | 4943 / 8380 | 48490 / 50695 |
+| video | 2239 / 2346 | 4642 / 5802 | 6597 / 6768 |
+| flight | 623 / 855 | 1166 / 1440 | 974 / 1069 |
+| stress | 3003 / 4491 | 9855 / 13858 | 66112 / 68629 |
+| tone (peak) | 0.3000 / 0.3000 | 0.3000 / 0.3000 | 0.3000 / 0.3000 |
+| orbit (peak) | 0.5997 / 0.6324 | 0.6008 / 0.6263 | 0.6007 / 0.5617 |
+
+The ten JavaScript checks and nine example pairs used the same 28 cartridges on all three systems. Every test completed. The KTX2 texture example gave identical final image hashes within each pair. After correcting the JavaScript Flight dial’s bank mark rounding, the stationary dial and a scripted turn matched the C image hashes across all three systems at one rank and 31 fixed steps.
+
+The [release review](RELEASE_REVIEW.md#javascript-parity) gives the procedure for collecting fresh hardware results and verifying the original Chopper 2 cartridge.
+
+## Historical results
+
+The following historical measurements cover prior versions. For the retired compiler, its benchmarks and the commands that use it, see [the source before migration](https://github.com/fechols/zeus2/tree/c3cb54d/zap).
+
 ## Speed of the code Zap generates
 
-December 27, 2026. Working tree on top of `8bf3904`, compared with that commit. Ten CPU-bound kernels in [zap/bench/kernels](zap/bench/kernels/src/lib.rs) are built once for wasm32 with `+simd128` and once for the host, and [the runner](zap/examples/bench.rs) times both and requires equal checksums. Each figure is the best of five calls in one process. The host build on x86-64 uses `x86-64-v2`, so both sides have 128-bit SIMD.
+December 27, 2026. Working tree on top of `8bf3904`, compared with that commit. Ten CPU-bound kernels in [zap/bench/kernels](https://github.com/fechols/zeus2/blob/c3cb54d/zap/bench/kernels/src/lib.rs) are built once for wasm32 with `+simd128` and once for the host, and [the runner](https://github.com/fechols/zeus2/blob/c3cb54d/zap/examples/bench.rs) times both and requires equal checksums. Each figure is the best of five calls in one process. The host build on x86-64 uses `x86-64-v2`, so both sides have 128-bit SIMD.
 
 ```sh
 cargo run -p zap --release --example bench
@@ -240,7 +304,7 @@ Chopper 2's physics `main.wasm`, 16 workers on the PC, six runs each.
 
 December 27, 2026. Working tree on top of `3914bc0`, compared with that commit. Chopper 2 at `1d6ea75`.
 
-**A call of a known function is now one branch, which makes Chopper 2's AArch64 code 5.4% smaller and the `calls` kernel 5% faster on the Pi 5. Chopper 2's physics step did not change by more than a microsecond.** The same tree adds `Config::canary`, which checks the rules of [code.rs](zap/src/code.rs) for the registers that hold waiting values while the code runs.
+**A call of a known function is now one branch, which makes Chopper 2's AArch64 code 5.4% smaller and the `calls` kernel 5% faster on the Pi 5. Chopper 2's physics step did not change by more than a microsecond.** The same tree adds `Config::canary`, which checks the rules of [code.rs](https://github.com/fechols/zeus2/blob/c3cb54d/zap/src/code.rs) for the registers that hold waiting values while the code runs.
 
 - **Direct calls.** A call of a function known by its number was two loads from the instance's address table and an indirect branch. It is now `bl` or `call rel32`, whose distance `Engine::compile` writes once every function has its place and before the image is sealed. Indirect calls and exports still go through the table. A module whose code is too large for the branch to reach (128 MiB on AArch64, 2 GiB on x64) is compiled a second time with every call through the table; `Config::direct_calls` off does the same.
 - **`nop`** no longer writes the waiting values to the frame.
@@ -395,7 +459,7 @@ December 27, 2026. Compared with `812db01` on a Ryzen 9 5900XT running Windows x
 | Windows native code | 18,017,953 B | 16,418,062 B | −8.9% |
 | Pi 5 native code | 13,228,592 B | 12,330,908 B | −6.8% |
 
-The [runner](zap/examples/bench.rs) takes the best of five compilations or calls. The table above uses the median of 11 interleaved pairs of processes. The kernel times below are medians of five pairs on Windows and three on the Pi, in milliseconds. Both versions used the same Wasm and matched the native checksums. The native reference uses x86-64-v2 for 128-bit vectors on Windows and Cortex-A76 on the Pi.
+The [runner](https://github.com/fechols/zeus2/blob/c3cb54d/zap/examples/bench.rs) takes the best of five compilations or calls. The table above uses the median of 11 interleaved pairs of processes. The kernel times below are medians of five pairs on Windows and three on the Pi, in milliseconds. Both versions used the same Wasm and matched the native checksums. The native reference uses x86-64-v2 for 128-bit vectors on Windows and Cortex-A76 on the Pi.
 
 | Kernel | Windows before | Windows after | Pi before | Pi after |
 | --- | ---: | ---: | ---: | ---: |

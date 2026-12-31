@@ -73,8 +73,8 @@ pub(crate) fn import(ns: &str, name: &str) -> Option<Host> {
         },
         // No arguments and no environment: two zero counts.
         ("wasi_snapshot_preview1", "args_sizes_get" | "environ_sizes_get") => |c, a| {
-            c.memory.write(a[0], &[0; 4])?;
-            c.memory.write(a[1], &[0; 4])?;
+            c.memory.write(a[0], &[0;8][..if c.memory.wide() {8} else {4}])?;
+            c.memory.write(a[1], &[0;8][..if c.memory.wide() {8} else {4}])?;
             Ok(0)
         },
         ("wasi_snapshot_preview1", "args_get" | "environ_get") => |_, _| Ok(0),
@@ -494,18 +494,15 @@ impl zeus_video::Memory for Guest<'_> {
     }
 }
 /// The game's memory, as the GPU engine reads and writes it.
-struct Guest<'a>(&'a zap::SharedMemory, usize);
+struct Guest<'a>(&'a crate::SharedMemory, usize);
 impl zeus_gpu::Memory for Guest<'_> {
+    fn wide(&self) -> bool { self.0.wide() }
     fn owner(&self) -> usize { self.1 }
     fn read(&self, addr: u64, len: usize) -> Option<Vec<u8>> {
         self.0.snapshot(addr, len).ok()
     }
     fn has(&self, addr: u64, len: usize) -> bool {
-        self.0.readable(addr, len)
-    }
-    unsafe fn read_to(&self, addr: u64, to: *mut u8, len: usize) -> bool {
-        // SAFETY: the caller's.
-        unsafe { self.0.read_to(addr, to, len) }.is_ok()
+        self.0.checked_ptr(addr,len).is_ok()
     }
     fn write(&self, addr: u64, bytes: &[u8]) -> bool {
         self.0.write(addr, bytes).is_ok()
@@ -535,17 +532,21 @@ fn fd_write(c: &mut Call<'_>, a: &[u64]) -> Result<u64> {
         return Ok(BADF);
     }
     let (mut total, mut out) = (0u64, vec![]);
-    // A WASI iovec is a pair of little-endian u32s.
+    let width = if c.memory.wide() {8} else {4};
     for i in 0..a[2].min(64) {
-        let mut v = [0; 8];
-        c.memory.read(a[1] + 8 * i, &mut v)?;
-        let at = u32::from_le_bytes(v[..4].try_into().unwrap()) as u64;
-        let len = u32::from_le_bytes(v[4..].try_into().unwrap()) as u64;
+        let mut v = [0; 16];
+        c.memory.read(a[1].checked_add(2*width as u64*i).ok_or_else(||anyhow!("bad iovec"))?, &mut v[..width*2])?;
+        let word = |at| {
+            let mut bytes = [0;8];
+            bytes[..width].copy_from_slice(&v[at..at+width]);
+            u64::from_le_bytes(bytes)
+        };
+        let (at,len) = (word(0),word(width));
         out.extend(bytes(c, at, len.min(65536))?);
         total += len.min(65536);
     }
     eprint!("{}", String::from_utf8_lossy(&out));
-    c.memory.write(a[3], &(total as u32).to_le_bytes())?;
+    c.memory.write(a[3], &total.to_le_bytes()[..width])?;
     Ok(0)
 }
 fn random(c: &mut Call<'_>, a: &[u64]) -> Result<u64> {

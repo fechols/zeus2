@@ -1,4 +1,4 @@
-//! The console's GPU: `webgpu.h`'s functions, as a wasm32 cartridge calls
+//! The console's GPU: `webgpu.h`'s functions, as a Wasm cartridge calls
 //! them, made on the host's GPU with wgpu (Vulkan). Shaders are SPIR-V 1.6
 //! and go to the driver as they are; nothing here compiles a shader.
 //!
@@ -45,7 +45,16 @@
 //! The cartridge's `WGPUSurface` is a texture of RGBA8 and no window:
 //! `wgpuSurfacePresent` keeps its picture for [`Engine::picture`].
 
-mod calls;
+#[path = "."]
+mod narrow {
+    pub(super) use zeus_gpu_abi::abi32 as layout;
+    pub(super) mod calls;
+}
+#[path = "."]
+mod wide {
+    pub(super) use zeus_gpu_abi::abi64 as layout;
+    pub(super) mod calls;
+}
 mod conv;
 mod memory;
 mod passes;
@@ -161,6 +170,7 @@ type R<T> = Result<T, String>;
 
 /// The caller's memory, as its CPU has it.
 pub trait Memory {
+    fn wide(&self) -> bool { false }
     /// Address space that owns asynchronous callbacks.
     fn owner(&self) -> usize { 0 }
     /// `len` bytes at `addr`, or None if any of them is not memory.
@@ -774,7 +784,9 @@ impl Engine {
     /// returns (0 for those that return nothing, and for one refused).
     pub fn call(&mut self, memory: &dyn Memory, function: u32, args: &[u64]) -> u64 {
         let g = Guest(memory);
-        self.checked(function, |e| calls::Calls::dispatch(e, &g, function, args))
+        self.checked(function, |e| if memory.wide() {
+            wide::calls::Calls::dispatch(e,&g,function,args)
+        } else { narrow::calls::Calls::dispatch(e,&g,function,args) })
     }
 
     /// Capture validated destination handles before the caller releases them.
@@ -788,7 +800,7 @@ impl Engine {
         if !matches!(self.object(queue)?, Object::Queue(_)) {
             return Err("invalid video queue".into());
         }
-        let to: abi::abi32::TexelCopyTextureInfo = Guest(memory).get(destination)?;
+        let to = prepare::destination(memory, destination)?;
         let t = self.texture(to.texture)?;
         let queue = self.queue.clone();
         Ok(move |width: u32, height: u32, bytes: &[u8]| {

@@ -492,6 +492,12 @@ struct Layout {
     members: Vec<(&'static str, usize)>,
 }
 
+fn wide() -> Vec<Layout> {
+    use std::mem::{offset_of, size_of};
+    use zeus_gpu_abi::abi64::*;
+    include!("layout.in")
+}
+
 fn narrow() -> Vec<Layout> {
     use std::mem::{offset_of, size_of};
     use zeus_gpu_abi::abi32::*;
@@ -549,6 +555,8 @@ mod tests {
             layout.into_iter().map(|l| (l.name.to_string(), l.size, l.members.into_iter().map(|(m, o)| (m.to_string(), o)).collect())).collect()
         };
         current("sdk/lib/webgpu_layout.h", super::layout_header(&laid(super::narrow())));
+        current("sdk/lib/webgpu_layout64.h", super::layout_header(&laid(super::wide()))
+            .replace("sizeof(void *) == 4", "sizeof(void *) == 8").replace("wasm32", "wasm64"));
     }
 
     #[test]

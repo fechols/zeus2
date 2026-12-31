@@ -11,7 +11,7 @@ use std::{
     },
     time::Duration,
 };
-use zap::SharedMemory;
+use crate::SharedMemory;
 
 trait Words {
     fn u32_at(&self, at: u64) -> Option<u32>;
@@ -50,12 +50,12 @@ const SLOTS: usize = 256;
 
 #[derive(Clone, Copy)]
 struct Buffer {
-    addr: u32,
+    addr: u64,
     size: u32,
 }
 impl Buffer {
     fn valid(self, mem: &SharedMemory) -> bool {
-        self.addr as u64 + self.size as u64 <= mem.len() as u64
+        self.addr.checked_add(self.size as u64).is_some_and(|n|n <= mem.len() as u64)
     }
 }
 
@@ -69,7 +69,7 @@ struct Request {
     sending: AtomicBool,
     peer: AtomicUsize,
     port: AtomicU32,
-    addr: AtomicU32,
+    addr: AtomicU64,
     size: AtomicU32,
     result: AtomicI32,
 }
@@ -264,21 +264,11 @@ pub(crate) struct Bus {
 impl Bus {
     #[cfg(test)]
     fn new(n: usize, initial: u64) -> Result<Self, String> {
-        Self::allocate(n, || zap::SharedMemory::sparse32(initial))
+        Self::with_memories((0..n).map(|_| SharedMemory::test(initial)).collect())
     }
-    pub fn within(n: usize, initial: u64, budget: std::sync::Arc<zap::Budget>) -> Result<Self, String> {
-        if !(1..=64).contains(&n) || initial.saturating_mul(n as u64) > budget.left() {
-            return Err(format!(
-                "Turbo: {n} ranks need {initial} initial pages each, {} available",
-                budget.left()
-            ));
-        }
-        Self::allocate(n, || SharedMemory::sparse32_within(initial, Some(budget.clone())))
-    }
-    fn allocate(n: usize, memory: impl Fn() -> zap::Result<zap::SharedMemory>) -> Result<Self, String> {
-        let memories = (0..n)
-            .map(|id| memory().map_err(|e| format!("Turbo CPU {id} RAM reservation failed: {e}")))
-            .collect::<Result<_, _>>()?;
+    pub fn with_memories(memories:Vec<SharedMemory>) -> Result<Self,String> {
+        let n=memories.len();
+        if !(1..=64).contains(&n) {return Err("invalid rank count".into())}
         Ok(Self {
             memories,
             ranks: (0..n)
@@ -658,7 +648,7 @@ impl Bus {
                     return Some(INVALID);
                 }
                 for i in 0..buffer.size {
-                    let Some(t) = mem.u32_at(buffer.addr as u64 + 4 * i as u64) else {
+                    let Some(t) = buffer.addr.checked_add(4*i as u64).and_then(|at|mem.u32_at(at)) else {
                         return Some(FAULT);
                     };
                     let Some(r) = rank.get(t as i32) else {
@@ -722,7 +712,7 @@ struct Call {
 }
 
 pub(crate) fn message(c: &mut super::Call<'_>, a: &[u64]) -> anyhow::Result<u64> {
-    let cpu = c.data();
+    let cpu = &mut *c.data;
     let Some(team) = &cpu.team else {
         return Ok(INVALID as u64);
     };
@@ -735,12 +725,23 @@ pub(crate) fn message(c: &mut super::Call<'_>, a: &[u64]) -> anyhow::Result<u64>
         peer: a[1] as usize,
         port: a[2] as u32,
         buffer: Buffer {
-            addr: a[3] as u32,
+            addr: a[3],
             size: a[4] as u32,
         },
         status: a[5],
         generation: None,
     };
+    // JS resumes promises on the next frame. Parking a rank here can block
+    // the startup notification or prevent the presenter advancing its peers.
+    if call.op == BARRIER && cpu.game.manifest.kind == zeus_cart::Kind::Js {
+        if cpu.done.load(Acquire) || team.stopping.load(Acquire) {
+            return Ok(CLOSED as u64);
+        }
+        call.generation = cpu.barrier;
+        let result = bus.poll(cpu.rank, &mut call);
+        cpu.barrier = if result.is_none() { call.generation } else { None };
+        return Ok(result.unwrap_or(AGAIN) as u64);
+    }
     let waiting_on = if matches!(call.op, SEND | POST_SEND_WAIT) && call.peer < bus.ranks.len() {
         call.peer
     } else {
@@ -770,7 +771,7 @@ mod tests {
                 op,
                 peer,
                 port,
-                buffer: Buffer { addr, size },
+                buffer: Buffer { addr:addr.into(), size },
                 status: 16,
                 generation: None,
             },
@@ -778,17 +779,10 @@ mod tests {
     }
 
     #[test]
-    fn initial_and_growth_share_one_budget() {
-        let budget = zap::Budget::new(12);
-        assert!(Bus::within(4, 4, budget.clone()).is_err());
-        let b = Bus::within(4, 2, budget.clone()).unwrap();
-        assert_eq!(budget.left(), 4);
-        assert_eq!(b.memories[1].grow(3), Some(2));
-        assert_eq!(b.memories[2].grow(2), None);
-        assert_eq!(b.memories[0].grow(1), Some(2));
-        assert_eq!(budget.left(), 0);
-        drop(b);
-        assert_eq!(budget.left(), 12);
+    fn addresses_must_not_wrap() {
+        let b=Bus::new(2,1).unwrap();
+        assert!(!Buffer{addr:u64::MAX,size:2}.valid(&b.memories[0]));
+        assert!(!Buffer{addr:1 << 32,size:4}.valid(&b.memories[0]));
     }
 
     #[test]

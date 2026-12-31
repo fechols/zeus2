@@ -5,7 +5,7 @@
 
 _Static_assert(sizeof(WCVideoFrameInfo) == 64, "web.codecs frame descriptor");
 __attribute__((import_module("web.v2"), import_name("codecs")))
-extern int64_t codecs(uint32_t op, const uint64_t *words, size_t count);
+extern int64_t codecs(uint32_t op, const uint64_t *words, uint32_t count);
 #define ID(x) ((uintptr_t)(x))
 #define CALL(op, ...) codecs(op, (const uint64_t[]){__VA_ARGS__}, \
                              sizeof((const uint64_t[]){__VA_ARGS__}) / sizeof(uint64_t))

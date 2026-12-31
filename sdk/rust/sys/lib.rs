@@ -1,11 +1,14 @@
-//! Generated wasm32 C ABI. Prefer the safe zeus crate.
+//! Generated Wasm C ABI. Prefer the safe zeus crate.
 #![allow(
     non_camel_case_types,
     non_snake_case,
     non_upper_case_globals,
     improper_ctypes
 )]
+#[cfg(target_pointer_width = "32")]
 include!("bindings.rs");
+#[cfg(target_pointer_width = "64")]
+include!("bindings64.rs");
 
 // The support library supplies the WASM import names from turbo.h.
 unsafe extern "C" {

@@ -13,7 +13,10 @@ for dir in sdk/examples/*/; do
     cp -R "$dir/game" "$game"
     turbo=0
     if grep -q '"turbo"[[:space:]]*:[[:space:]]*true' "$game/manifest.json"; then turbo=1; fi
-    # An example is C, or C++ where its API is a C++ one.
+    if grep -Eq '"kind"[[:space:]]*:[[:space:]]*"js"' "$game/manifest.json"; then
+        "$bin/zeus-cart" pack "$game" -o "$out/$name.zcart"
+        continue
+    fi
     source="$dir/main.c"
     [ -f "$source" ] || source="$dir/main.cpp"
     ZEUS_TURBO=$turbo sh sdk/build.sh -o "$game/main.wasm" "$source"

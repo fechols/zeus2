@@ -74,7 +74,9 @@ def sdk(stage, out, version):
         # Windows checkout may give it, so the Linux copy serves all three.
         for p in files(first / "sdk"):
             name = p.relative_to(first).as_posix()
-            add(archive, p, f"{top}/{name}", p.suffix == ".sh")
+            add(archive, p, f"{top}/{name}", p.suffix == ".sh" or p.name == "clang")
+        for p in files(first / "tools"):
+            add(archive, p, f"{top}/tools/{p.name}", p.suffix == ".sh")
         for name in ("LICENSE", "spirv-tools-LICENSE.txt", "spirv-headers-LICENSE.txt"):
             add(archive, first / name, f"{top}/{name}", False)
         for folder, _, platform, suffix in PLATFORMS:

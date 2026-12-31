@@ -9,12 +9,19 @@ use wasmparser::{
 macro_rules! imports {
     ($ptr:ident; $(($module:literal, $name:literal) => $args:expr, $results:expr;)*) => {
         pub const IMPORTS: &[(&str, &str)] = &[$(($module, $name)),*];
-        /// Both the packer and the final linker enforce this exact wasm32 ABI.
-        pub fn accepts_import(ns: &str, name: &str, ty: &FuncType) -> bool {
-            let $ptr = I32;
+        pub fn signature(ns:&str,name:&str,wide:bool)->Option<FuncType> {
+            let $ptr=if wide {I64} else {I32};
+            match (ns,name) {
+                $(($module,$name) => Some(FuncType::new($args,$results)),)*
+                _=>None,
+            }
+        }
+        /// Both the packer and the final linker enforce this same width-specific ABI.
+        pub fn accepts_import(ns: &str, name: &str, ty: &FuncType, wide: bool) -> bool {
+            let $ptr = if wide { I64 } else { I32 };
             match (ns, name) {
                 $(($module, $name) => matches_type(ty, &$args, &$results),)*
-                ("wasi_snapshot_preview1", name) => wasi(name, ty),
+                ("wasi_snapshot_preview1", name) => wasi(name, ty, $ptr),
                 _ => false,
             }
         }
@@ -59,19 +66,18 @@ fn matches_type(ty: &FuncType, args: &[ValType], results: &[ValType]) -> bool {
     ty.params() == args && ty.results() == results
 }
 
-
 pub fn knows_wasi(name: &str) -> bool {
-    wasi_args(name).is_some()
+    wasi_args(name, I32).is_some()
 }
 
-fn wasi(name: &str, ty: &FuncType) -> bool {
+fn wasi(name: &str, ty: &FuncType, p: ValType) -> bool {
     let results: &[ValType] = if name == "proc_exit" { &[] } else { &[I32] };
-    wasi_args(name).is_some_and(|args| matches_type(ty, args, results))
+    wasi_args(name, p).is_some_and(|args| matches_type(ty, &args, results))
 }
 
-fn wasi_args(name: &str) -> Option<&'static [ValType]> {
-    const P: ValType = I32;
-    Some(match name {
+#[allow(non_snake_case)]
+fn wasi_args(name: &str, P: ValType) -> Option<Vec<ValType>> {
+    let args: &[ValType] = match name {
         "clock_time_get" => &[I32, I64, P],
         "fd_read" | "fd_write" => &[I32, P, P, P],
         "fd_fdstat_get" | "fd_filestat_get" | "fd_prestat_get" | "fd_tell" => &[I32, P],
@@ -83,27 +89,33 @@ fn wasi_args(name: &str) -> Option<&'static [ValType]> {
         "proc_exit" => &[I32],
         "sched_yield" => &[],
         // libc can link these preview 1 stubs. They only return BADF or NOSYS.
-        "clock_res_get" | "fd_fdstat_set_flags" | "fd_renumber" => &[I32, I32],
+        "clock_res_get" => &[I32, P],
+        "fd_fdstat_set_flags" | "fd_renumber" => &[I32, I32],
         "fd_advise" => &[I32, I64, I64, I32],
         "fd_allocate" | "fd_fdstat_set_rights" => &[I32, I64, I64],
         "fd_filestat_set_size" => &[I32, I64],
         "fd_filestat_set_times" => &[I32, I64, I64, I32],
         "fd_pread" | "fd_pwrite" | "fd_readdir" => &[I32, P, P, I64, P],
-        "fd_prestat_dir_name" | "path_create_directory" | "path_remove_directory"
+        "fd_prestat_dir_name"
+        | "path_create_directory"
+        | "path_remove_directory"
         | "path_unlink_file" => &[I32, P, P],
-        "path_filestat_get" | "path_symlink" => &[I32; 5],
+        "path_filestat_get" => &[I32, I32, P, P, P],
+        "path_symlink" => &[P, P, I32, P, P],
         "path_filestat_set_times" => &[I32, I32, P, P, I64, I64, I32],
-        "path_link" => &[I32; 7],
+        "path_link" => &[I32, I32, P, P, I32, P, P],
         "path_open" => &[I32, I32, P, P, I32, I64, I64, I32, P],
-        "path_readlink" | "path_rename" => &[I32; 6],
+        "path_readlink" => &[I32, P, P, P, P, P],
+        "path_rename" => &[I32, P, P, I32, P, P],
         "poll_oneoff" => &[P; 4],
         "proc_raise" => &[I32],
         _ => return None,
-    })
+    };
+    Some(args.to_vec())
 }
 
 pub(super) fn contract(types: TypesRef<'_>, memory: MemoryType) -> Result<bool> {
-    let p = I32;
+    let p = if memory.memory64 { I64 } else { I32 };
     let mut imported = None;
     let mut threads = false;
     for (ns, name, entity) in types.core_imports().unwrap() {
@@ -116,7 +128,7 @@ pub(super) fn contract(types: TypesRef<'_>, memory: MemoryType) -> Result<bool> 
                 );
                 let ty = types[id].unwrap_func();
                 ensure!(
-                    accepts_import(ns, name, ty),
+                    accepts_import(ns, name, ty, memory.memory64),
                     "wrong signature for {ns}.{name}: {ty}"
                 );
                 threads |= (ns, name) == ("wasi", "thread-spawn");
@@ -125,7 +137,10 @@ pub(super) fn contract(types: TypesRef<'_>, memory: MemoryType) -> Result<bool> 
         }
     }
     if let Some(pair) = imported {
-        ensure!(pair == ("env", "memory"), "expected imported memory env.memory");
+        ensure!(
+            pair == ("env", "memory"),
+            "expected imported memory env.memory"
+        );
     }
     let (mut main, mut thread_entry) = (false, false);
     for (name, entity) in types.core_exports().unwrap() {
@@ -133,7 +148,14 @@ pub(super) fn contract(types: TypesRef<'_>, memory: MemoryType) -> Result<bool> 
             ensure!(
                 !matches!(
                     name,
-                    "main" | "__web_frame" | "_initialize" | "__web_active" | "__web_start" | "__web_pump" | "__web_pending" | "wasi_thread_start"
+                    "main"
+                        | "__web_frame"
+                        | "_initialize"
+                        | "__web_active"
+                        | "__web_start"
+                        | "__web_pump"
+                        | "__web_pending"
+                        | "wasi_thread_start"
                 ),
                 "expected a function for export {name}"
             );
@@ -146,7 +168,9 @@ pub(super) fn contract(types: TypesRef<'_>, memory: MemoryType) -> Result<bool> 
                 (ty.params().is_empty() || ty.params() == [I32, p])
                     && (ty.results().is_empty() || ty.results() == [I32])
             }
-            "__web_active" | "__web_start" | "__web_pump" | "__web_pending" => matches_type(ty, &[], &[I32]),
+            "__web_active" | "__web_start" | "__web_pump" | "__web_pending" => {
+                matches_type(ty, &[], &[I32])
+            }
             "_initialize" => matches_type(ty, &[], &[]),
             "__web_frame" => matches_type(ty, &[F64], &[]),
             "wasi_thread_start" => {

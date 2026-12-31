@@ -2,8 +2,7 @@
 //! functions' numbers, the enumerations, and every structure laid out as
 //! the cartridge's compiler lays it out.
 //!
-//! The guest uses little-endian ILP32. Its pointers, handles and sizes
-//! stay 32 bits on every host. No native addresses cross this boundary.
+//! Guests use little-endian ILP32 or LP64. No native addresses cross this boundary.
 //!
 //! `abi.rs` and `structs.rs` are generated from the header; what is here is
 //! the little the header's own description leaves out.
@@ -26,6 +25,24 @@ pub mod abi32 {
     pub type Ptr = u32;
     /// `size_t`.
     pub type Size = u32;
+    #[path = "layout.rs"]
+    mod layout;
+    #[path = "structs.rs"]
+    mod structs;
+    pub use crate::abi::*;
+    pub use layout::*;
+    pub use structs::*;
+}
+
+/// The structures as a wasm64 cartridge lays them out (LP64): a pointer,
+/// an object's handle and a `size_t` are 8 bytes.
+// (The directory its `#[path]`s are in: one that exists, as Linux needs.)
+#[path = "."]
+pub mod abi64 {
+    /// A pointer or an object's handle in a structure.
+    pub type Ptr = u64;
+    /// `size_t`.
+    pub type Size = u64;
     #[path = "layout.rs"]
     mod layout;
     #[path = "structs.rs"]

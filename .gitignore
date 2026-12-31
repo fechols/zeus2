@@ -4,3 +4,4 @@ __pycache__/
 /vendor/web-audio-api/Cargo.lock
 /sdk/rust/target/
 /sdk/rust/sys/libzeus.a
+/sdk/rust/sys/libzeus64.a

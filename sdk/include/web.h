@@ -9,8 +9,8 @@
 #include <webpromise.h>
 #include <stddef.h>
 #include <stdint.h>
-#if !defined(__wasm32__)
-#error "Zeus 2 requires wasm32"
+#if !defined(__wasm32__) && !defined(__wasm64__)
+#error "Zeus 2 requires wasm32 or wasm64"
 #endif
 #ifdef __cplusplus
 extern "C" {

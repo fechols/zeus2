@@ -1,4 +1,4 @@
-# Desktop tests build and pack all three game languages. Mesa's software
+# Desktop tests build and pack the SDK game languages. Mesa's software
 # Vulkan driver also exercises the event loop on Linux. Physical display,
 # input and audio checks are recorded separately for each platform.
 name: CI
@@ -18,7 +18,6 @@ jobs:
     # player's console refuses unless it is started with --software-gpu.
     env:
       ZEUS_SOFTWARE_GPU: "1"
-      ZAP_FUZZ_CASES: "80"
     steps:
       - uses: actions/checkout@v5
         with:
@@ -31,7 +30,7 @@ jobs:
             libasound2-dev libpulse-dev libpipewire-0.3-dev libx11-dev libxext-dev libxrandr-dev \
             libxcursor-dev libxi-dev libxfixes-dev libxss-dev libxtst-dev libxkbcommon-dev \
             libwayland-dev wayland-protocols libdecor-0-dev libdrm-dev libgbm-dev libudev-dev \
-            libdbus-1-dev libvulkan-dev mesa-vulkan-drivers libzstd1
+            libdbus-1-dev libvulkan-dev mesa-vulkan-drivers libzstd1 ffmpeg
           # Games run in unprivileged user namespaces, which this image restricts.
           sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
       - uses: dtolnay/rust-toolchain@stable
@@ -42,6 +41,16 @@ jobs:
         with:
           # Cargo cannot see changes to the SDL toolchain's included CMake file.
           prefix-key: zeus-${{ hashFiles('tools/sdl*.cmake', 'tools/sdl*.h') }}
+      - run: python tools/js-gpu.py --check
+      - run: python tools/js-api.py --check
+      - name: Check JavaScript cartridge declarations
+        if: runner.os == 'Linux'
+        run: |
+          npm install --prefix target/parity-types --no-save --ignore-scripts typescript@5.9.3 @webgpu/types@0.1.69
+          target/parity-types/node_modules/.bin/tsc --strict --noEmit --target es2023 --module esnext \
+            --lib ES2023,DOM,DOM.Iterable target/parity-types/node_modules/@webgpu/types/dist/index.d.ts \
+            sdk/js/zeus.d.ts tests/js/types.ts
+      - run: python tools/build-v8.py --ensure
       - run: cargo test --locked --profile checks --workspace --features zeus-cart/tool
       - name: Install WASI SDK 35
         shell: bash
@@ -74,6 +83,10 @@ jobs:
           else
             python3 tools/check-languages.py
             python3 tools/check-audio.py
+            python3 tools/check-js.py --software-gpu
+            python3 sdk/js/examples.py
+            python3 tools/check-js-examples.py --software-gpu
+            python3 tools/check-widths.py --widths 32 --software-gpu
           fi
       - name: Packed player and worker isolation
         run: python tools/check-upx.py

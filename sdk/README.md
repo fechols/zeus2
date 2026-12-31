@@ -1,27 +1,29 @@
 # Making a game for Zeus 2
 
-Zeus 2 packs a wasm32 program, SPIR-V 1.6 shaders and game data in one `.zcart` file. The console compiles the program and prepares its declared shaders before the first frame.
+Zeus 2 packs a wasm32, wasm64 or JavaScript entry, declared code, SPIR-V 1.6 shaders and game data in one `.zcart` file. V8 is built into the player. The container is still ZCART3. Existing wasm32 games need no new manifest fields.
 
 ## What you need
 
-- For a Rust game, install Rust with Cargo and run `rustup target add wasm32-wasip1-threads`. The packaged SDK includes the bindings and support archive. A source checkout builds that archive with Python and WASI SDK 35.
+- For a [JavaScript game](js/README.md), use the player and packer alone.
+- For a wasm32 Rust game, install Rust with Cargo and run `rustup target add wasm32-wasip1-threads`. The packaged SDK includes the bindings and support archive. A source checkout builds that archive with Python and WASI SDK 35.
 - For C17 or C++23, use [wasi-sdk 35](https://github.com/WebAssembly/wasi-sdk/releases), at `$WASI_SDK` (by default `~/opt/wasi-sdk-35.0-x86_64-windows` or `~/opt/wasi-sdk-35.0-x86_64-linux`).
 - `glslc` and `spirv-val` from the Vulkan SDK to rebuild shader binaries. The starter and examples build without them.
 - `zeus-cart` and `zeus2`. The SDK download has the packer for each platform in `bin/windows-x64`, `bin/linux-x64` and `bin/pi5-arm64`, next to this `sdk` folder. Put that folder on your `PATH`. The player is a separate download: put `zeus2` on your `PATH` too, or copy it beside `zeus-cart`. In a source checkout, build both as the main README says.
 
-The C and C++ scripts use a POSIX shell such as Git Bash on Windows. The Rust workflow runs directly from a terminal.
+The C and C++ scripts use a POSIX shell such as Git Bash on Windows. The wasm32 Rust workflow runs directly from a terminal. Build the [wasm64 toolchain](#native-wasm64) under Linux or WSL.
 
 ## A first picture
 
-Create a project that changes the background colour every frame. It uses WebGPU without any shaders.
+The native starters change the background colour each frame. The JavaScript starter draws the lightning bolt with native vector commands. None needs a shader compiler.
 
 | Language | Create a game | Build, run and reload on save |
 | --- | --- | --- |
+| [JavaScript](js/README.md) | `zeus-cart new --lang js mygame` | `zeus-cart dev mygame` |
 | C17 | `zeus-cart new mygame` | `sh sdk/dev.sh mygame` |
 | C++23 | `zeus-cart new --lang cpp mygame` | `sh sdk/dev.sh mygame` |
 | Rust | `zeus-cart new --lang rust mygame` | `zeus-cart dev mygame` |
 
-The Rust starter is a Cargo project with `src/lib.rs`, `game/manifest.json` and `.cargo/config.toml`. Run `zeus-cart build mygame` for a single build into `mygame/game/main.wasm`. The pack and play commands below work for all three languages. The generated `Cargo.toml` points to the installed `sdk/rust` directory. Update that path if you move the SDK. Set `ZEUS_SDK` to the SDK directory before creating a project to select a different installation.
+The Rust starter is a Cargo project with `src/lib.rs`, `game/manifest.json` and `.cargo/config.toml`. Run `zeus-cart build mygame` for a single build into `mygame/game/main.wasm`. The pack and play commands below work for every language. The generated `Cargo.toml` points to the installed `sdk/rust` directory. Update that path if you move the SDK. Set `ZEUS_SDK` to the SDK directory before creating a project to select a different installation.
 
 ```rust
 use zeus::{request_frame, Result};
@@ -224,7 +226,7 @@ A dedicated worker can loop on `waitInputTick(&tick)`. It sleeps when caught up 
 
 ### Turbo cartridges
 
-Set `"turbo": true` in the v3 manifest and compile with `ZEUS_TURBO=1`. To try [Flight](examples/flight), run these commands from the project root with the player and packer on PATH.
+Set `"turbo": true` in the v3 manifest. For C and C++ set `ZEUS_TURBO=1` when compiling. Rust uses `zeus::turbo`. See [JavaScript Turbo](js/README.md#javascript-turbo) for the promise API. To try [Flight](examples/flight), run these commands from the project root with the player and packer on PATH.
 
 ```sh
 mkdir -p target/flight
@@ -234,7 +236,7 @@ zeus-cart pack target/flight -o target/flight.zcart
 zeus2 target/flight.zcart
 ```
 
-The player compiles the program once. Each rank runs its own constructors and `main` on a thread pinned to a different available physical core. It prefers faster cores, leaves one core free on hosts with more than four and runs at most 64 ranks. Use `turboRank()` and `turboCount()` from [turbo.h](include/turbo.h) to assign roles. Handle the one-rank case. Every rank has a private 4 GiB address space. Pages count against the cart budget as memory grows. A pointer only makes sense in the rank that owns it.
+The player shares the compiled Wasm program. Each native rank runs its own constructors and `main` on a thread pinned to a different available physical core. It prefers faster cores, leaves one core free on hosts with more than four and runs at most 64 ranks. Use `turboRank()` and `turboCount()` from [turbo.h](include/turbo.h) to assign roles. Handle the one-rank case. Every native rank has a private address space of 4 GiB for wasm32 or 16 GiB for wasm64. Pages count against the cart budget as memory grows. A pointer only makes sense in the rank that owns it.
 
 - **Timing.** Rank 0 paces animation by default. Call `turboSetFrameRank(rank)` to select the presenter. The player waits only for that rank's animation turn. Other ranks can keep working through VSync, wait for input or receive the latest animation time when ready. Slow ranks skip intermediate animation callbacks. A fixed-step headless replay advances input with its frame clock, so the presenter should drain available ticks without waiting for a future one. The presenter also gets one animation turn when the game is paused. Keep that turn from blocking on `waitInputTick` or on a rank that sleeps in it: the picture returns only when that turn ends.
 - **Devices.** All ranks can use the shared GPU, audio context, input and saves. Coordinate access to the single display surface and audio context. Pass device handles by value. Each rank has its own listener queue. GPU futures and audio completions go to the registering rank. Return from `main` to run listeners and animation callbacks. A long-running loop can read its own input history directly. The SDK can start AudioWorklet and AV1 reader helpers in the creating rank's memory. Other pthread creation in Turbo fails.
@@ -331,9 +333,33 @@ The player creates a queue thread only when a game creates a decoder. Up to four
 
 The cartridge can hold four decoders and 256 frame handles. Each decoder accepts up to eight queued chunks. Individual chunks are limited to 64 MiB and outstanding compressed input to 128 MiB across ranks. Decoder working storage, pictures, worker stacks and temporary copies draw on the game's shared memory allowance. Release frames promptly. Retaining even one frame can keep a decoder's picture reservation alive. Frames a game holds also draw on that reservation, which covers about 20 full 4:4:4 pictures including references and queued output. A decoder that runs out reports `WC_QUOTA_EXCEEDED` through its error callback.
 
+## Native wasm64
+
+The 64-bit target uses WASI Preview 1 threads and memory64 with 64-bit pointers, handles and `size_t`. The player verifies the address width of the imported, bounded shared `env.memory`. The maximum is 16 GiB, subject to the cartridge RAM budget. Wasm32 continues to use a 4 GiB maximum. Turbo requires the full linked maximum for the selected width.
+
+Run the setup from the root of the SDK distribution or this checkout on x86-64 Linux or WSL. Install Git, Python 3, Ninja, CMake, patch and rustup for Rust. The toolchain script builds a separate threaded sysroot from the pinned wasi-libc and LLVM sources. Allow time and disk space for a first build. The Rust script patches a private copy of the matching standard library source and leaves the rustup installation intact.
+
+```sh
+bash tools/wasm64-toolchain.sh
+bash tools/setup-rust64.sh
+export ZEUS_TARGET=wasm64
+zeus-cart new --lang cpp wide
+sh sdk/build.sh -o wide/game/main.wasm wide/main.cpp
+zeus-cart pack wide/game -o wide.zcart
+zeus-cart new --lang rust wide_rust
+zeus-cart build wide_rust
+zeus-cart pack wide_rust/game -o wide_rust.zcart
+```
+
+Use `--lang c` and `main.c` for C17. C++23 links against the sysroot's WebAssembly exception runtime. Set `ZEUS_SYSROOT` to use an existing compatible sysroot instead of `~/opt/zeus2-wasm/sysroot64`. C and C++ can also build with Git Bash, WASI SDK 35 for Windows and a copy of that sysroot. Build Rust wasm64 games in Linux or WSL. The generated project uses the pinned nightly, the SDK's custom target, and a standalone WASI reactor linker. The same cartridges play on all three platforms.
+
+Setting `ZEUS_TARGET=wasm64` during project creation writes `"kind": "wasm64"`. For an existing native project, update the manifest and rebuild all objects at the chosen width. For an older Rust project copy the generated `.cargo/wasm64.sh` from a fresh project using the same SDK. Use `unset ZEUS_TARGET` to return to wasm32 builds.
+
+To test both ABIs in a checkout run `python3 tools/check-widths.py` with the check-profile binaries in `target/checks`. The optional `--high` test commits over 4 GiB, writes above the 32-bit boundary and passes the pointer to a host import. `python3 tools/check-js.py` exercises the JS entry, Worker, audio, video and Turbo paths. Both accept `--software-gpu` for a trusted software Vulkan test host.
+
 ## Cartridge profile
 
-Version 3 replaces the old ZIP container with independent Zstd frames. The worker verifies the directory, manifest, WASM, shaders, pipelines, textures and all other files before starting the game. A later `fetchRange` of a large file decompresses only the requested blocks that are absent from the cache. SHA-256 of the packed cartridge still identifies a build for save isolation.
+Version 3 replaces the old ZIP container with independent Zstd frames. The worker verifies the directory, manifest, declared code, shaders, pipelines, textures and all other files before starting the game. A later `fetchRange` of a large file decompresses only the requested blocks that are absent from the cache. SHA-256 of the packed cartridge still identifies a build for save isolation.
 
 `zeus-cart pack` and `zeus-cart dev` default to libzstd level 1 for fast rebuilds. The packer runs one compressor per available physical core, sharing the work across files and the frames of large files. It buffers a limited number of frames, writes them in order to one temporary cartridge and validates it before replacing the output. Compression and frame checksums are mandatory at every level.
 
@@ -341,17 +367,17 @@ For a smaller release build, try `zeus-cart pack game -o game.zcart --level 22`.
 
 The first decoded bytes are `ZCART3\r\n`, the directory JSON length as a little-endian `u32`, then a UTF-8 JSON array of `[path, decoded_byte_count]` pairs with `manifest.json` first. File contents follow in directory order. The directory and each file start a new frame. Each frame decodes to exactly 1 MiB except the last frame of each object. Empty files have one checked empty frame. The limits are 65,536 files, 80 MiB of directory JSON, 64 KiB of manifest and 8 GiB each for the packed cartridge and total decoded file data.
 
-Compile for `wasm32-wasip1-threads`. The SDK enables shared memory, SIMD, bulk memory and pthreads. Pointers, handles, table indexes and `size_t` are 32 bits. The integer type `i64` remains available for arithmetic and large file offsets. The SDK sets a 4 GiB maximum for a linear memory. An ordinary cartridge can set a smaller `ZEUS_MAX_MEMORY` in bytes. Existing binaries keep their linked maxima.
+The default native target is `wasm32-wasip1-threads`. The SDK enables shared memory, SIMD, bulk memory and pthreads. Pointers, handles, table indexes and `size_t` are 32 bits. The integer type `i64` remains available for arithmetic and large file offsets. The SDK sets a 4 GiB maximum for a linear memory. An ordinary cartridge can set a smaller `ZEUS_MAX_MEMORY` in bytes. Existing binaries keep their linked maxima.
 
 **All cartridges have a single ceiling of 80% of the host's physical RAM.** The console charges initial memory and growth in 64 KiB WASM pages. Ordinary pthreads share one memory. In Turbo, every rank's private pages count against the same total. Shared graphics memory also draws on that allowance. Exceeding the initial budget prevents launch. A growth request over budget fails with the WASM `memory.grow` failure value. Check allocations even below that limit. The worker's process limit includes runtime overhead and the host may have less RAM available.
 
-The packer and worker check import and export signatures. Export `main` with no parameters or two i32 parameters and a void or i32 result. An optional `_initialize` takes no parameters and returns nothing. Without `__web_frame(f64) -> void`, the program finishes after `main`. For pthreads, import shared `env.memory` and export `wasi_thread_start(i32, i32) -> void`. On systems with integrated graphics, including Pi 5, GPU resources and WASM memory draw from the same allowance.
+The packer and worker check import and export signatures. For Wasm, let `ptr` be i32 or i64 according to the memory width. Export `main` with no parameters or parameters `(i32, ptr)` and a void or i32 result. An optional `_initialize` takes no parameters and returns nothing. Without `__web_frame(f64) -> void`, the program finishes after `main`. For pthreads, import shared `env.memory` and export `wasi_thread_start(i32, ptr) -> void`. On systems with integrated graphics, including Pi 5, GPU resources and WASM memory draw from the same allowance.
 
 The player has no network API. Fetch reads from this cartridge only. WASI socket imports are rejected. `queryLocalFonts` returns one common face, Noto Sans Regular. Call `fontDataBlob(0)` for the 569,208-byte TrueType file. Package any additional fonts the game needs, including East Asian outlines, as game assets. The game cannot enumerate installed host fonts.
 
 ### How WASI fits
 
-[WASI](https://wasi.dev/) is the WebAssembly System Interface. Zeus implements a subset of Preview 1 so games can use their language runtimes. C and C++ use the WASI SDK toolchain. Rust uses the [threaded Preview 1 target](https://doc.rust-lang.org/rustc/platform-support/wasm32-wasip1-threads.html). Both build the same kind of cartridge.
+[WASI](https://wasi.dev/) is the WebAssembly System Interface. Zeus implements a subset of Preview 1 so games can use their language runtimes. C and C++ use the WASI SDK toolchain. By default Rust uses the [threaded Preview 1 target](https://doc.rust-lang.org/rustc/platform-support/wasm32-wasip1-threads.html). Both build the same kind of cartridge.
 
 | Interface | Zeus behavior |
 | --- | --- |
@@ -373,7 +399,12 @@ Port libraries that expect open files by passing a buffer or using their memory-
 | `id` | Stable ID such as `org.example.game`. Sharing normal saves across builds requires player approval |
 | `title`, `description` | Shown on the shelf. `translations` holds others by language: `{"de": {"title": "..."}}` |
 | `age` | The youngest player it is for, in years. `content` lists why, in words |
-| `entry` | The program. It exports `main` |
+| `kind` | `wasm32` (default), `wasm64` or `js` |
+| `entry` | A Wasm module exporting `main`, or the JS entry module |
+| `modules` | JS only. Static imports, using cartridge-relative paths |
+| `workers` | JS only. Worker entry modules for ordinary cartridges |
+| `audioWorklets` | JS only. Audio processor modules |
+| `wasmHelpers` | JS only. Validated wasm32 or wasm64 helpers from this cartridge |
 | `turbo` | Optional boolean, defaults to false. Set to true for private ranks |
 | `buffering` | Optional. Defaults to `"triple"`. Use `"double"` to request lower display latency |
 | `renderHeight` | Optional integer from 1 through 2160. Defaults to the console preset height |
@@ -547,7 +578,7 @@ Compiling SVG is CPU work on the thread that calls. A drawing that changes every
 
 ## PixiJS
 
-[`<pixi.hpp>`](include/pixi.hpp) for C++23 and `zeus::pixi` for Rust are [PixiJS 8](https://pixijs.com/8.x/guides)'s objects under their own names, so that a game written for PixiJS ports line by line. PixiJS itself is JavaScript and is not in the console. The objects keep the scene in the game, and each frame they record one batch for the Sprite Co-Processor and the [vector device](#vector-graphics), which draw it on the GPU. [Drops](examples/pixi/main.cpp) is a PixiJS game ported to both languages, and [Sprites](examples/sprites/main.cpp) uses a sheet, an animation, particles, bitmap text and a render texture.
+[`<pixi.hpp>`](include/pixi.hpp) for C++23 and `zeus::pixi` for Rust are [PixiJS 8](https://pixijs.com/8.x/guides)'s objects under their own names, so that a game written for PixiJS ports line by line. JavaScript cartridges import the console’s [Pixi-style objects](js/README.md#drawing-and-built-in-modules) from the built-in `zeus:pixi` module. The objects keep the scene in the game, and each frame they record one batch for the Sprite Co-Processor and the [vector device](#vector-graphics), which draw it on the GPU. [Drops](examples/pixi/main.cpp) is a PixiJS game ported to both languages, and [Sprites](examples/sprites/main.cpp) uses a sheet, an animation, particles, bitmap text and a render texture.
 
 ```js
 const app = new Application();

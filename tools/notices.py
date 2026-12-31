@@ -18,6 +18,7 @@ APACHE = ROOT / "vendor/spirv-tools/LICENSE"
 # exact revisions in .cargo_vcs_info.json. The last two Apache texts match
 # SPIRV-Tools after the same whitespace normalization used by hold().
 WORKSPACE_TEXTS = {
+    "v8 158.1.0": [ROOT / "assets/rusty_v8.txt"],
     # These exact releases offer Apache-2.0 but omit its text.
     "atomig-macro 0.4.0": [APACHE],
     "enough 0.4.5": [APACHE],
@@ -35,6 +36,10 @@ WORKSPACE_TEXTS = {
 }
 # Compiled in from source that is not a Cargo package's own.
 NATIVE = [
+    ("V8", "BSD-3-Clause", ROOT / "assets/v8-LICENSE.txt"),
+    ("V8 notices", "see text", ROOT / "assets/v8-LICENSE.v8.txt"),
+    ("V8 Strongtalk", "see text", ROOT / "assets/v8-LICENSE.strongtalk.txt"),
+    ("V8 fdlibm", "see text", ROOT / "assets/v8-LICENSE.fdlibm.txt"),
     ("AMD FidelityFX Super Resolution 1.0.2", "MIT", ROOT / "vendor/ffx-fsr/license.txt"),
     ("SDL 3 (built by sdl3-sys)", "Zlib", None),
     ("SPIRV-Tools", "Apache-2.0", APACHE),
@@ -44,7 +49,7 @@ NATIVE = [
     ("Opus (built by opusic-sys)", "BSD-3-Clause", ROOT / "assets/opus-COPYING.txt"),
 ]
 # Those only the player has: the packer has no window, font or sound.
-PLAYER = ("SDL", "Noto Sans", "web-audio-api", "Opus", "AMD FidelityFX")
+PLAYER = ("V8", "SDL", "Noto Sans", "web-audio-api", "Opus", "AMD FidelityFX")
 TEXTS = re.compile(r"^(licen[sc]e|copying|notice|unlicense)", re.I)
 
 

@@ -16,7 +16,11 @@
 #include <webgpu/webgpu.h>
 #include "webgpu_calls.h"
 #include "promise.h"
+#ifdef __wasm64__
+#include "webgpu_layout64.h"
+#else
 #include "webgpu_layout.h"
+#endif
 #include <webgpu_ext.h>
 
 WebPromise webQueueWriteBufferAsync(WGPUQueue q, WGPUBuffer b, uint64_t offset,

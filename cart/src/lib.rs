@@ -18,12 +18,26 @@ pub use archive::CART_LIMIT;
 pub mod zstd;
 
 mod program;
-pub use program::{IMPORTS, accepts_import, knows_wasi};
+pub use program::{IMPORTS, accepts_import, knows_wasi, signature};
 pub mod shader;
 pub mod texture;
 const MANIFEST: &str = "manifest.json";
 const CODE_LIMIT: usize = 1 << 30;
 const MAX_PAGES: u64 = 65536;
+pub const MAX_PAGES64: u64 = 262144;
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum Kind {
+    #[default]
+    Wasm32,
+    Wasm64,
+    Js,
+}
+impl Kind {
+    fn legacy(&self) -> bool { *self == Self::Wasm32 }
+}
+
 
 /// Preferred buffering for the console's FIFO display swapchain.
 #[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
@@ -51,7 +65,16 @@ impl Buffering {
 pub struct Manifest {
     pub version: u32,
     pub id: String,
-    /// The one WebAssembly module. Threads and worklets are further instances of it.
+    #[serde(default, skip_serializing_if = "Kind::legacy")]
+    pub kind: Kind,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub modules: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub workers: Vec<String>,
+    #[serde(default, rename = "audioWorklets", skip_serializing_if = "Vec::is_empty")]
+    pub audio_worklets: Vec<String>,
+    #[serde(default, rename = "wasmHelpers", skip_serializing_if = "Vec::is_empty")]
+    pub wasm_helpers: Vec<String>,
     pub entry: String,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub turbo: bool,
@@ -109,6 +132,23 @@ impl Manifest {
     pub fn check(&self) -> Result<()> {
         let m = self;
         ensure!(m.version == 3, "expected manifest version 3, repack with zeus-cart");
+        ensure!(valid_path(&m.entry), "invalid entry path");
+        let js = |p: &str| valid_path(p) && (p.ends_with(".js") || p.ends_with(".mjs"));
+        let mut names = std::collections::HashSet::from([&m.entry]);
+        if m.kind == Kind::Js {
+            ensure!(js(&m.entry), "expected a JS module entry");
+            ensure!(!m.turbo || m.workers.is_empty(), "Turbo ranks cannot start Workers");
+            for path in m.modules.iter().chain(&m.workers).chain(&m.audio_worklets) {
+                ensure!(js(path) && names.insert(path), "invalid or duplicate script {path}");
+            }
+            for path in &m.wasm_helpers {
+                ensure!(valid_path(path) && path.ends_with(".wasm") && names.insert(path), "invalid or duplicate helper {path}");
+            }
+        } else {
+            ensure!(m.entry.ends_with(".wasm"), "expected a .wasm entry");
+            ensure!(m.modules.is_empty() && m.workers.is_empty() && m.audio_worklets.is_empty() && m.wasm_helpers.is_empty(),
+                    "only JS cartridges declare additional code");
+        }
         ensure!(m.render_height.is_none_or(|h| (1..=2160).contains(&h)), "renderHeight must be 1 to 2160");
         ensure!((0.0..=1.0).contains(&m.fsr_sharpness), "fsrSharpness must be 0 to 1");
         ensure!(
@@ -153,15 +193,14 @@ pub fn valid_path(path: &str) -> bool {
 
 #[derive(Clone, Copy, Debug, Serialize)]
 pub struct Memory {
+    pub wide: bool,
     pub imported: bool,
     pub shared: bool,
     pub initial: u64,
     pub maximum: u64,
 }
 
-/// The WebAssembly features a program may use: the console's compiler's own
-/// list (`zap::features`, which a test of the runtime's holds this to), so
-/// that what the packer takes the console runs.
+/// The cartridge profile is checked before any host imports are added.
 pub fn features() -> wasmparser::WasmFeatures {
     use wasmparser::WasmFeatures as F;
     F::FLOATS
@@ -176,6 +215,7 @@ pub fn features() -> wasmparser::WasmFeatures {
         | F::THREADS
         | F::EXCEPTIONS
         | F::EXTENDED_CONST
+        | F::MEMORY64
 }
 
 /// Check the actual memory index type, including compact imports. Never infer it
@@ -191,7 +231,9 @@ pub fn program(bytes: &[u8]) -> Result<Memory> {
     ensure!(types.memory_count() == 1, "expected exactly one memory");
     let m = types.memory_at(0);
     let imported = program::contract(types, m)?;
-    let most = MAX_PAGES;
+    let most = if m.memory64 { MAX_PAGES64 } else { MAX_PAGES };
+    ensure!(!m.memory64 || imported && m.shared && m.maximum.is_some(), "wasm64 needs a bounded shared env.memory import");
+    ensure!(m.memory64 || (0..types.table_count()).all(|i| !types.table_at(i).table64), "table64 requires wasm64");
     ensure!(
         m.initial <= most
             && m.maximum.unwrap_or(most) <= most
@@ -199,11 +241,27 @@ pub fn program(bytes: &[u8]) -> Result<Memory> {
         "memory exceeds the address space"
     );
     Ok(Memory {
+        wide: m.memory64,
         imported,
         shared: m.shared,
         initial: m.initial,
         maximum: m.maximum.unwrap_or(most),
     })
+}
+
+/// Helpers have JS-supplied imports and no console entry point. No device
+/// imports are automatically supplied, even when the names happen to match.
+pub fn helper(bytes: &[u8]) -> Result<()> {
+    ensure!(bytes.len() <= CODE_LIMIT && Parser::is_core_wasm(bytes), "expected a Wasm helper");
+    let validated = Validator::new_with_features(features()).validate_all(bytes)?;
+    let types = validated.as_ref();
+    ensure!(types.memory_count() <= 1, "multiple helper memories");
+    if types.memory_count() != 0 {
+        let mem = types.memory_at(0);
+        let limit = if mem.memory64 { MAX_PAGES64 } else { MAX_PAGES };
+        ensure!(mem.initial <= limit && mem.maximum.unwrap_or(limit) <= limit, "helper memory too large");
+    }
+    Ok(())
 }
 
 pub struct Cart<B> {
@@ -222,12 +280,25 @@ impl<B: AsRef<[u8]>> Cart<B> {
         let json = get(MANIFEST)?;
         let m: Manifest = serde_json::from_slice(&json).context("invalid manifest.json")?;
         m.check()?;
-        ensure!(m.entry.ends_with(".wasm"), "expected a .wasm entry");
-        let memory = program(&get(&m.entry)?).with_context(|| format!("invalid program {}", m.entry))?;
-        if m.turbo {
-            ensure!(memory.imported && memory.shared && memory.maximum == MAX_PAGES,
-                "Turbo requires shared env.memory with a 4 GiB maximum (build with ZEUS_TURBO=1)");
-        }
+        let memory = if m.kind == Kind::Js {
+            for path in std::iter::once(&m.entry).chain(&m.modules).chain(&m.workers).chain(&m.audio_worklets) {
+                ensure!(archive.len(path).context("missing script")? <= 64 << 20, "script too large");
+                std::str::from_utf8(&get(path)?).with_context(|| format!("invalid UTF-8 script {path}"))?;
+            }
+            for path in &m.wasm_helpers {
+                helper(&get(path)?).with_context(|| format!("invalid helper {path}"))?;
+            }
+            // Private, per-isolate scratch for device descriptors and Turbo transfers.
+            Memory { wide:false, imported:true, shared:true, initial:256, maximum:MAX_PAGES }
+        } else {
+            let memory = program(&get(&m.entry)?).with_context(|| format!("invalid program {}", m.entry))?;
+            ensure!(memory.wide == (m.kind == Kind::Wasm64), "manifest kind disagrees with Wasm memory width");
+            if m.turbo {
+                ensure!(memory.imported && memory.shared && memory.maximum == if memory.wide { MAX_PAGES64 } else { MAX_PAGES },
+                    "Turbo requires a full-width shared env.memory (build with ZEUS_TURBO=1)");
+            }
+            memory
+        };
         for name in &m.shaders {
             shader::header(&get(name)?).with_context(|| format!("invalid SPIR-V shader {name}"))?;
         }
@@ -249,10 +320,10 @@ impl<B: AsRef<[u8]>> Cart<B> {
                 "cover must be a single RGB or RGBA texture up to 1024 x 1024"
             );
         }
-        // Only compiled code runs, and all of it is declared.
+        // Executable resources are selected by manifest declarations.
         for name in archive.names() {
             ensure!(
-                !name.ends_with(".wasm") || name == &m.entry,
+                !name.ends_with(".wasm") || name == &m.entry || m.wasm_helpers.contains(name),
                 "undeclared WebAssembly module {name}"
             );
             ensure!(
@@ -338,7 +409,7 @@ mod tests {
     #[test]
     fn program_contract() {
         let check = |body: &str| program(&wat::parse_str(format!(r#"(module {body} (func (export "main")))"#)).unwrap());
-        assert!(check(r#"(import "env" "memory" (memory i64 1 10 shared))"#).is_err());
+        assert!(check(r#"(import "env" "memory" (memory i64 1 10 shared))"#).is_ok());
         assert!(check(r#"(import "web.v2" "operation" (func (param i32 i32 i32 i32 i64 i64) (result i64))) (memory 1)"#).is_ok());
         for body in ["(memory 1)", r#"(import "env" "memory" (memory 1 10 shared))"#] {
             assert!(check(body).is_ok());
@@ -400,6 +471,60 @@ mod tests {
             assert!(!valid_path(s));
         }
         assert!(valid_path("assets/世界.png"));
+    }
+    #[test]
+    fn pointer_width_is_checked_on_both_sides_of_the_abi() {
+        let code = |ptr, thread| wat::parse_str(format!(r#"(module
+            (import "env" "memory" (memory i64 1 16 shared))
+            (import "web" "log" (func (param {ptr} {ptr})))
+            (import "wasi" "thread-spawn" (func (param i64) (result i32)))
+            (func (export "wasi_thread_start") (param i32 {thread}))
+            (func (export "main")))"#)).unwrap();
+        assert!(program(&code("i64", "i64")).unwrap().wide);
+        assert!(program(&code("i32", "i64")).is_err());
+        assert!(program(&code("i64", "i32")).is_err());
+        for body in ["(memory i64 1)", "(import \"env\" \"memory\" (memory i64 1 2))",
+                     "(import \"env\" \"memory\" (memory i64 1 262145 shared))"] {
+            let code = wat::parse_str(format!(r#"(module {body} (func (export "main")))"#)).unwrap();
+            assert!(program(&code).is_err());
+        }
+    }
+
+    #[test]
+    fn declarations_and_helpers_are_checked_when_a_cartridge_opens() {
+        let d = tempfile::tempdir().unwrap();
+        let game = d.path().join("game");
+        std::fs::create_dir(&game).unwrap();
+        let dest = d.path().join("game.zcart");
+        let build = |kind, entry, extra:serde_json::Value| {
+            let mut m = serde_json::json!({"version":3, "id":"org.zeus.test",
+                "title":"Test", "age":0, "entry":entry, "kind":kind});
+            m.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+            std::fs::write(game.join("manifest.json"), m.to_string()).unwrap();
+            pack(&game, &dest)
+        };
+        let wasm = |name, src| std::fs::write(game.join(name), wat::parse_str(src).unwrap()).unwrap();
+        wasm("main.wasm", r#"(module (memory 1) (func (export "main")))"#);
+        assert!(build("wasm64", "main.wasm", serde_json::json!({})).is_err());
+        assert!(build("wasm32", "main.wasm", serde_json::json!({"workers":["w.js"]})).is_err());
+        std::fs::write(game.join("main.js"), "import './a.js';").unwrap();
+        std::fs::write(game.join("a.js"), "").unwrap();
+        wasm("helper.wasm", "(module (memory i64 1 2))");
+        let declared = serde_json::json!({"modules":["a.js"], "wasmHelpers":["main.wasm","helper.wasm"]});
+        build("js","main.js",declared.clone()).unwrap();
+        for extra in [
+            serde_json::json!({"workers":["absent.js"]}),
+            serde_json::json!({"modules":["../a.js"]}),
+            serde_json::json!({"audioWorklets":["a.js"]}),
+            serde_json::json!({"workers":["w.js"],"turbo":true}),
+            serde_json::json!({"wasmHelpers":["main.wasm"]}),
+        ] {
+            let mut value = declared.clone();
+            value.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+            assert!(build("js","main.js",value).is_err());
+        }
+        std::fs::write(game.join("helper.wasm"), [0xff,0]).unwrap();
+        assert!(build("js","main.js",declared).is_err());
     }
     #[test]
     fn cartridge_entry_points() {

@@ -1,5 +1,5 @@
 //! The cartridge's side of the console: one sandboxed process that runs the
-//! cart's WebAssembly on Zap and gives it WebGPU, Web Audio, input and files.
+//! cart on sandboxed V8 and gives it WebGPU, Web Audio, input and files.
 //! It owns no window, device or path: frames, samples and save requests go
 //! to the broker over the pipes it was started with.
 mod compression;
@@ -24,7 +24,12 @@ use std::{
     },
     time::Instant,
 };
-use zap::{Caller, Instance, Linker, Module, SharedMemory, Value};
+mod backing;
+mod budget;
+mod engine;
+use backing::SharedMemory;
+use budget::Budget;
+use engine::{Module,Instance,Arg};
 use zeus_cart::Cart;
 
 pub type Game = Arc<Cart<memmap2::Mmap>>;
@@ -77,7 +82,9 @@ pub(crate) struct Shared {
     gpu: Mutex<zeus_gpu::Engine>,
     audio: zeus_audio::Engine,
     video: zeus_video::Engine,
-    program: OnceLock<(Module, Linker<Cpu>)>,
+    program: OnceLock<Module>,
+    budget: Arc<Budget>,
+    cancel: engine::Cancellation,
     threads: AtomicI32,
     /// Those of them that have not ended.
     live: AtomicI32,
@@ -89,17 +96,21 @@ pub(crate) struct Cpu {
     /// A successful AudioWorklet creation permits its SDK pthread.
     worklet: u64,
     media_started: bool,
+    barrier: Option<u64>,
 }
 impl Cpu {
     fn new(shared: &Arc<Shared>, rank: usize) -> Self {
-        Self { shared: shared.clone(), rank, helper: false, worklet: 0, media_started: false }
+        Self { shared: shared.clone(), rank, helper: false, worklet: 0, media_started: false, barrier: None }
     }
 }
 impl std::ops::Deref for Cpu {
     type Target = Arc<Shared>;
     fn deref(&self) -> &Self::Target { &self.shared }
 }
-pub(crate) type Call<'a> = Caller<'a, Cpu>;
+pub(crate) struct Call<'a> {
+    data:&'a mut Cpu,
+    memory:&'a SharedMemory,
+}
 
 /// The game asked to end (`close()`, `exit()`): not an error.
 #[derive(Debug)]
@@ -111,97 +122,45 @@ impl std::fmt::Display for Closed {
 }
 impl std::error::Error for Closed {}
 
-/// Bind every import the program names. A host function takes and returns
-/// the raw bits of its values, so one table serves any pointer width libc
-/// was built with.
-fn link(module: &Module) -> Result<Linker<Cpu>> {
-    let mut linker = Linker::new();
-    for (ns, name, ty) in module.imports() {
-        ensure!(zeus_cart::accepts_import(ns, name, ty), "unsupported host ABI for {ns}.{name}");
-        let f = web::import(ns, name).with_context(|| format!("unknown import {ns}.{name}"))?;
-        let results = ty.results().to_vec();
-        ensure!(results.len() <= 1, "{ns}.{name} returns several values");
-        linker.func(ns, name, ty.clone(), move |mut c, args| {
-            let mut words = [0u64; 12];
-            ensure!(args.len() <= words.len(), "too many arguments");
-            for (w, a) in words.iter_mut().zip(args) {
-                *w = match *a {
-                    Value::I32(v) => v as u32 as u64,
-                    Value::I64(v) => v as u64,
-                    Value::F32(v) => v.to_bits() as u64,
-                    Value::F64(v) => v.to_bits(),
-                    Value::V128(_) => bail!("vector argument"),
-                }
-            }
-            let r = f(&mut c, &words[..args.len()])?;
-            Ok(results
-                .iter()
-                .map(|t| match t {
-                    zap::ValType::I32 => Value::I32(r as i32),
-                    zap::ValType::F32 => Value::F32(f32::from_bits(r as u32)),
-                    zap::ValType::F64 => Value::F64(f64::from_bits(r)),
-                    _ => Value::I64(r as i64),
-                })
-                .collect())
-        });
-    }
-    Ok(linker)
-}
-
-/// Run an export if the program has it, with zeroes for whatever it takes
-/// (C's `main` may be compiled to take an empty argument list). What `main`
-/// returns is its exit status: not 0 is a failure.
-fn run(instance: &mut Instance<Cpu>, module: &Module, name: &str) -> Result<()> {
-    if let Some(ty) = module.export_type(name) {
-        let args: Vec<Value> = ty
-            .params()
-            .iter()
-            .map(|t| match t {
-                zap::ValType::I32 => Value::I32(0),
-                zap::ValType::F32 => Value::F32(0.),
-                zap::ValType::F64 => Value::F64(0.),
-                _ => Value::I64(0),
-            })
-            .collect();
-        if let Some(Value::I32(status)) = instance.call_values(name, &args)?.first()
-            && *status != 0
-        {
-            instance.data().report_exit(*status as u32);
-            bail!("{name} returned {status}")
+fn run(cpu:&mut Instance, name:&str) -> Result<()> {
+    if cpu.has(name) {
+        let status=cpu.call(name,&[])?;
+        if status!=0 {
+            cpu.shared().report_exit(status as u32);
+            bail!("{name} returned {status}");
         }
     }
     Ok(())
 }
 
-fn startup(cpu: &mut Instance<Cpu>, module: &Module) -> Result<()> {
-    run(cpu, module, "_initialize")?;
-    if module.export_type("__web_start").is_some() {
-        let mut state = cpu.call::<_, i32>("__web_start", ())?;
+fn startup(cpu: &mut Instance) -> Result<()> {
+    run(cpu, "_initialize")?;
+    if cpu.has("__web_start") {
+        let mut state = cpu.call("__web_start", &[])?;
         while state > 0 {
-            if cpu.data().done.load(Acquire) {
+            if cpu.shared().done.load(Acquire) {
                 return Err(Closed.into());
             }
             std::thread::sleep(std::time::Duration::from_micros(250));
-            state = cpu.call::<_, i32>("__web_pump", ())?;
+            state = cpu.call("__web_pump", &[])?;
         }
         ensure!(state == 0, "game startup failed");
     }
-    let cpu = cpu.data();
-    cpu.running[cpu.rank].store(true, Release);
+    cpu.shared().running[cpu.rank].store(true, Release);
     Ok(())
 }
 
 // No animation time or input ticks elapse during the final completion turns.
-fn shutdown(cpu: &mut Instance<Cpu>, module: &Module) -> Result<()> {
-    if module.export_type("__web_pending").is_none() {
+fn shutdown(cpu: &mut Instance) -> Result<()> {
+    if !cpu.has("__web_pending") {
         return Ok(());
     }
     let until = Instant::now() + std::time::Duration::from_millis(ipc::QUIT_GRACE_MS - 300);
-    while cpu.call::<_, i32>("__web_pending", ())? != 0 {
+    while cpu.call("__web_pending", &[])? != 0 {
         if Instant::now() >= until {
             break;
         }
-        cpu.call::<_, i32>("__web_pump", ())?;
+        cpu.call("__web_pump", &[])?;
         std::thread::sleep(std::time::Duration::from_micros(250));
     }
     Ok(())
@@ -226,7 +185,7 @@ impl Shared {
     fn fail(&self, reason: String) {
         self.fault.lock().unwrap().get_or_insert(reason);
         self.finish();
-        if let Some(t) = &self.team { t.cancel.cancel() }
+        self.cancel.cancel();
     }
 
     // Report the actual guest code separately from the worker's exit code
@@ -259,12 +218,11 @@ impl Shared {
             .spawn(move || {
                 #[cfg(target_os = "linux")]
                 if worklet == u64::MAX { (shared.restore_affinity)(); }
-                let (module, linker) = shared.program.get().unwrap();
-                let shared = &shared;
-                let _ended = Ended(shared);
-                let result = linker
-                    .instantiate_with_memory(module, Cpu { helper: true, worklet, ..Cpu::new(shared, rank) }, None, None, Some(&memory))
-                    .and_then(|mut i| i.call::<_, ()>("wasi_thread_start", (tid, arg as u32)));
+                let _ended = Ended(&shared);
+                let cpu=Cpu { helper:true, worklet, ..Cpu::new(&shared,rank) };
+                let ptr = if memory.wide() {Arg::I64(arg)} else {Arg::I32(arg as i32)};
+                let result = Instance::new(cpu).and_then(|mut i|
+                    i.call("wasi_thread_start",&[Arg::I32(tid),ptr]).map(|_|()));
                 if let Err(e) = result
                     && !e.is::<Closed>()
                 {
@@ -280,7 +238,7 @@ impl Shared {
     }
 }
 
-struct Ram(Arc<zap::Budget>);
+struct Ram(Arc<Budget>);
 impl zeus_video::Budget for Ram {
     fn take(&self, pages: u64) -> bool { self.0.take(pages) }
     fn give(&self, pages: u64) { self.0.give(pages) }
@@ -288,52 +246,6 @@ impl zeus_video::Budget for Ram {
 impl zeus_gpu::SharedBudget for Ram {
     fn take(&self, pages: u64) -> bool { self.0.take(pages) }
     fn give(&self, pages: u64) { self.0.give(pages) }
-}
-
-/// Whether cartridges are compiled with Zap's register checks: what
-/// `ZEUS_ZAP_CANARY` says, in a player built with the `canary` feature
-/// and in no other.
-fn canary(asked: Option<&std::ffi::OsStr>) -> bool {
-    cfg!(feature = "canary") && asked.is_some_and(|v| v == "1")
-}
-
-#[test]
-fn only_a_development_player_takes_the_canary() {
-    assert!(!canary(None));
-    assert_eq!(canary(Some("1".as_ref())), cfg!(feature = "canary"));
-    let asked = zap::Config { canary: true, ..Default::default() };
-    assert_eq!(zap::Engine::for_cartridge(asked).is_ok(), cfg!(feature = "canary"));
-}
-
-fn compiler(available: u64, input: u64) -> Result<(zap::Config, u64)> {
-    const MIB: u64 = 1 << 20;
-    // Leave room for the worker, driver and generated image. Bound both
-    // parallelism and the size of a batch on memory-constrained hosts.
-    let free = available.saturating_sub(input).saturating_sub(192 * MIB);
-    ensure!(free >= 16 * MIB, "not enough available memory to compile the cartridge ({} MiB available, {} MiB input)", available / MIB, input / MIB);
-    // A cartridge cannot select diagnostic or speculative-access options.
-    let mut cfg = zap::Config {
-        target: zap::Target::host(),
-        guard_pages: true,
-        unguarded: false,
-        debug: false,
-        rom: false,
-        ..Default::default()
-    };
-    // (Only a player built for development with the `canary` feature.)
-    cfg.canary = canary(std::env::var_os("ZEUS_ZAP_CANARY").as_deref());
-    cfg.working_bytes = cfg.working_bytes.min((free / 2).max(16 * MIB) as usize);
-    cfg.threads = cfg.threads.min(cfg.working_bytes / (16 << 20)).max(1);
-    Ok((cfg, free))
-}
-
-#[test]
-fn compiler_scales_to_available_memory() {
-    assert!(compiler(210 << 20, 8 << 20).is_err());
-    let (small, room) = compiler(224 << 20, 8 << 20).unwrap();
-    assert_eq!(room, 24 << 20);
-    assert_eq!((small.threads, small.working_bytes), (1, 16 << 20));
-    assert_eq!(compiler(1 << 30, 0).unwrap().0.working_bytes, 192 << 20);
 }
 
 /// Compile the cartridge, build everything it declared, and play it until
@@ -366,7 +278,7 @@ pub unsafe fn play(
             let _ = ipc::write(&mut tx, &ipc::Request::Progress { stage: stage as u8, permille });
         }
     };
-    // Everything that compiles does so here, before the first frame.
+    // Set up the engine, reserve rank memory and compile any Wasm entry.
     let program = game.file(&game.manifest.entry)?;
     let mut stage = Instant::now();
     let mut lap = || {
@@ -374,26 +286,14 @@ pub unsafe fn play(
         stage = Instant::now();
         us
     };
-    let (mut config, room) = compiler(launch.available_bytes.min(launch.memory_bytes), program.len() as u64)?;
-    let pins = if game.manifest.turbo {
-        config.sparse = true;
-        config.interruptible = true;
-        cores::game(launch.ranks as usize)?
-    } else { Vec::new() };
-    let engine = zap::Engine::for_cartridge(config)?;
-    let mut fits = true;
-    let compiled = engine.compile_with_progress(&program, |s| {
-        progress(ipc::stage::COMPILE, s.functions as f64 / s.total_functions.max(1) as f64);
-        fits = s.code_bytes <= room;
-        fits
-    });
-    ensure!(fits, "not enough available memory for compiled code");
-    let module = compiled?;
-    drop(engine);
+    ensure!(launch.available_bytes.min(launch.memory_bytes) >= (192<<20) + program.len() as u64*2,
+        "not enough available memory to prepare the cartridge");
+    let pins = if game.manifest.turbo {cores::game(launch.ranks as usize)?} else {Vec::new()};
+    let budget = Budget::new(launch.memory_bytes/65536);
+    let module = Module::compile(&game,&program,pins.len().max(1),budget.clone())?;
     drop(program);
     progress(ipc::stage::COMPILE, 1.);
     let compile_us = lap();
-    let budget = zap::Budget::new(launch.memory_bytes / 65536);
     let video = zeus_video::Engine::new(Ram(budget.clone()));
     #[cfg(target_os = "linux")]
     let video = {
@@ -444,20 +344,11 @@ pub unsafe fn play(
         // images before answering the request on this serialized broker pipe.
         unsafe { gpu.share_screen(uuid, allocate) };
     }
-    let mut linker = link(&module)?;
     let team = if game.manifest.turbo {
-        let bus = turbo::Bus::within(pins.len(), game.memory.initial, budget.clone())
-            .map_err(anyhow::Error::msg)?;
-        let team = ranks::Team::new(bus);
-        linker.cancellation(team.cancel.clone());
-        Some(team)
+        let bus=turbo::Bus::with_memories(module.memories()).map_err(anyhow::Error::msg)?;
+        Some(ranks::Team::new(bus))
     } else { None };
-    if team.is_none() && game.memory.imported {
-        let ty = module.memory_type().context("missing memory import")?;
-        linker.memory(SharedMemory::within_budget(ty, launch.memory_bytes, Some(budget.clone()))?);
-    } else if team.is_none() {
-        linker.limit_defined_memory(launch.memory_bytes, budget.clone());
-    }
+    let early = team.is_none() && module.early;
     let max_width = gpu.max_picture_width();
     let input = input::Feed::new(pins.len().max(1));
     input.state.lock().unwrap().width = launch.width.min(max_width);
@@ -479,7 +370,8 @@ pub unsafe fn play(
         running: (0..pins.len().max(1)).map(|_| Default::default()).collect(),
         fetched: Default::default(),
         loading: Default::default(),
-        jobs: jobs::Jobs::new(budget)?,
+        jobs: jobs::Jobs::new(budget.clone())?,
+        budget, cancel:Default::default(),
         stream_id: std::sync::atomic::AtomicU32::new(1),
         compression: gpu.compression(),
         streams: Default::default(),
@@ -494,8 +386,7 @@ pub unsafe fn play(
         threads: Default::default(),
         live: Default::default(),
     });
-    let _ = shared.program.set((module.clone(), linker));
-    let linker = &shared.program.get().unwrap().1;
+    let _ = shared.program.set(module);
     input::Feed::start(&shared, devices.0, devices.1)?;
 
     let ended = |r: Result<()>| match r {
@@ -504,7 +395,6 @@ pub unsafe fn play(
     };
     // A regular cart can wait for input in main or a constructor. Start
     // its clock first. Old cartridges retain the original startup timing.
-    let early = shared.team.is_none() && module.imports().any(|(ns, name, _)| (ns, name) == ("web", "input_tick"));
     let ranks = pins.len().max(1);
     let mut ready = || -> Result<()> {
         let startup = ipc::Startup {
@@ -517,12 +407,12 @@ pub unsafe fn play(
         ranks::Team::launch(&shared, pins)?;
         None
     } else {
-        let mut cpu = linker.instantiate(&module, Cpu::new(&shared, 0))?;
+        let mut cpu = Instance::new(Cpu::new(&shared,0))?;
         // Before its constructors run: the console sends no input until then.
         if early { ready()? }
-        ended(startup(&mut cpu, &module))?;
-        ended(run(&mut cpu, &module, "main"))?;
-        if module.export_type("__web_frame").is_none() { shared.finish() }
+        ended(startup(&mut cpu))?;
+        ended(run(&mut cpu, "main"))?;
+        if !cpu.has("__web_frame") { shared.finish() }
         Some(cpu)
     };
     if let Some(fault) = shared.fault.lock().unwrap().take() {
@@ -548,24 +438,24 @@ pub unsafe fn play(
         }
         if frame.pump {
             if let Some(cpu) = cpu.as_mut()
-                && module.export_type("__web_pump").is_some()
+                && cpu.has("__web_pump")
                 && !shared.done.load(Acquire)
             {
-                ended(cpu.call::<_, i32>("__web_pump", ()).map(|_| ()))?;
+                ended(cpu.call("__web_pump", &[]).map(|_| ()))?;
             }
             std::thread::yield_now();
         } else if let Some(team) = &shared.team {
             team.dispatch(&shared, elapsed, frame.quit);
         } else if let Some(cpu) = cpu.as_mut()
-            && module.export_type("__web_frame").is_some()
+            && cpu.has("__web_frame")
             && (frame.quit || !shared.done.load(Acquire))
         {
-            let result = ended(cpu.call::<_, ()>("__web_frame", elapsed));
+            let result = ended(cpu.call("__web_frame",&[Arg::F64(elapsed)]).map(|_|()));
             if frame.quit { result.context("closing the game")? } else { result? }
         }
         if frame.quit {
             if let Some(cpu) = cpu.as_mut() {
-                ended(shutdown(cpu, &module))?;
+                ended(shutdown(cpu))?;
             }
             while shared.jobs.writing() {
                 std::thread::sleep(std::time::Duration::from_millis(1));
@@ -644,12 +534,6 @@ pub unsafe fn play(
 
 #[cfg(test)]
 #[test]
-fn the_packer_takes_the_features_the_compiler_does() {
-    assert_eq!(zeus_cart::features(), zap::features());
-}
-
-#[cfg(test)]
-#[test]
 fn the_packer_knows_every_import_and_no_other() {
     // The table itself is a `match`: its arms are read from the source.
     let arms: Vec<(&str, &str)> = include_str!("web.rs")
@@ -669,7 +553,6 @@ fn the_packer_knows_every_import_and_no_other() {
 
 #[test]
 fn linker_checks_the_abi_independently_of_packaging() -> Result<()> {
-    let engine = zap::Engine::for_cartridge(Default::default())?;
     for (ns, name, ty) in [
         ("web", "log", "(param i64 i32)"),
         ("wasi_snapshot_preview1", "fd_unknown", "(result i32)"),
@@ -677,7 +560,7 @@ fn linker_checks_the_abi_independently_of_packaging() -> Result<()> {
         ("other", "now", "(result f64)"),
     ] {
         let wasm = wat::parse_str(format!(r#"(module (import "{ns}" "{name}" (func {ty})))"#))?;
-        assert!(link(&engine.compile(&wasm)?).is_err());
+        assert!(engine::bindings(&wasm,false).is_err());
     }
     Ok(())
 }

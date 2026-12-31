@@ -1,0 +1,5 @@
+{
+    "version": 3, "id":"org.zeus.jsworkers", "title":"Worker and AudioWorklet", "age":0,
+    "kind":"js", "entry":"main.js", "modules":["shared.js"],
+    "workers":["worker.js"], "audioWorklets":["level.js"]
+}

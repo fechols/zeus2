@@ -306,23 +306,31 @@ impl<'a> Ui<'a> {
     }
     /// The console's mark, `size` high with its top at `y`, in the middle.
     pub fn logo(&mut self, y: f32, size: f32, alpha: u8) {
-        self.mark((self.w - size) / 2., y, size, alpha)
+        let x = (self.w - size) / 2.;
+        self.mark(x, y, size, alpha);
+        let badge = size * 0.40;
+        self.draw_mark("v8", include_bytes!("../../assets/v8-logo.png"),
+            (self.w - badge) / 2., y + size * 1.10, badge, alpha);
     }
     pub fn mark(&mut self, x: f32, y: f32, size: f32, alpha: u8) {
+        self.draw_mark("logo", LOGO, x, y, size, alpha);
+    }
+    fn draw_mark(&mut self, key: &str, png: &[u8], x: f32, y: f32, size: f32, alpha: u8) {
         let alpha = (self.opacity * f32::from(alpha)) as u8;
         if alpha == 0 { return }
-        if !self.images.contains_key("logo") {
+        if !self.images.contains_key(key) {
             let creator: &'a TextureCreator<WindowContext> = self.creator;
-            let Some((width, height, rgba)) = crate::read_png(std::io::Cursor::new(LOGO)) else { return };
+            let Some((width, height, rgba)) = crate::read_png(std::io::Cursor::new(png)) else { return };
             let Ok(mut t) = creator.create_texture_static(PixelFormat::RGBA32, width, height) else { return };
             if t.update(None, &rgba, width as usize * 4).is_err() { return }
             t.set_blend_mode(BlendMode::Blend);
-            self.images.insert("logo".into(), t);
+            self.images.insert(key.into(), t);
         }
         let to = self.fit_box((1, 1), x, y, size, size).0;
-        let t = self.images.get_mut("logo").unwrap();
+        let t = self.images.get_mut(key).unwrap();
         t.set_alpha_mod(alpha);
-        self.mark_drawn |= self.canvas.copy(t, None, to).is_ok();
+        let drawn = self.canvas.copy(t, None, to).is_ok();
+        self.mark_drawn |= key == "logo" && drawn;
     }
     /// Only meaningful after this frame has been presented successfully.
     pub fn mark_visible(&self) -> bool {

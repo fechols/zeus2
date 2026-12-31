@@ -2,7 +2,7 @@
 //! a structure of the header from the caller's memory, or writes one there.
 //! A call's arguments are 64-bit words.
 
-use zeus_gpu_abi::abi32::{self as abi, ChainedStruct, Ptr, STRLEN, StringView, enums};
+use super::layout::{self as abi, ChainedStruct, Ptr, STRLEN, StringView, enums};
 use crate::*;
 
 /// A structure's strings and chains, read from the caller's memory.

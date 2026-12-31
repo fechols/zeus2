@@ -54,11 +54,6 @@ pub fn spawn(exe: &Path, handles: &[usize], inspect: bool) -> io::Result<Process
             cmd.env(key, value);
         }
     }
-    // (A development player passes on the request for Zap's register checks.)
-    #[cfg(feature = "canary")]
-    if let Some(value) = std::env::var_os("ZEUS_ZAP_CANARY") {
-        cmd.env("ZEUS_ZAP_CANARY", value);
-    }
     cmd.env("XDG_RUNTIME_DIR", "/tmp")
         .env("HOME", "/nonexistent")
         .env("MESA_SHADER_CACHE_DISABLE", "true")

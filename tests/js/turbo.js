@@ -1,0 +1,23 @@
+const m=Zeus.mpi,{rank,size}=m;
+function check(ok,msg){if(!ok)throw Error(msg);}
+const peer=1-rank;
+check(size===2,"pair");
+const stale=m.irecv(peer,17,4);
+check(stale&&m.test(stale)===null&&m.cancel(stale),"cancel");
+const received=m.irecv(peer,12,8192);
+const held=await Zeus.fetchBuffer("main.js");
+check(held.byteLength>100,"native buffer");
+held.release();
+const source=new Uint8Array(8192).fill(rank+4);
+const transfer=m.isend(peer,12,source);
+source.fill(0);
+const [data,status]=await m.waitAll([received,transfer]);
+check(data.length===8192&&data.every(x=>x===peer+4)&&status,"waitAll");
+const parts=await m.scatter(0,20,new Uint8Array([1,2,3,4]));
+const gathered=await m.gather(1,21,parts);
+if(rank===1)check(gathered.join()==="1,2,3,4","gather");
+const both=await m.broadcast(1,22,gathered);
+check(both.join()==="1,2,3,4","broadcast");
+await m.barrier();
+console.log("JS turbo OK",rank);
+m.finalize();

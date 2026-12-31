@@ -34,7 +34,11 @@ def indexed():
                  "sdk/examples/fxaa/game/pipelines.bin", "tools/rust-sdk.py", "runtime/src/jobs.rs",
                  "src/shell/capture.rs", "gpu/src/pipelines.rs", "sdk/lib/promise.c",
                  "sdk/include/webpromise.h", "sdk/include/zeus.hpp", "sdk/rust/Cargo.toml",
-                 "sdk/rust/sys/bindings.rs", "sdk/rust/sys/turbo.c"):
+                 "sdk/rust/sys/bindings.rs", "sdk/rust/sys/turbo.c", "sdk/rust/sys/bindings64.rs",
+                 "tools/build-v8.py", "assets/v8-logo.png", "runtime/src/engine.rs",
+                 "runtime/src/engine/js/gpu.json", "runtime/src/engine/js/pixi.js",
+                 "runtime/src/engine/js/av1.js", "runtime/src/engine/js/services.js",
+                 "runtime/src/engine/js/sprite.js", "sdk/js/zeus.d.ts", "sdk/js/api.json"):
         if path not in entries:
             raise SystemExit(f"Missing source {path}. Check submodules and stage new files.")
     return entries

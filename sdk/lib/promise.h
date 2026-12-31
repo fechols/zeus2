@@ -36,5 +36,5 @@ WebPromise __web_ticket(uint32_t id);
 WebPromise __web_rejected(WebError);
 extern _Thread_local WebPromise __web_first;
 __attribute__((import_module("web.v2"), import_name("prepare")))
-uint64_t __web_prepare_call(uint32_t op, const uint64_t *args, size_t count);
+uint64_t __web_prepare_call(uint32_t op, const uint64_t *args, uint32_t count);
 WebPromise __web_prepare(uint32_t op, const uint64_t *args, size_t count, WebDrop drop);

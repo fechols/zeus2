@@ -17,7 +17,6 @@ pub(super) struct Team {
     frames: Mutex<Frames>,
     changed: Condvar,
     pub stopping: AtomicBool,
-    pub cancel: zap::Cancellation,
 }
 
 impl Team {
@@ -35,7 +34,6 @@ impl Team {
             }),
             changed: Condvar::new(),
             stopping: AtomicBool::new(false),
-            cancel: Default::default(),
         }
     }
     pub fn presenter(&self, id: usize) -> i32 {
@@ -90,19 +88,17 @@ impl Team {
     }
 
     fn run(&self, sh: &Arc<Shared>, rank: usize) -> Result<()> {
-        let (module, linker) = sh.program.get().unwrap();
-        let mut cpu =
-            linker.instantiate_with_memory(module, Cpu::new(sh, rank), None, None, Some(&self.bus.memories[rank]))?;
-        startup(&mut cpu, module)?;
+        let mut cpu=Instance::new(Cpu::new(sh,rank))?;
+        startup(&mut cpu)?;
         self.frames.lock().unwrap().started[rank] = true;
         self.changed.notify_all();
-        if let Err(e) = run(&mut cpu, module, "main")
+        if let Err(e) = run(&mut cpu, "main")
             && !e.is::<Closed>()
         {
             return Err(e);
         }
-        if module.export_type("__web_frame").is_none()
-            || module.export_type("__web_active").is_some() && cpu.call::<_, i32>("__web_active", ())? == 0
+        if !cpu.has("__web_frame")
+            || cpu.has("__web_active") && cpu.call("__web_active",&[])? == 0
         {
             return Ok(());
         }
@@ -114,7 +110,7 @@ impl Team {
                 (f.number, f.time, self.stopping.load(Acquire))
             };
             if quit || !sh.done.load(Acquire) {
-                let r = cpu.call::<_, ()>("__web_frame", time);
+                let r = cpu.call("__web_frame",&[Arg::F64(time)]);
                 if let Err(e) = r
                     && !e.is::<Closed>()
                 {
@@ -122,8 +118,9 @@ impl Team {
                 }
             }
             if quit {
-                return shutdown(&mut cpu, module);
+                return shutdown(&mut cpu);
             }
+            if sh.game.manifest.kind==zeus_cart::Kind::Js && cpu.call("__web_active",&[])?==0 {return Ok(())}
             seen = number;
             self.frames.lock().unwrap().completed[rank] = seen;
             self.changed.notify_all();
@@ -152,7 +149,7 @@ impl Team {
                 })
                 .unwrap();
             if result.timed_out() {
-                self.cancel.cancel();
+                shared.cancel.cancel();
                 shared
                     .fault
                     .lock()

@@ -1,5 +1,48 @@
 # Zeus 2 release review
 
+## V8 migration and shipped wasm32 cartridges
+
+Keep backward compatibility as a release requirement. Run the packed candidate on each target with the original [Chopper 2 v0.2.2 cartridge](https://github.com/fechols/chopper2/releases/tag/v0.2.2) and the [Zeus 2 v0.2.1 player](https://github.com/fechols/zeus2/releases/tag/v0.2.1). Use an idle machine with hardware Vulkan and run one player at a time on the 2 GB Pi.
+
+```sh
+python3 tools/check-chopper2.py path/to/candidate/zeus2 path/to/v0.2.1/zeus2 path/to/Chopper2-v0.2.2.zcart
+```
+
+The check pins the published cartridge SHA-256 and checks the digest reported by each player. It exercises Turbo, moving pictures, terrain, audio, simulation, flight modes and input. The previous release saves preferences and the candidate reloads them in an isolated, ordinary player profile. The cartridge and both players stay outside the source tree.
+
+December 31, 2026. The check passed on Windows x64 (RTX 5080, BC7, 15 ranks) and Raspberry Pi 5 (2 GB, V3D, ASTC 4×4, four ranks). The Windows player also passed the game's smoke and rank tests at 1, 2, 3, 4, 8 and 15 ranks. Fullscreen flight ran at 1920×1080 on the Pi. At 12.9 minutes a live sample reported 59.74 FPS, 119.48 Hz controls, 27 input gaps and 32 missed PCM frames. Investigate these losses during sustained play before sign-off. Under WSL with llvmpipe, both players finished 45 fixed steps and both timed out during real-time flight. Real-time verification on a hardware-accelerated Linux x64 desktop remains open.
+
+## JavaScript parity
+
+**Release blocked pending hardware verification.** Shipping requires equivalent game-facing behavior across the SDK languages, existing cartridge compatibility, real-time smoke tests on all three targets and publication of paired measurements. Resolve behavior differences and crashes before signing off. Review timings, input misses and sound dropouts per workload. There is no fixed percentage target for JavaScript speed.
+
+The [current results](MEASUREMENTS.md#javascript-and-wasm-on-v8) include Windows and Pi 5 runs with hardware Vulkan and normal presentation, plus WSL software Vulkan. The Windows and Pi players passed the original Chopper 2 check. Six archived wasm32 examples also matched their saved Windows results. Windows and the Pi 5 completed the automated release suite with matching SHA-256 hashes for all 28 test cartridges. The WSL software Vulkan run used the same files. Mesa logged a file-open error with an empty path during the Pi Flight comparisons. All four renders succeeded and matched their expected pair. The Pi took about 90 seconds to stop the earlier demo via the remote app manager before testing. Native Linux x64 hardware and manual device checks remain open.
+
+### Prepare one set of cartridges
+
+Use a checkout with the SDK toolchain, Python 3.10 or newer, FFmpeg, `zeus2` and `zeus-cart`. Set `ZEUS_BIN` to the directory with both tools. The following commands use the checks build and hardware Vulkan.
+
+~~~sh
+export ZEUS_BIN=target/checks
+python3 tools/js-api.py --check
+sh tools/check-examples.sh
+python3 sdk/js/examples.py --out target/games
+python3 tools/check-js.py --export target/parity-tests
+python3 tools/check-js-examples.py --games target/games
+~~~
+
+Review [the API inventory](sdk/js/api.json), the declarations and the exercises whenever a native API changes. The inventory checks symbol lists and module exports. Confirm equivalent behavior with executable tests and the physical controls. Review keyboard labels and text input, controller motion and feedback, window changes, speaker output and spatial audio on supported devices.
+
+### Run on each target
+
+Copy the same two cartridge directories and `tools/check-js-release.py`, `tools/check-js-target.py` and `tools/check-chopper2.py` to native Windows x64, native Linux x64 and a Pi 5. Use a normal desktop session with the display and audio enabled, a packed player and the matching previous release. Run the command with local paths on each system.
+
+~~~sh
+python3 tools/check-js-release.py evidence --collect --player path/to/zeus2 --previous path/to/v0.2.1/zeus2 --chopper path/to/Chopper2-v0.2.2.zcart --tests target/parity-tests --games target/games
+~~~
+
+Collection runs the API checks, nine C or C++ and JavaScript pairs, fixed-step Flight comparisons, four real-time pairs and the compatibility check above. Gather `windows.json`, `linux.json` and `pi.json` in one directory. Run `python3 tools/check-js-release.py evidence`, review all discrepancies and publish the hardware measurements alongside the release. Retain the reports with the corresponding player builds.
+
 ## 0.2.1 release
 
 December 29, 2026. Prepared for the `v0.2.1` tag: one fix, for the fullscreen picture after the display changes on a Wayland desktop. The checks below ran on builds of `0407ee0`: Windows natively, Linux x64 and the Pi 5 cross-build from a clean clone under WSL (Ubuntu 22.04). The release commit after it changes documentation and one help text only.

@@ -331,11 +331,6 @@ pub fn spawn(exe: &Path, handles: &[usize], inspect: bool) -> io::Result<Process
                 env.extend(wide(format!("{key}={}", val.to_string_lossy())));
             }
         }
-        // (A development player passes on the request for Zap's register checks.)
-        #[cfg(feature = "canary")]
-        if let Some(val) = std::env::var_os("ZEUS_ZAP_CANARY") {
-            env.extend(wide(format!("ZEUS_ZAP_CANARY={}", val.to_string_lossy())));
-        }
         env.extend(wide("SDL_VIDEODRIVER=dummy"));
         env.extend(wide("SDL_AUDIODRIVER=dummy"));
         env.push(0);

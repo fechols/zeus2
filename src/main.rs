@@ -1,6 +1,5 @@
-//! Zeus 2: a game console that runs only compiled code. A cartridge is
-//! WASM32 and SPIR-V 1.6; it sees WebGPU, Web Audio and the web's
-//! input and file interfaces, and nothing of this machine.
+//! Zeus 2 runs wasm32, wasm64 and JavaScript in an isolated V8 worker.
+//! A cartridge uses the console devices and predeclared SPIR-V shaders.
 mod cpu;
 mod display;
 mod input;

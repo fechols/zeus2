@@ -31,7 +31,7 @@ fn worker(name: &str) -> Result<Sender<Job>> {
 
 struct Blob {
     data: Vec<u8>,
-    budget: Arc<zap::Budget>,
+    budget: Arc<crate::Budget>,
 }
 impl AsRef<[u8]> for Blob {
     fn as_ref(&self) -> &[u8] {
@@ -72,7 +72,7 @@ impl Table {
         self.next = self.next.checked_add(1)?;
         Some(self.next)
     }
-    fn insert(&mut self, owner: usize, data: Vec<u8>, budget: &Arc<zap::Budget>) -> Option<u32> {
+    fn insert(&mut self, owner: usize, data: Vec<u8>, budget: &Arc<crate::Budget>) -> Option<u32> {
         if self.buffers.len() >= 4096 {
             return None;
         }
@@ -108,7 +108,7 @@ pub(super) enum Worker {
 
 pub(super) struct Jobs {
     table: Mutex<Table>,
-    budget: Arc<zap::Budget>,
+    budget: Arc<crate::Budget>,
     storage: Sender<Job>,
     handoff: Mutex<()>,
     assets: Sender<Job>,
@@ -123,7 +123,7 @@ pub(super) struct Jobs {
     pub save_failed: AtomicBool,
 }
 impl Jobs {
-    pub fn new(budget: Arc<zap::Budget>) -> Result<Self> {
+    pub fn new(budget: Arc<crate::Budget>) -> Result<Self> {
         Ok(Self {
             budget,
             table: Mutex::default(),
@@ -168,7 +168,7 @@ impl Jobs {
         let sh = shared.clone();
         self.storage
             .send(Box::new(move || {
-                let demo = sh.program.get().unwrap().0.imports().any(|(ns, name, _)| (ns, name) == ("zeus", "attract"));
+                let demo = sh.program.get().unwrap().demo;
                 let _ = tx.send((|| -> Result<()> {
                     let mut guard = sh.broker.lock().unwrap();
                     ipc::write(&mut guard.0, &ipc::Request::Choose { discard_demo: demo })?;
@@ -623,7 +623,7 @@ mod tests {
 
     #[test]
     fn pending_work_keeps_one_charge_and_cannot_cross_ranks() {
-        let budget = zap::Budget::new(1);
+        let budget = crate::Budget::new(1);
         let jobs = Jobs::new(budget.clone()).unwrap();
         let id = jobs.table.lock().unwrap().insert(7, vec![42; 1024], &budget).unwrap();
         assert!(jobs.buffer(8, id).is_none());
@@ -640,7 +640,7 @@ mod tests {
 
     #[test]
     fn device_commands_settle_once_and_leave_space_for_closing_saves() {
-        let jobs = Jobs::new(zap::Budget::new(1)).unwrap();
+        let jobs = Jobs::new(crate::Budget::new(1)).unwrap();
         let completed = jobs.device(0, true);
         let pending = jobs.device(1, true);
         jobs.acknowledge(completed, ipc::DeviceResult::Complete);

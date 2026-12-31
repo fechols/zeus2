@@ -30,7 +30,8 @@ if [ ! -x "$player" ]; then
     player=$(command -v zeus2) || { echo "Missing $bin/zeus2. Put the Zeus 2 player there or on PATH." >&2; exit 1; }
 fi
 [ -f "$project/game/manifest.json" ] || { echo "Missing $project/game/manifest.json" >&2; exit 1; }
-if [ -f "$project/Cargo.toml" ]; then exec "$bin/zeus-cart" dev "$project" -- "$@"; fi
+if grep -Eq '"kind"[[:space:]]*:[[:space:]]*"wasm64"' "$project/game/manifest.json"; then export ZEUS_TARGET=wasm64; fi
+if [ -f "$project/Cargo.toml" ] || grep -Eq '"kind"[[:space:]]*:[[:space:]]*"js"' "$project/game/manifest.json"; then exec "$bin/zeus-cart" dev "$project" -- "$@"; fi
 for main in "$project"/main.c "$project"/main.cpp "$project"/main.cc "$project"/main.cxx; do
     [ ! -f "$main" ] || break
 done

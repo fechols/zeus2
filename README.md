@@ -55,27 +55,29 @@ Zeus 2 is a **retro game console for Windows, Linux and Raspberry Pi 5**. Each g
 
 ## ⚙️ Under the hood
 
-- **Optional [Turbo cartridges](sdk/README.md#turbo-cartridges).** Split work across physical cores. Each rank has its own WASM32 memory and can use the console's devices. The cartridge shares one 80% host RAM ceiling across every rank.
-- **WASM32 only.** [Zap](zap/README.md) compiles game code to native machine instructions before play, with support for SIMD and multithreading.
+- **Optional [Turbo cartridges](sdk/README.md#turbo-cartridges).** Split work across physical cores. Each rank has its own V8 isolate and memory and can use the console's devices. The cartridge shares one 80% host RAM ceiling across every rank.
+- **V8 runs wasm32, native wasm64 and [JavaScript modules](sdk/js/README.md).** Existing Zeus 2 wasm32 cartridges keep their original ABI. C, C++ and Rust games can use SIMD and pthreads. JavaScript games can use Workers, shared memory, AudioWorklets and [Turbo](sdk/examples/js-turbo/game/main.js).
 - **WebGPU over Vulkan 1.3.** Cartridges use exactly **SPIR-V 1.6** for vertex, fragment and compute shaders.
 - **Web Audio, KTX2 textures and compression** are built into the player.
-- **[Vector graphics](sdk/README.md#vector-graphics) and [sprites](sdk/README.md#pixijs).** SVG artwork and textured sprites are drawn by the console on the GPU, with PixiJS's API for C++23 and Rust games.
+- **[Vector graphics](sdk/README.md#vector-graphics) and [sprites](sdk/README.md#pixijs).** SVG artwork and textured sprites are drawn by the console on the GPU, with a Pixi-style API for C++23, Rust and [JavaScript](sdk/js/README.md#drawing-and-built-in-modules) games.
 - **[Tiled AV1 video](sdk/README.md#av1-video)** with asynchronous WebCodecs callbacks, 8-bit SDR up to 4K and direct uploads to WebGPU textures.
 - **Sandboxed games.** Each game runs in its own restricted process. The console manages saves and file access.
 - **Fully offline.** Fetch reads files from the cartridge. Zeus 2 has no networking API and rejects WASI socket imports.
 - **Runtime text rendering.** Menus draw glyphs from installed fonts. A compact Noto Sans outline serves as the menu fallback and the shared font for games.
 
-## 📦 Incredibly compact
+## Player sizes
 
-| Platform | CPU target | Packed player |
-| --- | --- | ---: |
-| Windows | x86-64-v3 | **6.90 MB** |
-| Linux | x86-64-v3 | **6.52 MB** |
-| Raspberry Pi 5 | Cortex-A76, 64-bit Linux | **5.90 MB** |
+These are the self-contained V8 builds on December 31, 2026. Sizes use decimal MB. [Exact byte counts and build settings](MEASUREMENTS.md#v8-player-sizes) are recorded with the measurements.
+
+| Platform | CPU target | Unpacked player | Packed player |
+| --- | --- | ---: | ---: |
+| Windows | x86-64-v3 | 62.42 MB | **21.15 MB** |
+| Linux | x86-64-v3 | 66.31 MB | **21.35 MB** |
+| Raspberry Pi 5 | Cortex-A76, 64-bit Linux | 63.00 MB | **19.90 MB** |
 
 All three builds require a **Vulkan 1.3 driver** for games and include SDL3. Windowed games require synchronized Vulkan presentation (FIFO), including with `--copy`. A software renderer can still show the library and settings. Games need a hardware GPU: on a software Vulkan driver (Mesa's lavapipe, as under WSL) they start only with `--software-gpu` or `ZEUS_SOFTWARE_GPU=1`, because a game's shaders then run as code on the processor (see [Security](SECURITY.md)). The Windows and Linux players need a processor with AVX2, FMA and BMI2 (x86-64-v3: Intel Haswell or AMD Excavator and later); on an older one Zeus 2 says so and exits. The standalone Windows executable also includes the C runtime. Linux and Pi 5 use the system C and C++ runtimes (`libstdc++.so.6`).
 
-Sizes are in decimal MB for the executables in the [0.2.1 release](https://github.com/fechols/zeus2/releases/tag/v0.2.1): 6,898,176, 6,522,188 and 5,903,296 bytes. Each is the whole console, with nothing to install. The player unpacks itself in memory at launch. On the earlier Pi 5 build at `3e635b0`, this added about **59 ms per process**, once for the console and again for each game worker.
+The executable unpacks in memory at launch. V8 needs no separately installed runtime or snapshot file. The 0.2.1 downloads predate V8. Build the player from this checkout to run JavaScript and wasm64 cartridges.
 
 <p align="center">
   <strong>No cloud. No subscriptions. No networking. Just games.</strong><br>
@@ -176,11 +178,11 @@ The launcher hides languages that lack a supported font and falls back to Englis
 
 ## Making a game
 
-The [0.2.1 release](https://github.com/fechols/zeus2/releases/tag/v0.2.1) has the SDK as one download: the guide, headers, examples and Rust bindings, with the `zeus-cart` packer for all three platforms. Start with the [C, C++23 and Rust SDK guide](sdk/README.md#a-first-picture) or explore the [example cartridges](sdk/examples). Try [Flight](sdk/examples/flight) for independent controls and rendering, [Spin](sdk/examples/spin) for a first triangle, [Tone](sdk/examples/tone) for audio, [Orbit](sdk/examples/orbit) for 3D sound on headphones, [Ionwake](sdk/examples/vectors) for SVG vector graphics, [Sprites](sdk/examples/sprites) for PixiJS's API or [Stress](sdk/examples/stress) for a scene with 250 spinning cubes, shadows and multithreaded processing.
+For V8 games, build both tools from this checkout and use the [current SDK](sdk/README.md). The [0.2.1 release](https://github.com/fechols/zeus2/releases/tag/v0.2.1) has the SDK as one download: the guide, headers, examples and Rust bindings, with the `zeus-cart` packer for all three platforms. Start with the [C, C++23 and Rust SDK guide](sdk/README.md#a-first-picture) or explore the [example cartridges](sdk/examples). Try [Flight](sdk/examples/flight) for independent controls and rendering, [Spin](sdk/examples/spin) for a first triangle, [Tone](sdk/examples/tone) for audio, [Orbit](sdk/examples/orbit) for 3D sound on headphones, [Ionwake](sdk/examples/vectors) for SVG vector graphics, [Sprites](sdk/examples/sprites) for PixiJS's API or [Stress](sdk/examples/stress) for a scene with 250 spinning cubes, shadows and multithreaded processing.
 
-A version 3 `.zcart` contains one WASM32 program, its assets and any shaders. The packer writes checked Zstd frames for the directory and every file. Zeus checks the entire cartridge before running the game, including files only accessed through `fetchRange`. Every game shader must match a declared SPIR-V 1.6 file byte for byte. The packer and sandboxed worker use the Khronos validator. SDL and wgpu retain their private shaders. See the [migration instructions](sdk/README.md#updating-an-existing-game) for older projects.
+A version 3 `.zcart` contains one wasm32, wasm64 or JavaScript entry, its declared code, assets and shaders. The packer writes checked Zstd frames for the directory and every file. Zeus checks the entire cartridge before running the game, including files only accessed through `fetchRange`. Every game shader must match a declared SPIR-V 1.6 file byte for byte. The packer and sandboxed worker use the Khronos validator. SDL and wgpu retain their private shaders. See the [migration instructions](sdk/README.md#updating-an-existing-game) for older projects.
 
-Run `zeus-cart new --lang rust mygame`, `zeus-cart new --lang cpp mygame` or `zeus-cart new mygame` for an animated starter. For Rust, install the `wasm32-wasip1-threads` target and run `zeus-cart dev mygame`. The packaged SDK includes the event loop and bindings. Use [developer saves](sdk/README.md#while-you-work) to carry progress across builds and [fixed frame timestamps](sdk/README.md#testing-with-no-window) to compare test runs.
+Run `zeus-cart new --lang js mygame`, `zeus-cart new --lang rust mygame`, `zeus-cart new --lang cpp mygame` or `zeus-cart new mygame` for an animated starter. For Rust, install the `wasm32-wasip1-threads` target and run `zeus-cart dev mygame`. The packaged SDK includes the event loop and bindings. Use [developer saves](sdk/README.md#while-you-work) to carry progress across builds and [fixed frame timestamps](sdk/README.md#testing-with-no-window) to compare test runs.
 
 ## Building
 
@@ -210,11 +212,14 @@ On first use the build downloads the official archive for the **build host**, ve
 
 Native Pi builds automatically select Cortex-A76. For a Pi 5 cross-build on x64 Linux, prepare the sysroot described in [the cross-build script](tools/build-pi-cross.sh) and run `sh tools/build-pi-cross.sh --out target/dist/pi`.
 
-The pinned nightly rebuilds the Rust standard library with the target CPU and optimization flags. [The build script](tools/build.py) uses one codegen unit, fat LTO, symbol stripping and panic unwinding. It checks direct imports, the embedded outline and the active player dependency tree. It enforces a **30,000,000-byte limit** on the Windows player.
+The pinned nightly rebuilds the Rust standard library with the target CPU and optimization flags. [The build script](tools/build.py) uses one codegen unit, fat LTO, symbol stripping and panic unwinding. It checks direct imports, the embedded outline and the active player dependency tree. It enforces a **69,000,000-byte unpacked limit** on the Windows player.
+
+The player links V8 158.1.0 statically with pointer compression and the V8 sandbox. `tools/build.py` prepares the archive automatically. Before using Cargo directly, run `python tools/build-v8.py --ensure`. This verifies the archive and matching Rust bindings under `target/zeus-v8/158.1.0`. The tool can download the SHA-256 pinned binaries from the Zeus project or build them from source. Set `ZEUS_V8_URL` for an archive mirror. A first offline player build also needs these cached files. The standalone packer has no V8 dependency.
 
 Run the workspace tests with Cargo. To build and play all the examples, install the [SDK prerequisites](sdk/README.md#what-you-need) and run the example check in a POSIX shell such as Git Bash on Windows. The language tests also need the Rust game target.
 
 ```sh
+python tools/build-v8.py --ensure
 cargo test --locked --profile checks --workspace --features zeus-cart/tool
 python tools/check-upx.py
 sh tools/check-examples.sh
@@ -235,7 +240,9 @@ To test physical presentation, run `python tools/check-display.py target/release
 
 Run `python tools/check-async.py` to compare the seven optional GPU and Web Audio operations with their synchronous counterparts. This opens windows as well as running headless. Use `--display headless` for a headless-only run. See the [measurement notes](MEASUREMENTS.md#async-gpu-and-web-audio-preparation) for dependencies and results.
 
-[CI](.github/workflows/ci.yml) runs workspace tests and builds and packs all three game starters on Windows and Linux for every push. Linux additionally checks the generated Rust bindings, runs all three SDKs on software Vulkan and exercises audio decoding. It also packs the checks-profile player and isolation test, checks the player version, runs the sandboxed worker and checks the player and packer notices for missing licence texts.
+See the [JavaScript parity checks](RELEASE_REVIEW.md#javascript-parity) and [paired measurements](MEASUREMENTS.md#javascript-and-wasm-on-v8) for the V8 release requirements and current hardware coverage.
+
+[CI](.github/workflows/ci.yml) runs workspace tests and builds and packs the C, C++ and Rust starters on Windows and Linux for every push. Linux additionally checks the generated Rust bindings, runs the JavaScript, C, C++ and Rust checks on software Vulkan and exercises audio decoding. It also packs the checks-profile player and isolation test, checks the player version, runs the sandboxed worker and checks the player and packer notices for missing licence texts.
 
 The example checks exercise the actual worker, verify graphics and audio output, and use temporary profiles. The usability checks include updating a game, saving during shutdown and reopening the on-screen keyboard. The Python checks use system libzstd as an independent reader and writer. They use `libzstd.so.1` on Linux or Git for Windows' `mingw64/bin/libzstd.dll`. Set `ZEUS_LIBZSTD` to override the library path. For cross-builds, copy the generated cartridges and both `tools/check-player.py` and `tools/checked_zstd.py` to the target and run `python3 tools/check-player.py ./zeus2 path/to/carts`.
 

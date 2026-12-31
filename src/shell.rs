@@ -815,7 +815,7 @@ fn save_report(dir: &Path, text: &str) -> std::io::Result<()> {
 /// along the launch is, of 1 (`launch::Bar`). There are no words.
 fn splash(ui: &mut Ui, progress: f32) {
     emblem(ui, 255);
-    let (w, x, y) = (280., ui.w / 2. - 140., ui.h * 0.61);
+    let (w, x, y) = (280., ui.w / 2. - 140., ui.h * 0.75);
     // The whole of the way is seen with high contrast too, where a panel is black.
     let track = if ui.contrast { ui.dim() } else { ui.panel() };
     ui.round(x, y, w, 6., 3., track, 255);
@@ -1074,6 +1074,9 @@ pub fn run(cart: Option<PathBuf>, mut roots: Vec<PathBuf>, script: Option<String
     let mut mouse = None::<(f32, f32)>;
     let mut player = None::<Player>;
     let mut stopped = None::<Stopped>;
+    // The shelf scans and accepts input during the boot mark. A direct
+    // cartridge launch already shows the two marks on its loading screen.
+    let mut boot = cart.is_none().then(Instant::now);
     let mut opening = cart.as_ref().map(|path| Opening::new(path, None, false, ""));
     let mut watch = cart.as_ref().filter(|_| bench.watch).map(|path| Watch::new(path));
     let mut refresh = Instant::now();
@@ -1725,6 +1728,18 @@ pub fn run(cart: Option<PathBuf>, mut roots: Vec<PathBuf>, script: Option<String
                 roots: &roots, problems: &problems, gamepad_hints, prompts,
             };
             let action = if ui.opacity > 0. { menu.draw(&mut ui, &mut settings, &strings, shelf, keys) } else { None };
+            if let Some(start) = boot {
+                let elapsed = start.elapsed().as_secs_f32();
+                if elapsed >= 1.1 || activity || action.is_some() || !menu.browsing() {
+                    boot = None;
+                } else {
+                    let alpha = if c.reduce_motion { 255 } else {
+                        ((1.1 - elapsed).min(0.25) * 1020.) as u8
+                    };
+                    ui.shade(0., 0., ui.w, ui.h, if c.contrast { (0, 0, 0) } else { INK }, alpha);
+                    emblem(&mut ui, alpha);
+                }
+            }
             if available && !matches!(action, Some(Action::Launch(..))) {
                 let item = menu.preview().and_then(|i| library.get(i));
                 preview.select(item, &settings, sound.as_ref(), matches!(action, Some(Action::Watch)));

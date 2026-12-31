@@ -1,7 +1,15 @@
 //! The host holds native resources across asynchronous submissions. No guest
 //! pointer is dereferenced once the submitting call returns.
 use super::*;
-use abi::abi32 as desc;
+use abi::abi64 as desc;
+
+pub(super) fn destination(memory:&dyn Memory, at:u64) -> R<desc::TexelCopyTextureInfo> {
+    let g = Guest(memory);
+    if memory.wide() {return g.get(at);}
+    let t:abi::abi32::TexelCopyTextureInfo = g.get(at)?;
+    Ok(desc::TexelCopyTextureInfo { texture:t.texture.into(), mip_level:t.mip_level,
+        origin:desc::Origin3D {x:t.origin.x,y:t.origin.y,z:t.origin.z}, aspect:t.aspect })
+}
 use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
 
 type Work = Box<dyn FnOnce() + Send>;
@@ -58,7 +66,7 @@ impl Engine {
                 }))
             }
             [_, dst, layout, _, size] => {
-                let to: desc::TexelCopyTextureInfo = g.get(dst)?;
+                let to = destination(memory,dst)?;
                 let l: desc::TexelCopyBufferLayout = g.get(layout)?;
                 let s: desc::Extent3D = g.get(size)?;
                 // A display texture may already have been handed back to SDL
@@ -130,7 +138,14 @@ impl Engine {
         }
         let g = Guest(memory);
         self.surface(surface).map_err(|_| INVALID)?;
-        let c: desc::SurfaceConfiguration = g.get(at).map_err(|_| INVALID)?;
+        let c: desc::SurfaceConfiguration = if memory.wide() { g.get(at).map_err(|_|INVALID)? } else {
+            let src:abi::abi32::SurfaceConfiguration = g.get(at).map_err(|_|INVALID)?;
+            desc::SurfaceConfiguration {
+                next_in_chain:src.next_in_chain.into(), device:src.device.into(), format:src.format, usage:src.usage,
+                width:src.width, height:src.height, view_format_count:src.view_format_count.into(),
+                view_formats:src.view_formats.into(), alpha_mode:src.alpha_mode, present_mode:src.present_mode
+            }
+        };
         if !matches!(self.object(c.device), Ok(Object::Device(_))) {
             return Err(INVALID);
         }

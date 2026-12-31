@@ -1,5 +1,12 @@
 # Changes
 
+## Unreleased
+
+- V8 replaces Zap in the standalone player. Existing ZCART3 wasm32 cartridges still run. Native wasm64 cartridges use a 64-bit host ABI with threaded C, C++ and Rust SDKs.
+- JavaScript cartridges use ES modules, local assets and saves, WebGPU with declared SPIR-V, native drawings, audio and AV1. They can load approved Wasm helpers of either width, pass shared buffers to Workers and run audio processors in isolated worklets.
+- Turbo supports JavaScript, wasm32 and wasm64 with a private isolate per rank. The SDK includes a JS starter, Worker and Turbo examples, and setup scripts for the memory64 toolchain.
+- The boot and loading screens credit V8 below the Zeus logo. The player stays self-contained. See [player sizes](MEASUREMENTS.md#v8-player-sizes).
+
 ## 0.2.1
 
 December 29, 2026. One fix for fullscreen on a Wayland desktop, as on Raspberry Pi OS. Cartridges and the SDK are as in 0.2.0.

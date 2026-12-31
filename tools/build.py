@@ -17,7 +17,7 @@ TARGETS = {
     "linux": "x86_64-unknown-linux-gnu",
     "pi": "aarch64-unknown-linux-gnu",
 }
-LIMIT = 30_000_000
+LIMIT = 69_000_000
 NIGHTLY = "nightly-2026-11-09"
 
 
@@ -125,9 +125,6 @@ def main():
     args.add_argument("--cart", action="store_true", help="build zeus-cart separately")
     args.add_argument("--out", type=Path, help="stage the executable and notices, packing the player with UPX")
     args.add_argument("--no-upx", action="store_true", help="stage an unpacked player for comparison")
-    args.add_argument("--canary", action="store_true",
-                      help="a development player, never a release: ZEUS_ZAP_CANARY=1 compiles "
-                           "cartridges with Zap's register checks")
     options = args.parse_args()
     system, opt = options.platform, options.opt
     target = TARGETS[system]
@@ -143,11 +140,8 @@ def main():
     env["CARGO_TARGET_DIR"] = str(folder.resolve())
     name = "zeus-cart" if options.cart else "zeus2"
     flags = notices.features(name)
-    if options.canary:
-        if options.cart or not (options.out and options.no_upx):
-            sys.exit("--canary builds a player, with --out and --no-upx: it is not one to give out")
-        flags = [*flags, "--features", "canary"]
-        print("A development player with Zap's register checks: not for release")
+    if not options.cart:
+        subprocess.run([sys.executable, "tools/build-v8.py", "--ensure", "--target", target], check=True)
     subprocess.run(["cargo", "+" + NIGHTLY, "build", "--locked", "--release",
                     "--target", target, "-Zbuild-std=std,panic_unwind",
                     "-p", name, *flags], env=env, check=True)
@@ -181,9 +175,16 @@ def main():
         else:
             # The packer is of no use without what a game is compiled against.
             shutil.copytree(ROOT / "sdk", options.out / "sdk", dirs_exist_ok=True,
-                            ignore=shutil.ignore_patterns("target", ".zeus", "libzeus.a"))
-            subprocess.run([sys.executable, ROOT / "tools/rust-sdk.py", "--out",
-                            options.out / "sdk/rust/sys"], check=True)
+                            ignore=shutil.ignore_patterns("target", ".zeus", "libzeus.a", "libzeus64.a"))
+            tools = options.out / "tools"
+            tools.mkdir(exist_ok=True)
+            for script in ("rust-sdk.py", "wasm64-toolchain.sh", "setup-rust64.sh"):
+                shutil.copy2(ROOT / "tools" / script, tools)
+            sysroot = Path(os.getenv("ZEUS_SYSROOT", Path.home() / "opt/zeus2-wasm/sysroot64"))
+            for kind in ["wasm32"] + (["wasm64"] if sysroot.is_dir() else []):
+                subprocess.run([sys.executable, ROOT / "tools/rust-sdk.py", "--out",
+                                options.out / "sdk/rust/sys"], check=True,
+                               env=dict(os.environ, ZEUS_TARGET=kind))
         # What is compiled in, with the licences it is given out under.
         listed = options.out / ("THIRD-PARTY-zeus-cart.txt" if options.cart else "THIRD-PARTY.txt")
         count, bare = notices.write(name, target, listed, ("cargo", "+" + NIGHTLY), upx=upx)

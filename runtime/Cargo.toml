@@ -4,12 +4,11 @@ version = "0.2.1"
 edition = "2024"
 license = "MIT"
 
-[features]
-# For development: `ZEUS_ZAP_CANARY=1` compiles cartridges with Zap's register checks.
-canary = ["zap/canary"]
-
 [dependencies]
-zap = { path = "../zap" }
+v8 = { version = "=158.1.0", features = ["v8_enable_sandbox"] }
+wasmparser = "=0.263.0"
+wasm-encoder = { version = "=0.263.0", features = ["wasmparser"] }
+serde_json = "1"
 zeus-cart = { path = "../cart" }
 zeus-gpu = { path = "../gpu" }
 zeus-audio = { path = "../audio" }
@@ -25,7 +24,7 @@ flate2 = "1"
 miniz_oxide = "0.9"
 
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.61", features = ["Win32_System_SystemInformation", "Win32_System_Threading"] }
+windows-sys = { version = "0.61", features = ["Win32_System_Memory", "Win32_System_SystemInformation", "Win32_System_Threading"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 libc = "0.2"

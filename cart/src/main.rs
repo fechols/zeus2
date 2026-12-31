@@ -1,9 +1,9 @@
 use anyhow::{Context, Result, bail};
 use std::path::Path;
 
-const USAGE: &str = "usage: zeus-cart new [--lang c|cpp|rust] <dir>  start a game
-       zeus-cart build <dir>                   build a Rust cartridge program
-       zeus-cart dev <dir> [-- options]        run and reload a Rust project
+const USAGE: &str = "usage: zeus-cart new [--lang c|cpp|rust|js] <dir>  start a game
+       zeus-cart build <dir>                   build a Rust program or JS cartridge
+       zeus-cart dev <dir> [-- options]        run and reload a Rust or JavaScript project
        zeus-cart pack <dir> -o <game.zcart> [--level N] [--jobs N]
            Zstd level 1-22 (default 1), up to N workers (default all physical cores)
        zeus-cart vector <art.svg> -o <art.zvg> compile an SVG drawing for the vector device
@@ -12,7 +12,7 @@ const USAGE: &str = "usage: zeus-cart new [--lang c|cpp|rust] <dir>  start a gam
 const MAIN: &str = include_str!("starter.c");
 /// A folder to start a game in: its source, and what is packed.
 fn new(dir: &Path, lang: &str) -> Result<()> {
-    anyhow::ensure!(matches!(lang, "c" | "cpp" | "rust"), "{USAGE}");
+    anyhow::ensure!(matches!(lang, "c" | "cpp" | "rust" | "js"), "{USAGE}");
     let sdk = if lang == "rust" {
         // Beside the packer, or two folders up in the SDK download, where
         // each platform's packer has a folder of its own under bin/.
@@ -45,6 +45,14 @@ fn new(dir: &Path, lang: &str) -> Result<()> {
     anyhow::ensure!(!dir.exists(), "{} is there already", dir.display());
     std::fs::create_dir_all(dir.join("game"))?;
     std::fs::write(dir.join(".gitignore"), "/.zeus/\n/game/main.wasm\n")?;
+    if lang=="js" {
+        std::fs::write(dir.join("game/main.js"), include_str!("starter.js"))?;
+        let manifest=serde_json::json!({"version":3,"kind":"js","entry":"main.js","age":0,"id":format!("org.example.{id}"),"title":name});
+        std::fs::write(dir.join("game/manifest.json"),serde_json::to_string_pretty(&manifest)?)?;
+        std::fs::write(dir.join("zeus.d.ts"),include_str!("../../sdk/js/zeus.d.ts"))?;
+        println!("Run zeus-cart dev {}",dir.display());
+        return Ok(());
+    }
     let entry = match lang {
         "cpp" => "main.cpp",
         "rust" => "src/lib.rs",
@@ -73,6 +81,7 @@ zeus = {{ path = {sdk:?} }}
 "#
             ),
         )?;
+        std::fs::write(dir.join(".cargo/wasm64.sh"),include_str!("rust64.sh").replace("@SDK@", &sdk))?;
         std::fs::write(dir.join(".cargo/config.toml"), include_str!("game-config.toml"))?;
         std::fs::write(dir.join(".gitignore"), "/target/\n/.zeus/\n/game/main.wasm\n")?;
         std::fs::write(dir.join(entry), include_str!("starter.rs"))?;
@@ -90,6 +99,9 @@ zeus = {{ path = {sdk:?} }}
         "{{\n  \"version\": 3,\n  \"id\": \"org.example.{id}\",\n  \"title\": {},\n  \"age\": 0,\n  \"entry\": \"main.wasm\"\n}}\n",
         serde_json::to_string(name)?
     );
+    let manifest = if std::env::var("ZEUS_TARGET").as_deref()==Ok("wasm64"){
+        manifest.replace("\"version\": 3,", "\"version\": 3,\n  \"kind\": \"wasm64\",")
+    }else{manifest};
     std::fs::write(dir.join("game/manifest.json"), manifest)?;
     let d = dir.display();
     if lang == "rust" {
@@ -171,7 +183,22 @@ fn pack_defaults_and_overrides() -> Result<()> {
     Ok(())
 }
 
-fn build(dir: &Path) -> Result<()> {
+fn build(dir:&Path) -> Result<()> {
+    let manifest: zeus_cart::Manifest=serde_json::from_slice(&std::fs::read(dir.join("game/manifest.json"))?)?;
+    if manifest.kind==zeus_cart::Kind::Js {
+        std::fs::create_dir_all(dir.join(".zeus"))?;
+        zeus_cart::pack(&dir.join("game"),&dir.join(".zeus/game.zcart"))?;
+        return Ok(());
+    }
+    build_rust(dir, manifest.kind==zeus_cart::Kind::Wasm64)
+}
+
+fn build_rust(dir: &Path, wide:bool) -> Result<()> {
+    if wide {
+        let status=std::process::Command::new("bash").arg(".cargo/wasm64.sh").current_dir(dir).status()?;
+        anyhow::ensure!(status.success(),"Rust wasm64 build failed. Run tools/setup-rust64.sh in Linux or WSL");
+        return Ok(());
+    }
     let status = std::process::Command::new("cargo")
         .current_dir(dir)
         .args(["build", "--release", "--target-dir", "target"])
@@ -194,7 +221,8 @@ fn dev(dir: &Path, options: &[&str]) -> Result<()> {
     std::fs::create_dir_all(&out)?;
     let cart = out.join("game.zcart");
     let rebuild = || -> Result<()> {
-        build(&dir)?;
+        let manifest:zeus_cart::Manifest=serde_json::from_slice(&std::fs::read(dir.join("game/manifest.json"))?)?;
+        if manifest.kind!=zeus_cart::Kind::Js {build_rust(&dir,manifest.kind==zeus_cart::Kind::Wasm64)?;}
         zeus_cart::pack_with_manifest(&dir.join("game"), &cart)?;
         Ok(())
     };

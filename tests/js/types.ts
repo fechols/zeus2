@@ -1,0 +1,32 @@
+// Compile against the declarations copied by zeus-cart new --lang js.
+import { Application, Assets, Sprite, Graphics, Spritesheet, AnimatedSprite, RenderTexture } from "zeus:pixi";
+import { AV1Reader } from "zeus:av1";
+
+const app=new Application();
+await app.init({autoStart:false});
+const sheet=await Assets.load<Spritesheet>("sheet.json");
+const hero=app.stage.addChild(new AnimatedSprite(sheet.animations.hop));
+hero.anchor.set(.5);
+const badge=RenderTexture.create({width:80,height:80});
+app.renderer.render({container:new Graphics().circle(40,40,30).fill("#f08"),target:badge});
+app.stage.addChild(new Sprite(badge));
+app.ticker.add(({deltaTime})=>{hero.x+=deltaTime;});
+const asset=await Zeus.fetchBuffer("picture.ktx2");
+const copy=asset.retain();
+asset.release();
+await Zeus.saves.write("picture",copy);
+copy.release();
+const tick=await Zeus.createInputReader().wait();
+if(tick)console.log(tick.sequence);
+const reader=await AV1Reader.open("clip.webm");
+const decoder=(VideoDecoder as ZeusDecoderConstructor).createQueued();
+decoder.configure(reader.config);
+const chunk=await reader.read();
+if(chunk)decoder.decode(chunk);
+await decoder.flush();
+const frame=await decoder.nextFrameAsync();
+if(frame)await frame.copyToTexture(app.renderer.device.queue,{texture:badge.source.gpu});
+frame?.close();decoder.close();reader.close();
+const audio=await (AudioContext as ZeusAudioContextConstructor).createAsync();
+const impulse=await audio.createBufferAsync(1,1024,48000);
+await audio.createConvolver().setBufferAsync(impulse);

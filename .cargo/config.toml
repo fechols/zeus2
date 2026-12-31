@@ -12,6 +12,7 @@ rustflags = ["-C", "target-cpu=x86-64-v3"]
 rustflags = ["-C", "target-cpu=cortex-a76"]
 
 [env]
+RUSTY_V8_ARCHIVE = { value = "target/zeus-v8/158.1.0", relative = true }
 CFLAGS_x86_64_pc_windows_msvc = "/O1 /Os /arch:AVX2"
 CXXFLAGS_x86_64_pc_windows_msvc = "/O1 /Os /arch:AVX2"
 CFLAGS_x86_64_unknown_linux_gnu = "-Os -march=x86-64-v3"

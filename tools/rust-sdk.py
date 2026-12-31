@@ -13,8 +13,14 @@ HOST = {"Windows": "windows", "Darwin": "macos", "Linux": "linux"}[platform.syst
 ARCH = "arm64" if platform.machine().lower() in ("arm64", "aarch64") else "x86_64"
 WASI = Path(os.getenv("WASI_SDK", Path.home() / f"opt/wasi-sdk-35.0-{ARCH}-{HOST}"))
 CLANG = WASI / "bin/clang"
-FLAGS = ["--target=wasm32-wasip1-threads", "-pthread", "-msimd128", "-mbulk-memory",
+WIDE = os.environ.get("ZEUS_TARGET") == "wasm64"
+SYSROOT = Path(os.getenv("ZEUS_SYSROOT", Path.home() / "opt/zeus2-wasm/sysroot64")) if WIDE else WASI / "share/wasi-sysroot"
+FLAGS = ["--target=" + ("wasm64" if WIDE else "wasm32") + "-wasip1-threads", "-pthread", "-msimd128", "-mbulk-memory",
          "-I" + str(SDK / "include")]
+
+
+if WIDE:
+    FLAGS += ["--sysroot=" + str(SYSROOT), "-resource-dir=" + str(SYSROOT / "clang-resource-dir")]
 
 
 def generate(check):
@@ -30,10 +36,10 @@ def generate(check):
             "--blocklist-function", "turboRank|turboCount|turboSetFrameRank|zeus_turbo",
             "--allowlist-file", r".*sdk[/\\]include[/\\].*",
             "--rust-target", "1.85", "--rust-edition", "2024", "-o", out,
-            "--", *FLAGS, "-fvisibility=default", "-resource-dir=" + resources,
-            "--sysroot=" + str(WASI / "share/wasi-sysroot"),
+            "--", *FLAGS, "-fvisibility=default", "-resource-dir=" + (str(SYSROOT / "clang-resource-dir") if WIDE else resources),
+            "--sysroot=" + str(SYSROOT),
         ], check=True, env=env)
-        path = SYS / "bindings.rs"
+        path = SYS / ("bindings64.rs" if WIDE else "bindings.rs")
         if check:
             if out.read_text(encoding="utf-8") != path.read_text(encoding="utf-8"):
                 raise SystemExit("Regenerate with python tools/rust-sdk.py --generate")
@@ -51,7 +57,7 @@ def archive(out):
             subprocess.run([CLANG, *FLAGS, "-std=c17", "-Os", "-c", source, "-o", obj],
                            check=True)
             objects.append(obj)
-        library = Path(work) / "libzeus.a"
+        library = Path(work) / ("libzeus64.a" if WIDE else "libzeus.a")
         subprocess.run([WASI / "bin/llvm-ar", "rcsD", library, *objects], check=True)
         library.replace(out / library.name)
 
