@@ -148,6 +148,9 @@ struct Stats {
     underruns: u64,
     audio_driver: Option<&'static str>,
     audio_frames: u64,
+    audio_preroll_frames: u64,
+    first_game_audio_ms: Option<u128>,
+    first_audio_underrun_ms: Option<u128>,
     driver: Option<String>,
 }
 impl Stats {
@@ -213,6 +216,9 @@ impl Stats {
             "audio_driver": self.audio_driver, "audio_frames": self.audio_frames,
             "undeclared_pipelines": self.undeclared, "errors": self.errors, "audio_underruns": self.underruns,
         });
+        report["audio_preroll_frames"] = self.audio_preroll_frames.into();
+        report["first_game_audio_ms"] = serde_json::json!(self.first_game_audio_ms);
+        report["first_audio_underrun_ms"] = serde_json::json!(self.first_audio_underrun_ms);
         let (mut double, mut requested, mut actual) = (false, 0, 0);
         // SAFETY: on the renderer's thread, reading only the live swapchain's counts.
         if unsafe { Zeus_SDLGetSwapchain(ui.canvas.raw(), &mut double, &mut requested, &mut actual) } {
@@ -382,12 +388,21 @@ impl Player {
             if c.mono {
                 mix_mono(&mut frame.audio);
             }
-            let (empty, frames) = output.queue_game(&mut frame.audio)?;
             self.stats.audio_driver = Some(output.driver);
+            if preroll(self.sounded, &frame.audio) {
+                self.stats.audio_preroll_frames += (frame.audio.len() / 8) as u64;
+                continue;
+            }
+            let (empty, frames) = output.queue_game(&mut frame.audio)?;
             self.stats.audio_frames += frames as u64;
-            if empty {
-                self.stats.underruns += u64::from(self.sounded);
+            if !self.sounded {
+                let now = self.elapsed().as_millis();
+                self.stats.first_game_audio_ms.get_or_insert(now);
                 self.sounded = true;
+            } else if empty {
+                let now = self.elapsed().as_millis();
+                self.stats.first_audio_underrun_ms.get_or_insert(now);
+                self.stats.underruns += 1;
             }
         }
         Ok(())
@@ -663,6 +678,14 @@ impl Player {
         }
         (action, view.unwrap_or_default())
     }
+}
+
+// A live context can produce seconds of silence while a game loads. The
+// device already plays silence (or the boot chime) during that time. Prime
+// the game queue with the first complete batch containing a signal. Once
+// playing, even a wholly silent batch is part of the game's timeline.
+fn preroll(started: bool, audio: &[u8]) -> bool {
+    !started && audio.as_chunks::<4>().0.iter().all(|&s| f32::from_le_bytes(s) == 0.)
 }
 
 /// A game's sound is its own arithmetic: what is not a number is silence,
@@ -1969,6 +1992,17 @@ mod tests {
         let mut audio = [1., 0., 0., -1., 1., -1., 1., 1.].map(f32::to_le_bytes).concat();
         mix_mono(&mut audio);
         assert_eq!(audio, [0.5, 0.5, -0.5, -0.5, 0., 0., 1., 1.].map(f32::to_le_bytes).concat());
+    }
+    #[test]
+    fn game_queue_waits_only_for_leading_silence() {
+        let mut audio = [0f32, -0., f32::NAN, f32::INFINITY].map(f32::to_le_bytes).concat();
+        limit(&mut audio);
+        assert!(preroll(false, &audio));
+        assert!(!preroll(true, &audio));
+        // No amplitude threshold, and no trimming a partial first batch.
+        audio[12..].copy_from_slice(&f32::MIN_POSITIVE.to_le_bytes());
+        assert!(!preroll(false, &audio));
+        assert!(!preroll(true, &audio));
     }
     #[test]
     fn sound_is_finite_and_within_full_scale() {
