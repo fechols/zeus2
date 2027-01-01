@@ -1,5 +1,19 @@
 # Zeus 2 release measurements
 
+## Size-optimized player with Rapier
+
+December 31, 2026. These [integrated builds](https://github.com/fechols/zeus2/commit/17428d5ecc0c27d3d9f7f967d8265a101fcbaabc) include Rapier 0.36.1 for both 2D and 3D, Three.js r188 and sandboxed V8. The player, the separate packer and their bundled dependencies use `-Os` or Rust `opt-level=s`. The build checks the compiler flags and the linked V8 archive. All sizes are in bytes.
+
+| Platform | Linked player | UPX player | zeus-cart | Player Rust libraries | Native compile commands |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Windows x64 | 62,396,416 | 21,972,480 | 5,446,144 | 283 | 721 |
+| Linux x64 | 65,314,016 | 22,229,056 | 4,068,648 | 280 | 762 |
+| Raspberry Pi 5 | 64,830,304 | 20,864,476 | 3,881,584 | 279 | 771 |
+
+Compared with the [earlier Rapier build](#native-rapier-on-windows), the Windows player saved 6,156,800 bytes before packing and 1,313,792 bytes after packing. The [controlled comparison below](#optimizing-the-distribution-for-size) predates the addition of physics and isolates the effect of switching V8.
+
+Windows and Linux each passed 220 workspace tests. The C and C++ physics examples passed with both memory widths and one and two ranks on both desktops. Rust passed on wasm32 on both desktops and wasm64 in WSL. All three targets ran the same 15 cartridges, including the physics worklet tests and the Wasm and JavaScript variants of Spin and Stress. On the Pi, Twin Gravity rendered 240 frames, and the concurrent 2D and 3D test reached tick 240 in both worlds with 256 bodies each.
+
 ## Optimizing the distribution for size
 
 December 31, 2026. The two builds used the same Zeus 2 sources at [`82562ec`](https://github.com/fechols/zeus2/commit/82562ec1ca997fc883799df830216bb4881720bd), the same size-optimized Rust and native dependencies, and the same UPX 5.3.1 options. Only V8 changed. The comparison build used the project's previous `-O2` archives. The new build used [sandboxed V8 158.1.0 built with `-Os`](https://github.com/fechols/zeus2/releases/tag/v8-158.1.0-os-v1), including the snapshot generator, compiler, C++ bindings and Rust components. Both configurations have pointer compression and the V8 sandbox enabled. Runtime JIT code is outside these compiler settings.

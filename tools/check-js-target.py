@@ -52,6 +52,11 @@ def play(args, cart, name, smoke, marker=""):
         if name in ("tone", "orbit", "audio", "workers", "media"):
             if not window and not data.get("audio_peak", 0) > 0.001:
                 raise RuntimeError(f"{cart.name} silent")
+        elif name == "physics":
+            # This test exercises both simulation dimensions without drawing.
+            for dim in (2, 3):
+                if f"Physics sample {dim} -1.02083" not in data["log"]:
+                    raise RuntimeError(f"{name} missing {dim}D sample")
         elif name not in ("helpers", "services", "turbo", "reader"):
             if not data.get("presented") or (not window and not data.get("image_sha256")):
                 raise RuntimeError(f"{cart.name} no frames")

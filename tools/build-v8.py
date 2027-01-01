@@ -26,7 +26,8 @@ import tempfile
 import urllib.request
 
 from build_support import (CPU, LINUX, MACOS, PI, ROOT, V8_OUT, V8_RELEASE, V8_VERSION, WINDOWS,
-                           atomic_json, cache_root, check_native, check_rust, digest, install_files)
+                           atomic_json, cache_root, check_native, check_rust, digest, install_files,
+                           v8_environment)
 
 VERSION = V8_VERSION
 V8 = "297f7771e10071f09a77a53b3d1955957e4ceca5"
@@ -364,6 +365,7 @@ def main():
     parser.add_argument("--target", default=host, choices=[WINDOWS, LINUX, PI, MACOS])
     parser.add_argument("--ensure", action="store_true", help="reuse verified cached files when available, else the published ones")
     parser.add_argument("--package", type=Path, metavar="DIR", help="make the release's files in DIR from what is installed, and build nothing")
+    parser.add_argument("--cargo-env", type=Path, metavar="FILE", help="append V8 paths and hash for later Cargo steps")
     parser.add_argument("--cache-key", action="store_true", help="print the source and configuration hash")
     parser.add_argument("--jobs", type=int, default=min(os.cpu_count() or 1, 10))
     parser.add_argument("--work", type=Path, help="private directory for building from source")
@@ -375,17 +377,24 @@ def main():
     if args.package:
         package(args.out, args.package)
         return
-    if args.ensure:
-        if ensure(args.target, args.out):
-            return
-        print(f"No matching V8 for {args.target}. Building from source (can take over an hour).", flush=True)
-    if args.target != host and not (host == LINUX and args.target == PI):
-        parser.error("Build on the target OS or cross-compile from x64 Linux to the Pi")
+    if not args.ensure or not ensure(args.target, args.out):
+        if args.ensure:
+            print(f"No matching V8 for {args.target}. Building from source (can take over an hour).", flush=True)
+        if args.target != host and not (host == LINUX and args.target == PI):
+            parser.error("Build on the target OS or cross-compile from x64 Linux to the Pi")
+        build_source(args, host)
+    if args.cargo_env:
+        with args.cargo_env.open("a", encoding="utf-8", newline="\n") as file:
+            for key, value in v8_environment(args.target, args.out).items():
+                print(f"{key}={value}", file=file)
+
+
+def build_source(args, host):
     work = (args.work or Path.home() / f"zeus-v8-{recipe()[:12]}-{args.target.split('-')[0]}").resolve()
     work.mkdir(parents=True, exist_ok=True)
     prepare(work)
     env = os.environ.copy()
-    for name in ("RUSTY_V8_ARCHIVE", "RUSTY_V8_SRC_BINDING_PATH", "CARGO_TARGET_DIR",
+    for name in ("RUSTY_V8_ARCHIVE", "RUSTY_V8_ARCHIVE_SHA256", "RUSTY_V8_SRC_BINDING_PATH", "CARGO_TARGET_DIR",
                  "CARGO_ENCODED_RUSTFLAGS", "EXTRA_GN_ARGS", "CLANG_BASE_PATH", "V8_FORCE_DEBUG",
                  "DISABLE_CLANG", "CARGO_PROFILE_RELEASE_OPT_LEVEL", "CARGO_PROFILE_RELEASE_BUILD_OVERRIDE_OPT_LEVEL"):
         env.pop(name, None)

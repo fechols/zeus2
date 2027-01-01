@@ -12,7 +12,7 @@ import sys
 import notices
 import player_upx
 
-from build_support import CPU, MACOS, ROOT, TARGETS, V8_OUT, WINDOWS, check_native, digest
+from build_support import CPU, MACOS, ROOT, TARGETS, WINDOWS, check_native, digest, v8_environment
 
 NIGHTLY = "nightly-2026-11-09"
 
@@ -78,17 +78,12 @@ def native(env, system, opt):
 
 def v8_archive(target, env):
     subprocess.run([sys.executable, ROOT / "tools/build-v8.py", "--ensure", "--target", target], check=True)
-    data = json.loads((V8_OUT / f"{target}.json").read_text())
-    files = data["files"]
-    binding, = (name for name in files if name.endswith(".rs"))
-    archive, = (name for name in files if name.endswith((".lib", ".a")))
     # A developer's overrides must not select an unrelated archive or copy a
     # binding into the Cargo registry. The digest also invalidates Cargo's cache.
     for key in ("V8_FROM_SOURCE", "V8_FORCE_DEBUG", "RUSTY_V8_SKIP_DOWNLOAD", "RUSTY_V8_SRC_BINDING_URL"):
         env.pop(key, None)
-    env.update(RUSTY_V8_ARCHIVE=str(V8_OUT / archive), RUSTY_V8_ARCHIVE_SHA256=files[archive],
-               RUSTY_V8_SRC_BINDING_PATH=str(V8_OUT / binding))
-    return files[archive]
+    env.update(v8_environment(target))
+    return env["RUSTY_V8_ARCHIVE_SHA256"]
 
 
 def audit_native(outputs, target, name, opt):

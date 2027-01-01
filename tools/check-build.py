@@ -144,6 +144,28 @@ class Sources(unittest.TestCase):
             self.assertFalse(v8.cached(PI, other))
             self.assertNotEqual(folder, v8.shared(PI))
 
+    def test_cargo_env_after_cache_restore(self):
+        folder = v8.shared(PI)
+        folder.mkdir(parents=True)
+        archive, binding = (name for _, name in v8.assets(PI))
+        files = {}
+        for name in (archive, binding):
+            (folder / name).write_bytes(name.encode())
+            files[name] = digest(folder / name)
+        atomic_json(folder / f"{PI}.json", v8.manifest(PI, files))
+        out = self.root / "new checkout"
+        env = self.root / "env"
+        env.write_text("OTHER=value\n")
+        argv = ["build-v8.py", "--ensure", "--target", PI, "--out", str(out), "--cargo-env", str(env)]
+        with patch.object(v8.sys, "argv", argv), patch.object(v8.subprocess, "check_output", return_value=f"host: {LINUX}"):
+            v8.main()
+        self.assertEqual(dict(line.split("=", 1) for line in env.read_text().splitlines()), {
+            "OTHER": "value",
+            "RUSTY_V8_ARCHIVE": str(out.resolve() / archive),
+            "RUSTY_V8_ARCHIVE_SHA256": files[archive],
+            "RUSTY_V8_SRC_BINDING_PATH": str(out.resolve() / binding),
+        })
+
     def test_pinned_download(self):
         files = {}
         for _, name in v8.assets(LINUX):

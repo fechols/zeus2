@@ -73,15 +73,13 @@ Zeus 2 is a **retro game console for Windows, Linux, Raspberry Pi 5 and Apple si
 
 ## Player sizes
 
-The [Windows build with native Rapier 2D and 3D](MEASUREMENTS.md#native-rapier-on-windows) measured 23.29 MB packed and 68.55 MB unpacked with the previous V8.
-
-The table compares the size-optimized players before Rapier, using the game code at [`82562ec`](https://github.com/fechols/zeus2/commit/82562ec1ca997fc883799df830216bb4881720bd) and the [new distribution build](https://github.com/fechols/zeus2/commit/758d793). Sizes use decimal MB and exclude the SDK and licence files. See [the comparison with the previous V8 builds](MEASUREMENTS.md#optimizing-the-distribution-for-size).
+These players include native Rapier 2D and 3D and sandboxed V8 built with `-Os`. Sizes use decimal MB and exclude the SDK and licence files. See the [December 31 measurements](MEASUREMENTS.md#size-optimized-player-with-rapier) and the [comparison with the previous V8 builds](MEASUREMENTS.md#optimizing-the-distribution-for-size).
 
 | Platform | CPU target | Unpacked player | UPX packed |
 | --- | --- | ---: | ---: |
-| Windows | x86-64-v3 | 57.78 MB | **20.36 MB** |
-| Linux | x86-64-v3 | 61.04 MB | **20.62 MB** |
-| Raspberry Pi 5 | Cortex-A76, 64-bit Linux | 61.29 MB | **19.42 MB** |
+| Windows | x86-64-v3 | 62.40 MB | **21.97 MB** |
+| Linux | x86-64-v3 | 65.31 MB | **22.23 MB** |
+| Raspberry Pi 5 | Cortex-A76, 64-bit Linux | 64.83 MB | **20.86 MB** |
 
 These three players include SDL3 and need **Vulkan 1.3** for games. Windowed games require synchronized Vulkan presentation (FIFO), including with `--copy`. A software renderer can show the library and settings. For testing games on software Vulkan, such as Mesa’s lavapipe under WSL, opt in with `--software-gpu` or `ZEUS_SOFTWARE_GPU=1`. See [Security](SECURITY.md) for the implications of running game shaders on the CPU.
 
@@ -227,7 +225,7 @@ The player statically links **V8 158.1.0** with pointer compression and the V8 s
 
 Distribution builds use **`-Os`** for both executables and the code they ship. That includes V8, SDL, Opus, SPIR-V Tools, zstd in the packer, the compiled SDK libraries and the Rust standard library. Windows and Linux x64 target `x86-64-v3`, Raspberry Pi 5 targets `cortex-a76` and Apple silicon targets `apple-m1`. The SDK libraries target WebAssembly. System libraries, toolchains and code generated at runtime by V8 are outside this setting.
 
-`tools/build-v8.py --ensure` checks the archive, matching Rust bindings and build metadata in `target/zeus-v8/158.1.0-os-v1`. It can restore them from `~/.cache/zeus2` across worktrees. Set `ZEUS_BUILD_CACHE` to move the shared cache. Each target has its own entries keyed by the pinned sources and build settings. The script checks both files by SHA-256 before reuse. The previous `-O2` archives are incompatible with this build.
+`tools/build-v8.py --ensure` checks the archive, matching Rust bindings and build metadata in `target/zeus-v8/158.1.0-os-v1`. It can restore them across worktrees from `~/.cache/zeus2` (`%USERPROFILE%\.cache\zeus2` on Windows). Set `ZEUS_BUILD_CACHE` to move the shared cache. Each target has its own entries keyed by the pinned sources and build settings. The script checks both files by SHA-256 before reuse. The previous `-O2` archives are incompatible with this build.
 
 On a cache miss, the script tries the pinned [`v8-158.1.0-os-v1` release](https://github.com/fechols/zeus2/releases/tag/v8-158.1.0-os-v1). Set `ZEUS_V8_URL` to the directory containing its `.xz` files to use a mirror. If the files are unavailable, it builds from source in a private directory under your home folder. Allow over an hour for a first build. Run `--ensure` for each required target before going offline. The standalone packer has no V8 dependency.
 

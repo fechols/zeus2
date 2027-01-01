@@ -58,7 +58,11 @@ jobs:
           target/parity-types/node_modules/.bin/tsc --strict --noEmit --target es2023 --module esnext \
             --lib ES2023,DOM,DOM.Iterable target/parity-types/node_modules/@webgpu/types/dist/index.d.ts \
             sdk/js/zeus.d.ts tests/js/types.ts
-      - run: python tools/build-v8.py --ensure
+      # Bind directly to the verified files even if Cargo restores an old
+      # build script result pointing into its registry's generated sources.
+      - name: Prepare sandboxed V8
+        shell: bash
+        run: python tools/build-v8.py --ensure --cargo-env "$GITHUB_ENV"
       - name: Reject deprecated Rust API use in workspace code
         run: cargo clippy --locked --workspace --all-targets --features zeus-cart/tool --no-deps -- -A clippy::all -D deprecated
       - run: cargo test --locked --profile checks --workspace --features zeus-cart/tool
@@ -140,7 +144,7 @@ jobs:
         run: |
           test "$(uname -m)" = arm64
           test "$(xcrun --sdk macosx --show-sdk-version | cut -d. -f1)" -ge 27
-          python3 tools/build-v8.py --ensure
+          python3 tools/build-v8.py --ensure --cargo-env "$GITHUB_ENV"
       # Keep the expensive compiler output available for diagnosis if the
       # standalone probe fails. Never restore it as a verified V8 cache.
       - uses: actions/cache/save@v4

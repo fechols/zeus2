@@ -19,6 +19,17 @@ V8_RELEASE = f"v8-{V8_VERSION}-os-v1"
 V8_OUT = ROOT / "target/zeus-v8" / V8_RELEASE.removeprefix("v8-")
 
 
+def v8_environment(target, out=V8_OUT):
+    """Point Cargo at the verified pair, including after restoring a Cargo cache."""
+    out = out.resolve()
+    files = json.loads((out / f"{target}.json").read_bytes())["files"]
+    binding, = (name for name in files if name.endswith(".rs"))
+    archive, = (name for name in files if name.endswith((".lib", ".a")))
+    return {"RUSTY_V8_ARCHIVE": str(out / archive),
+            "RUSTY_V8_ARCHIVE_SHA256": files[archive],
+            "RUSTY_V8_SRC_BINDING_PATH": str(out / binding)}
+
+
 def cache_root():
     return Path(os.environ.get("ZEUS_BUILD_CACHE", Path.home() / ".cache/zeus2")).expanduser().resolve()
 
