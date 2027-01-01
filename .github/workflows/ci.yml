@@ -66,7 +66,11 @@ jobs:
       # build script result pointing into its registry's generated sources.
       - name: Prepare sandboxed V8
         shell: bash
-        run: python tools/build-v8.py --ensure --cargo-env "$GITHUB_ENV"
+        run: |
+          python tools/build-v8.py --ensure --cargo-env "$GITHUB_ENV"
+          # rust-cache can restore a fresh build-script fingerprint without
+          # build/gn_out/obj. Have V8 stage the verified library again.
+          cargo clean --locked -p v8 --profile checks
       - name: Reject deprecated Rust API use in workspace code
         run: cargo clippy --locked --workspace --all-targets --features zeus-cart/tool --no-deps -- -A clippy::all -D deprecated
       - run: cargo test --locked --profile checks --workspace --features zeus-cart/tool
@@ -185,6 +189,7 @@ jobs:
           test "$(uname -m)" = arm64
           test "$(xcrun --sdk macosx --show-sdk-version | cut -d. -f1)" -ge 27
           python3 tools/build-v8.py --ensure --cargo-env "$GITHUB_ENV"
+          cargo clean --locked -p v8 --profile checks
       # Keep the expensive compiler output available for diagnosis if the
       # standalone probe fails. Never restore it as a verified V8 cache.
       - uses: actions/cache/save@v4
