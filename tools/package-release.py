@@ -5,7 +5,7 @@ Each platform is built on its own host, as README.md says, into two folders:
   python tools/build.py --cart --out STAGE/windows-cart
 and likewise STAGE/linux, STAGE/linux-cart, STAGE/pi and STAGE/pi-cart.
 With STAGE/zeus2-source.tar.gz from tools/package-source.py beside them:
-  python tools/package-release.py --version v0.2.1 --stage STAGE --out STAGE/dist
+  python tools/package-release.py --version v0.3 --stage STAGE --out STAGE/dist
 """
 import argparse
 import hashlib
@@ -92,7 +92,7 @@ def sdk(stage, out, version):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    parser.add_argument("--version", required=True, help="as in the file names, such as v0.2.1")
+    parser.add_argument("--version", required=True, help="as in the file names, such as v0.3")
     parser.add_argument("--stage", type=Path, required=True)
     parser.add_argument("--out", type=Path, required=True)
     args = parser.parse_args()

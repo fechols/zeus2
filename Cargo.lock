@@ -4084,7 +4084,7 @@ dependencies = [
 
 [[package]]
 name = "zeus-audio"
-version = "0.2.1"
+version = "0.3.0"
 dependencies = [
  "opusic-c",
  "symphonia",
@@ -4093,7 +4093,7 @@ dependencies = [
 
 [[package]]
 name = "zeus-cart"
-version = "0.2.1"
+version = "0.3.0"
 dependencies = [
  "anyhow",
  "basisu",
@@ -4116,7 +4116,7 @@ dependencies = [
 
 [[package]]
 name = "zeus-gpu"
-version = "0.2.1"
+version = "0.3.0"
 dependencies = [
  "ash",
  "bytemuck",
@@ -4131,14 +4131,14 @@ dependencies = [
 
 [[package]]
 name = "zeus-gpu-abi"
-version = "0.2.1"
+version = "0.3.0"
 dependencies = [
  "serde_json",
 ]
 
 [[package]]
 name = "zeus-physics"
-version = "0.1.0"
+version = "0.3.0"
 dependencies = [
  "arc-swap",
  "bytemuck",
@@ -4150,14 +4150,14 @@ dependencies = [
 
 [[package]]
 name = "zeus-physics-abi"
-version = "0.1.0"
+version = "0.3.0"
 dependencies = [
  "bytemuck",
 ]
 
 [[package]]
 name = "zeus-runtime"
-version = "0.2.1"
+version = "0.3.0"
 dependencies = [
  "addr2line",
  "anyhow",
@@ -4192,7 +4192,7 @@ dependencies = [
 
 [[package]]
 name = "zeus-spirv"
-version = "0.2.1"
+version = "0.3.0"
 dependencies = [
  "cc",
  "cmake",
@@ -4201,7 +4201,7 @@ dependencies = [
 
 [[package]]
 name = "zeus-three"
-version = "0.2.1"
+version = "0.3.0"
 dependencies = [
  "bytemuck",
  "png 0.18.1",
@@ -4211,7 +4211,7 @@ dependencies = [
 
 [[package]]
 name = "zeus-vector"
-version = "0.2.1"
+version = "0.3.0"
 dependencies = [
  "bytemuck",
  "lyon_tessellation",
@@ -4223,7 +4223,7 @@ dependencies = [
 
 [[package]]
 name = "zeus-video"
-version = "0.2.1"
+version = "0.3.0"
 dependencies = [
  "enough",
  "rav1d-safe",
@@ -4231,7 +4231,7 @@ dependencies = [
 
 [[package]]
 name = "zeus2"
-version = "0.2.1"
+version = "0.3.0"
 dependencies = [
  "anyhow",
  "argon2",

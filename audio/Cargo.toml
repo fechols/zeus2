@@ -1,6 +1,6 @@
 [package]
 name = "zeus-audio"
-version = "0.2.1"
+version = "0.3.0"
 edition = "2024"
 license = "MIT"
 description = "The console's sound: the Web Audio API as a cartridge calls it"
