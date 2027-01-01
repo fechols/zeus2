@@ -15,6 +15,13 @@ mod js;
 mod contact;
 pub(crate) use contact::run as contact_worklet;
 
+// PartitionAlloc checks JIT entitlements even when the runtime is linked
+// without the player, for example in the standalone runtime tests.
+#[cfg(target_os = "macos")]
+#[link(name = "CoreFoundation", kind = "framework")]
+#[link(name = "Security", kind = "framework")]
+unsafe extern "C" {}
+
 #[cfg(windows)]
 fn prepare_v8_flags() {
     use windows_sys::Win32::System::Memory::{PAGE_READWRITE, VirtualProtect};

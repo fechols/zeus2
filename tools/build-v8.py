@@ -5,13 +5,14 @@ The crates.io tarball omits ICU data, the Chromium Rust crates and metagen
 tools. Restore them at the gitlinks of denoland/rusty_v8 v158.1.0 in a
 private build directory. Never change the user's Cargo registry or checkout.
 
-With --ensure, reuse the local archive or fetch the matching v8-VERSION
-release from fechols/zeus. PUBLISHED holds the SHA-256 of each uncompressed
+With --ensure, reuse a verified local or shared archive or fetch the matching -Os
+release from fechols/zeus2. PUBLISHED holds the SHA-256 of each uncompressed
 file. --package DIR prepares the compressed files from an installed build.
 """
 import argparse
 import base64
 import hashlib
+import inspect
 import json
 import lzma
 import os
@@ -24,32 +25,31 @@ import tarfile
 import tempfile
 import urllib.request
 
-ROOT = Path(__file__).resolve().parents[1]
-VERSION = "158.1.0"
+from build_support import (CPU, LINUX, MACOS, PI, ROOT, V8_OUT, V8_RELEASE, V8_VERSION, WINDOWS,
+                           atomic_json, cache_root, check_native, check_rust, digest, install_files,
+                           v8_environment)
+
+VERSION = V8_VERSION
 V8 = "297f7771e10071f09a77a53b3d1955957e4ceca5"
 RUST = "12f0fa4c0128c109163f306262e5ec3c364c4bd8"
 ICU = "2a51536dfb3b448bdf3dae70c782ea2879c90904"
-WINDOWS = "x86_64-pc-windows-msvc"
-PI = "aarch64-unknown-linux-gnu"
-LINUX = "x86_64-unknown-linux-gnu"
-MACOS = "aarch64-apple-darwin"
-REPOSITORY = "fechols/zeus"
-RELEASE = f"v8-{VERSION}"
-# What the release holds, by the digest of each file as it is installed. A
-# file that is not one of these is never installed from a download. Raise
-# VERSION and these go: build, then --package and publish again.
+REPOSITORY = "fechols/zeus2"
+RELEASE = V8_RELEASE
+GN_ARGS = "symbol_level=0 optimize_for_size=true treat_warnings_as_errors=false"
+# Only accept downloads whose hashes and build recipe are pinned here.
+PUBLISHED_RECIPE = "0c30a35295fd27345c88bf774390cbab252ba9d539eb5ea73eda93916275bc57"
 PUBLISHED = {
     WINDOWS: {
-        "rusty_v8_ptrcomp_sandbox_release_x86_64-pc-windows-msvc.lib": "e92e0cd8965970cbe25a0f8ca6c21356f2fb3b236e135ebca886c929b757a336",
+        "rusty_v8_ptrcomp_sandbox_release_x86_64-pc-windows-msvc.lib": "9fd74ed7ca87bab8108fb49b0c4c94bb0634fbdb5519c3e3f590a6384da6216d",
         "src_binding_ptrcomp_sandbox_release_x86_64-pc-windows-msvc.rs": "b7bcc5da3185108bf150d141b3bab39e6992626a6fc0e4223b2943244bfde343",
     },
     LINUX: {
-        "librusty_v8_ptrcomp_sandbox_release_x86_64-unknown-linux-gnu.a": "e2971cd0a9557665a83685e92c0b60c09e2c329e85e440ab00c2365a016902c4",
-        "src_binding_ptrcomp_sandbox_release_x86_64-unknown-linux-gnu.rs": "637e38a7a4eb708770542123cc1168bc4ea627e99fcaa55a7dafcd15581e0fdc",
+        "librusty_v8_ptrcomp_sandbox_release_x86_64-unknown-linux-gnu.a": "60b66406f3d016892b1db3e451714ecba919ef374995ddda3c56d59f8279998b",
+        "src_binding_ptrcomp_sandbox_release_x86_64-unknown-linux-gnu.rs": "8be463a3276fef829c03ad64522ceb5c3aa11400ca37cca40b4be3fd9de9208a",
     },
     PI: {
-        "librusty_v8_ptrcomp_sandbox_release_aarch64-unknown-linux-gnu.a": "554fa20d86018903606b31f65c6be6e9457c3f25df834984bd3a19a8bc5a1a92",
-        "src_binding_ptrcomp_sandbox_release_aarch64-unknown-linux-gnu.rs": "637e38a7a4eb708770542123cc1168bc4ea627e99fcaa55a7dafcd15581e0fdc",
+        "librusty_v8_ptrcomp_sandbox_release_aarch64-unknown-linux-gnu.a": "606fc48d6bae0037e4601e7812b9c26dcff6075bb5e3433aace71b2449862fa2",
+        "src_binding_ptrcomp_sandbox_release_aarch64-unknown-linux-gnu.rs": "8be463a3276fef829c03ad64522ceb5c3aa11400ca37cca40b4be3fd9de9208a",
     },
 }
 
@@ -69,29 +69,58 @@ def fetch(path, url, sha, decode=False):
 
 
 def optimize(source):
+    """Apply the same settings to the default and per-component release configs."""
     config = source / "build/config/compiler/BUILD.gn"
     flags = config.read_text(encoding="utf-8")
     if "# Zeus optimization" in flags:
-        return
-    # optimize_speed is normally -O3 (also /clang:-O3 on clang-cl).
-    flags = flags.replace('"-O3"', '"-O2"').replace('"/clang:-O3"', '"/clang:-O2"')
-    flags = flags.replace("-Copt-level=3", "-Copt-level=2")
-    flags = flags.replace('rustflags = [ "-Copt-level=2" ]', 'rustflags = [ "-Copt-level=2" ]\n  if (current_cpu == "x64") {\n    rustflags += [ "-Ctarget-cpu=x86-64-v3" ]\n  }')
-    marker = 'config("optimize") {'
-
-    assert flags.count(marker) == 1
-    flags = flags.replace(marker, '''# Zeus optimization
-if (is_win) {
-  common_optimize_on_cflags += [ "/clang:-O2", "/clang:-fvectorize", "/clang:-fslp-vectorize", "/clang:-march=x86-64-v3", "/clang:-mtune=haswell" ]
-} else {
-  common_optimize_on_cflags += [ "-O2", "-fvectorize", "-fslp-vectorize" ]
-  if (current_cpu == "x64") {
-    common_optimize_on_cflags += [ "-march=x86-64-v3", "-mtune=haswell" ]
+        raise RuntimeError(f"Old -O2 source tree at {source}. Use a new --work directory.")
+    # GN also builds generators for the host during an arm64 cross-build.
+    # Choose the CPU for each toolchain, independently of target_cpu.
+    body = '''  if (is_win) {
+    cflags = [ "/O1", "/clang:-Os", "/clang:-march=x86-64-v3" ]
+  } else if (current_cpu == "x64") {
+    cflags = [ "-Os", "-march=x86-64-v3" ]
+  } else if (is_mac) {
+    cflags = [ "-Os", "-mcpu=apple-m1" ]
+  } else {
+    cflags = [ "-Os", "-mcpu=cortex-a76" ]
   }
-}
+  cflags += common_optimize_on_cflags
+  ldflags = common_optimize_on_ldflags
+  rustflags = [ "-Copt-level=s" ]
+  if (current_cpu == "x64") {
+    rustflags += [ "-Ctarget-cpu=x86-64-v3" ]
+  } else if (is_mac) {
+    rustflags += [ "-Ctarget-cpu=apple-m1" ]
+  } else {
+    rustflags += [ "-Ctarget-cpu=cortex-a76" ]
+  }
+}'''
+    for name in ("optimize", "optimize_max", "optimize_speed"):
+        header = f'config("{name}") {{\n'
+        flags, count = re.subn(re.escape(header) + r".*?^}", header + body, flags, flags=re.S | re.M)
+        if count != 1:
+            raise RuntimeError(f"Review Chromium's {name} config in {config}")
+    if flags != config.read_text(encoding="utf-8"):
+        config.write_text(flags, encoding="utf-8", newline="\n")
 
-''' + marker)
-    config.write_text(flags, encoding="utf-8", newline="\n")
+
+def prepare_macos(source):
+    # Apple's linker can omit the static archive member with the malloc
+    # shim's constructor. Initialize PartitionAlloc's address space on the
+    # main thread, before V8 checks its zero segment. Init is idempotent.
+    platform = source / "v8/src/libplatform/default-platform.cc"
+    text = platform.read_text(encoding="utf-8")
+    header = '#include "third_party/partition_alloc/src/partition_alloc/partition_address_space.h"'
+    init = """
+__attribute__((constructor)) static void InitializeZeusPartitionAddressSpace() {
+  partition_alloc::internal::PartitionAddressSpace::Init();
+}
+"""
+    if text.count(header) != 1:
+        raise RuntimeError("Review the V8 platform's PartitionAlloc initialization")
+    if init not in text:
+        platform.write_text(text.replace(header, header + init), encoding="utf-8", newline="\n")
 
 
 def prepare(work):
@@ -128,7 +157,9 @@ edition = "2024"
 [dependencies]
 v8 = {path = "v8", features=["v8_enable_sandbox"]}
 [profile.release]
-opt-level = 2
+opt-level = "s"
+[profile.release.build-override]
+opt-level = "s"
 """, encoding="utf-8")
     (work / "src").mkdir(exist_ok=True)
     (work / "src/main.rs").write_text("""fn main() {
@@ -148,21 +179,56 @@ def assets(target):
             ("src_binding.rs", f"src_binding{suffix}.rs")]
 
 
-def digest(path):
-    h = hashlib.sha256()
-    with path.open("rb") as source:
-        for block in iter(lambda: source.read(1024 * 1024), b""):
-            h.update(block)
-    return h.hexdigest()
+def recipe():
+    # The pinned v8.crate fixes Chromium's compiler, Rust and GN toolchains.
+    # Include the source preparation, its pins and the release configuration.
+    inputs = [VERSION, V8, RUST, ICU, GN_ARGS, V8_RELEASE, CPU,
+              inspect.getsource(prepare), inspect.getsource(optimize), inspect.getsource(prepare_macos)]
+    return hashlib.sha256(json.dumps(inputs, sort_keys=True).encode()).hexdigest()
+
+
+def manifest(target, files):
+    return {"version": VERSION, "recipe": recipe(), "target": target,
+            "cpu": CPU[target], "optimization": "s", "files": files}
 
 
 def cached(target, out):
     try:
-        data = json.loads((out / f"{target}.json").read_text())
-        return data["version"] == VERSION and all(
-            data["files"][name] == digest(out / name) for _, name in assets(target))
-    except (OSError, ValueError, TypeError, KeyError):
+        data = json.loads((out / f"{target}.json").read_bytes())
+        files = {name: digest(out / name) for _, name in assets(target)}
+        return data == manifest(target, files)
+    except (OSError, ValueError):
         return False
+
+
+def shared(target):
+    return cache_root() / RELEASE / target / recipe()
+
+
+def copy_verified(target, source, dest):
+    data = json.loads((source / f"{target}.json").read_bytes())
+    files = data["files"]
+    if data != manifest(target, files) or sorted(files) != sorted(n for _, n in assets(target)):
+        raise ValueError(f"Wrong V8 archive or bindings in {source}")
+    install_files(source, dest, files)
+    atomic_json(dest / f"{target}.json", data)
+
+
+def ensure(target, out):
+    cache = shared(target)
+    if cached(target, out):
+        if not cached(target, cache):
+            copy_verified(target, out, cache)
+        print(f"Using sandboxed V8 {VERSION} for {target} (-Os, {CPU[target]})")
+    elif cached(target, cache):
+        copy_verified(target, cache, out)
+        print(f"Restored sandboxed V8 from {cache}")
+    elif download(target, out) and cached(target, out):
+        copy_verified(target, out, cache)
+        print(f"Installed sandboxed V8 {VERSION} for {target} (-Os)")
+    else:
+        return False
+    return True
 
 
 def packed(path, name):
@@ -185,6 +251,8 @@ def packed(path, name):
 def download(target, out):
     """Install TARGET's published files in OUT. Nothing is installed unless
     every file is the one whose digest PUBLISHED holds."""
+    if recipe() != PUBLISHED_RECIPE:
+        return False
     files = PUBLISHED.get(target)
     if not files or sorted(files) != sorted(name for _, name in assets(target)):
         return False
@@ -209,23 +277,34 @@ def download(target, out):
                 whole.replace(out / whole.name)
     except (OSError, lzma.LZMAError, EOFError):
         return False
-    (out / f"{target}.json").write_text(json.dumps({"version": VERSION, "files": files}, indent=2) + "\n")
+    atomic_json(out / f"{target}.json", manifest(target, files))
     return True
 
 
 def package(out, to):
-    """The release's files, from what is installed in OUT: every target's
-    that is there whole and is what PUBLISHED says."""
+    """Prepare only fully verified archive and bindings pairs for release."""
+    if PUBLISHED_RECIPE != recipe():
+        raise RuntimeError(f"Update V8 pins for recipe {recipe()} before packaging")
     to.mkdir(parents=True, exist_ok=True)
+    checksums = []
     for target, files in PUBLISHED.items():
         if not cached(target, out) or any(digest(out / name) != sha for name, sha in files.items()):
             print(f"{target}: not installed in {out} as PUBLISHED has it; left out")
             continue
         for name in files:
-            with (out / name).open("rb") as source, lzma.open(to / (name + ".xz"), "wb", preset=6) as file:
+            packed = to / (name + ".xz")
+            with (out / name).open("rb") as source, lzma.open(packed, "wb", preset=6) as file:
                 shutil.copyfileobj(source, file, 1024 * 1024)
-            print(f"{to / (name + '.xz')}  {(to / (name + '.xz')).stat().st_size >> 20} MB")
-    print(f"Publish with: gh release create {RELEASE} -R {REPOSITORY} {to}/*.xz (or gh release upload to one that exists)")
+            checksums.append(f"{digest(packed)}  {packed.name}\n")
+            print(f"{packed}  {packed.stat().st_size:,} bytes")
+    if not checksums:
+        raise RuntimeError("No matching V8 archives to package")
+    assets_dir = ROOT / "assets"
+    with (to / "V8-NOTICES.txt").open("wb") as notices:
+        for path in [assets_dir / "rusty_v8.txt", *sorted(assets_dir.glob("v8-LICENSE*.txt"))]:
+            notices.write(f"{path.name}\n\n".encode() + path.read_bytes() + b"\n\n")
+    (to / "SHA256SUMS").write_text("".join(checksums), encoding="ascii", newline="\n")
+    print(f"Prepared {RELEASE} for {REPOSITORY} in {to}")
 
 
 def verify_config(gn, target):
@@ -235,51 +314,49 @@ def verify_config(gn, target):
     if target in (PI, MACOS) and 'target_cpu = "arm64"' not in args:
         raise RuntimeError(f"Wrong V8 target for {target}")
 
-    # Check the engine, compiler and C++ bindings. Checking only GN args
-    # misses per-target optimization overrides such as optimize_speed.
-    required = ["-O2", "-fvectorize", "-fslp-vectorize"]
-    if target in (LINUX, WINDOWS):
-        required += ["-march=x86-64-v3", "-mtune=haswell"]
-    if target == WINDOWS:
-        required.append("/MT")
-    files = list((gn / "obj/v8").rglob("*.ninja")) + [gn / "obj/rusty_v8.ninja"]
-    checked = set()
-    for path in files:
-        script = path.read_text()
-        if not re.search(r": (?:cc|cxx|objcxx) ", script):
-            continue
-        flags = " ".join(line for line in script.splitlines()
-                         if line.startswith(("cflags = ", "cflags_cc = ")))
-        if any(flag not in flags for flag in required) or "-O3" in flags:
-            raise RuntimeError(f"Unexpected V8 compiler flags in {path}")
-        if target in (PI, MACOS) and "-march=x86" in flags:
-            raise RuntimeError(f"x64 flag in ARM build in {path}")
-        checked.add(path.name)
-    if not {"v8_base_without_compiler.ninja", "rusty_v8.ninja"} <= checked:
+    if target in (WINDOWS, LINUX) and 'target_cpu = "x64"' not in args:
+        raise RuntimeError(f"Wrong V8 target for {target}")
+    if "optimize_for_size = true" not in args:
+        raise RuntimeError("Expected the V8 size configuration")
+    # Include the Pi cross-build's host tools and inlined Rust rules.
+    checked, rust = set(), 0
+    for root in [gn / "obj", *gn.glob("*/obj")]:
+        toolchain = LINUX if target == PI and root.parent != gn else target
+        for path in [root.parent / "toolchain.ninja", *root.rglob("*.ninja")]:
+            rules = path.read_text(encoding="utf-8")
+            for line in re.findall(r"^ *rustflags = .*$", rules, re.M):
+                check_rust(line, toolchain, path)
+                rust += 1
+            if not re.search(r": (?:\w+_)?(?:cc|cxx|objc|objcxx) ", rules):
+                continue
+            flags = " ".join(line for line in rules.splitlines() if line.startswith("cflags"))
+            check_native(flags, toolchain, path)
+            checked.add(path)
+    if not {gn / "obj/v8/v8_base_without_compiler.ninja", gn / "obj/rusty_v8.ninja"} <= checked:
         raise RuntimeError("Missing V8 engine or bindings compile rules")
-    rust = (gn / "obj/third_party/rust/calendrical_calculations/v0_2/lib.ninja").read_text()
-    if "-Copt-level=2" not in rust or "-Copt-level=3" in rust:
-        raise RuntimeError("Unexpected V8 Rust optimization flags")
-    if ("-Ctarget-cpu=x86-64-v3" in rust) != (target in (LINUX, WINDOWS)):
-        raise RuntimeError(f"Wrong V8 Rust target for {target}")
+    if not rust:
+        raise RuntimeError("Missing V8 Rust compile rules")
+    print(f"Verified {len(checked)} native and {rust} Rust V8 rules for {target} (-Os, {CPU[target]})")
 
 
 def install(gn, target, out):
     verify_config(gn, target)
     out.mkdir(parents=True, exist_ok=True)
     files = {}
-    for rel, name in assets(target):
-        src, dst = gn / rel, out / name
-        if rel.startswith("obj/"):
-            with src.open("rb") as archive:
-                if archive.read(8) != b"!<arch>\n":
-                    raise RuntimeError("Expected a standalone static archive, not a thin archive")
-        tmp = dst.with_suffix(dst.suffix + ".tmp")
-        shutil.copyfile(src, tmp)
-        tmp.replace(dst)
-        files[name] = digest(dst)
-        print(f"{dst}  {files[name]}")
-    (out / f"{target}.json").write_text(json.dumps({"version": VERSION, "files": files}, indent=2) + "\n")
+    with tempfile.TemporaryDirectory(dir=out) as tmp:
+        for rel, name in assets(target):
+            src, dst = gn / rel, Path(tmp) / name
+            if rel.startswith("obj/"):
+                with src.open("rb") as archive:
+                    if archive.read(8) != b"!<arch>\n":
+                        raise RuntimeError("Expected a standalone static archive, not a thin archive")
+            shutil.copyfile(src, dst)
+            files[name] = digest(dst)
+            print(f"{out / name}  {files[name]}")
+        for name in files:
+            (Path(tmp) / name).replace(out / name)
+    atomic_json(out / f"{target}.json", manifest(target, files))
+    copy_verified(target, out, shared(target))
 
 
 def main():
@@ -288,31 +365,50 @@ def main():
     parser.add_argument("--target", default=host, choices=[WINDOWS, LINUX, PI, MACOS])
     parser.add_argument("--ensure", action="store_true", help="reuse verified cached files when available, else the published ones")
     parser.add_argument("--package", type=Path, metavar="DIR", help="make the release's files in DIR from what is installed, and build nothing")
+    parser.add_argument("--cargo-env", type=Path, metavar="FILE", help="append V8 paths and hash for later Cargo steps")
+    parser.add_argument("--cache-key", action="store_true", help="print the source and configuration hash")
     parser.add_argument("--jobs", type=int, default=min(os.cpu_count() or 1, 10))
-    parser.add_argument("--work", type=Path, default=Path.home() / f"zeus-v8-{VERSION}")
-    parser.add_argument("--out", type=Path, default=ROOT / "target/zeus-v8" / VERSION)
+    parser.add_argument("--work", type=Path, help="private directory for building from source")
+    parser.add_argument("--out", type=Path, default=V8_OUT)
     args = parser.parse_args()
+    if args.cache_key:
+        print(recipe())
+        return
     if args.package:
         package(args.out, args.package)
         return
-    if args.ensure and cached(args.target, args.out):
-        print(f"Using sandboxed V8 {VERSION} for {args.target}")
-        return
-    if args.ensure and download(args.target, args.out) and cached(args.target, args.out):
-        print(f"Installed the published sandboxed V8 {VERSION} for {args.target}")
-        return
-    if args.ensure:
-        print(f"No published V8 {VERSION} for {args.target} could be had; building it here (over an hour the first time)")
-    work = args.work.resolve()
+    if not args.ensure or not ensure(args.target, args.out):
+        if args.ensure:
+            print(f"No matching V8 for {args.target}. Building from source (can take over an hour).", flush=True)
+        if args.target != host and not (host == LINUX and args.target == PI):
+            parser.error("Build on the target OS or cross-compile from x64 Linux to the Pi")
+        build_source(args, host)
+    if args.cargo_env:
+        with args.cargo_env.open("a", encoding="utf-8", newline="\n") as file:
+            for key, value in v8_environment(args.target, args.out).items():
+                print(f"{key}={value}", file=file)
+
+
+def build_source(args, host):
+    work = (args.work or Path.home() / f"zeus-v8-{recipe()[:12]}-{args.target.split('-')[0]}").resolve()
     work.mkdir(parents=True, exist_ok=True)
     prepare(work)
     env = os.environ.copy()
-    for name in ("RUSTY_V8_ARCHIVE", "RUSTY_V8_SRC_BINDING_PATH", "CARGO_TARGET_DIR"):
+    for name in ("RUSTY_V8_ARCHIVE", "RUSTY_V8_ARCHIVE_SHA256", "RUSTY_V8_SRC_BINDING_PATH", "CARGO_TARGET_DIR",
+                 "CARGO_ENCODED_RUSTFLAGS", "EXTRA_GN_ARGS", "CLANG_BASE_PATH", "V8_FORCE_DEBUG",
+                 "DISABLE_CLANG", "CARGO_PROFILE_RELEASE_OPT_LEVEL", "CARGO_PROFILE_RELEASE_BUILD_OVERRIDE_OPT_LEVEL"):
         env.pop(name, None)
     libclang = work / "v8/third_party/llvm-libclang" / ("bin" if host == WINDOWS else "lib")
-    env.update(V8_FROM_SOURCE="1", GN_ARGS="symbol_level=0 treat_warnings_as_errors=false",
+    env.update(V8_FROM_SOURCE="1", GN_ARGS=GN_ARGS,
                LIBCLANG_PATH=str(libclang), PYTHON=sys.executable, CARGO_BUILD_JOBS=str(args.jobs))
     if host == MACOS:
+        prepare_macos(work / "v8")
+        # The standalone probe also links PartitionAlloc's checks for
+        # Apple JIT entitlements. Zeus links the same system frameworks.
+        # Match Chromium's minimum for its internal host tools. The Zeus
+        # application sets its own deployment target when it links the archive.
+        env["MACOSX_DEPLOYMENT_TARGET"] = "13.0"
+        env["RUSTFLAGS"] = "-Ctarget-cpu=apple-m1 -lframework=CoreFoundation -lframework=Security"
         env["LIBCLANG_PATH"] = str(Path(subprocess.check_output(
             ["xcrun", "--find", "clang"], text=True).strip()).parent.parent / "lib")
     if host == WINDOWS:
@@ -337,15 +433,13 @@ def main():
                 clang = target_dir / PI / "release/build/clang/bin/clang"
         # The pinned libclang and compiler packages are installed separately.
         env["RUSTY_V8_BINDGEN_RESOURCE_DIR"] = str(clang.parent.parent / "lib/clang/24")
-        env["RUSTFLAGS"] = "-Ctarget-cpu=x86-64-v3" if args.target == LINUX else ""
+        env["RUSTFLAGS"] = "-Ctarget-cpu=x86-64-v3" if args.target == LINUX else "-Ctarget-cpu=cortex-a76"
     if args.target == host:
         cmd = ["cargo", "run", "--release"]
-    elif args.target == PI and host == LINUX:
+    else:
         env["CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER"] = "aarch64-linux-gnu-gcc"
         cmd = ["cargo", "build", "--release", "--target", PI]
         target_dir /= PI
-    else:
-        parser.error("Build on the target OS or cross-compile from x64 Linux to the Pi")
     subprocess.run(cmd, cwd=work, env=env, check=True)
     install(target_dir / "release/build/gn_out", args.target, args.out)
 

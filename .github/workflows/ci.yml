@@ -44,7 +44,15 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           # Cargo cannot see changes to the SDL toolchain's included CMake file.
-          prefix-key: zeus-${{ hashFiles('tools/sdl*.cmake', 'tools/sdl*.h') }}
+          prefix-key: zeus-${{ hashFiles('tools/sdl*.cmake', 'tools/sdl*.h', 'tools/build-v8.py', 'tools/build_support.py') }}
+      - id: v8
+        shell: bash
+        run: echo "recipe=$(python tools/build-v8.py --cache-key)" >> "$GITHUB_OUTPUT"
+      - uses: actions/cache@v4
+        with:
+          path: ~/.cache/zeus2
+          key: zeus-native-${{ runner.os }}-${{ runner.arch }}-${{ steps.v8.outputs.recipe }}
+      - run: python tools/check-build.py
       - run: python tools/js-gpu.py --check
       - run: python tools/js-api.py --check
       - name: Check JavaScript cartridge declarations
@@ -54,7 +62,11 @@ jobs:
           target/parity-types/node_modules/.bin/tsc --strict --noEmit --target es2023 --module esnext \
             --lib ES2023,DOM,DOM.Iterable target/parity-types/node_modules/@webgpu/types/dist/index.d.ts \
             sdk/js/zeus.d.ts tests/js/types.ts
-      - run: python tools/build-v8.py --ensure
+      # Bind directly to the verified files even if Cargo restores an old
+      # build script result pointing into its registry's generated sources.
+      - name: Prepare sandboxed V8
+        shell: bash
+        run: python tools/build-v8.py --ensure --cargo-env "$GITHUB_ENV"
       - name: Reject deprecated Rust API use in workspace code
         run: cargo clippy --locked --workspace --all-targets --features zeus-cart/tool --no-deps -- -A clippy::all -D deprecated
       - run: cargo test --locked --profile checks --workspace --features zeus-cart/tool
@@ -159,14 +171,47 @@ jobs:
           components: clippy
       - uses: Swatinem/rust-cache@v2
         with:
-          prefix-key: zeus-apple-${{ hashFiles('tools/sdl*.cmake', 'tools/sdl*.h') }}
-      - name: Compile Apple Silicon bridges against the macOS 27 SDK
+          prefix-key: zeus-apple-${{ hashFiles('tools/sdl*.cmake', 'tools/sdl*.h', 'tools/build-v8.py', 'tools/build_support.py') }}
+      - id: v8
+        run: echo "recipe=$(python3 tools/build-v8.py --cache-key)" >> "$GITHUB_OUTPUT"
+      - uses: actions/cache@v4
+        with:
+          path: ~/.cache/zeus2
+          key: zeus-native-macos-${{ runner.arch }}-${{ steps.v8.outputs.recipe }}-${{ hashFiles('tools/macos_runtime.py') }}
+      - name: Prepare sandboxed Apple silicon V8
+        id: mac-v8
         run: |
           test "$(uname -m)" = arm64
           test "$(xcrun --sdk macosx --show-sdk-version | cut -d. -f1)" -ge 27
-          python3 tools/build-v8.py --ensure
+          python3 tools/build-v8.py --ensure --cargo-env "$GITHUB_ENV"
+      # Keep the expensive compiler output available for diagnosis if the
+      # standalone probe fails. Never restore it as a verified V8 cache.
+      - uses: actions/cache/save@v4
+        if: failure() && steps.mac-v8.outcome == 'failure' && github.event_name == 'push'
+        with:
+          key: zeus-macos-gn-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            ~/zeus-v8-*/target/release/build/gn_out/obj/librusty_v8.a
+            ~/zeus-v8-*/target/release/build/gn_out/src_binding.rs
+            ~/zeus-v8-*/target/release/build/gn_out/args.gn
+            ~/zeus-v8-*/target/release/build/gn_out/**/*.ninja
+      - uses: actions/upload-artifact@v4
+        if: github.event_name == 'push'
+        with:
+          name: v8-macos-arm64
+          path: target/zeus-v8/*/*aarch64-apple-darwin*
+          if-no-files-found: error
+          retention-days: 5
+      - name: Compile Apple silicon bridges against the macOS 27 SDK
+        run: |
           cargo clippy --locked --workspace --all-targets --features zeus-cart/tool --no-deps -- -A clippy::all -D deprecated
           cargo build --locked --profile checks -p zeus2
+      - name: Check size-optimized Apple silicon binaries and bundled Vulkan libraries
+        run: |
+          rustup toolchain install nightly-2026-11-09 --profile minimal --component rust-src
+          python3 tools/macos_runtime.py
+          python3 tools/build.py --no-bundle
+          python3 tools/build.py --cart
   # No package with a known vulnerability, and no licence the notices do not cover.
   deny:
     if: github.event_name == 'push' || github.event_name == 'pull_request'

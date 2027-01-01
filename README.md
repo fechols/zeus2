@@ -73,17 +73,13 @@ Zeus 2 is a **retro game console for Windows, Linux, Raspberry Pi 5 and Apple si
 
 ## Player sizes
 
-With native Rapier 2D and 3D, the [Windows build](MEASUREMENTS.md#native-rapier-on-windows)
-measured **23.29 MB packed** and 68.56 MB unpacked. The table below
-records earlier builds before Rapier.
-
-We measured the standalone V8 players built from `d94886c` on December 31, 2026. Sizes use decimal MB and exclude the SDK and licence files. See [exact byte counts and build settings](MEASUREMENTS.md#v8-player-sizes).
+These players include native Rapier 2D and 3D and sandboxed V8 built with `-Os`. Sizes use decimal MB and exclude the SDK and licence files. See the [December 31 measurements](MEASUREMENTS.md#size-optimized-player-with-rapier) and the [comparison with the previous V8 builds](MEASUREMENTS.md#optimizing-the-distribution-for-size).
 
 | Platform | CPU target | Unpacked player | UPX packed |
 | --- | --- | ---: | ---: |
-| Windows | x86-64-v3 | 63.67 MB | **21.59 MB** |
-| Linux | x86-64-v3 | 67.37 MB | **21.78 MB** |
-| Raspberry Pi 5 | Cortex-A76, 64-bit Linux | 63.98 MB | **20.32 MB** |
+| Windows | x86-64-v3 | 62.40 MB | **21.97 MB** |
+| Linux | x86-64-v3 | 65.31 MB | **22.23 MB** |
+| Raspberry Pi 5 | Cortex-A76, 64-bit Linux | 64.83 MB | **20.86 MB** |
 
 These three players include SDL3 and need **Vulkan 1.3** for games. Windowed games require synchronized Vulkan presentation (FIFO), including with `--copy`. A software renderer can show the library and settings. For testing games on software Vulkan, such as Mesa’s lavapipe under WSL, opt in with `--software-gpu` or `ZEUS_SOFTWARE_GPU=1`. See [Security](SECURITY.md) for the implications of running game shaders on the CPU.
 
@@ -225,24 +221,28 @@ Use [developer saves](sdk/README.md#while-you-work) to carry progress across bui
 
 The player statically links **V8 158.1.0** with pointer compression and the V8 sandbox. The player build scripts prepare it automatically. If you use Cargo directly, first run `python tools/build-v8.py --ensure` from the repository root. Use `python3` on Linux and macOS.
 
-The script verifies the archive and matching Rust bindings in `target/zeus-v8/158.1.0`. When a pinned archive is available, the script can download it. Otherwise it compiles V8 from source, which can take over an hour the first time. Set `ZEUS_V8_URL` to use an archive mirror. Cache both files before building offline. The standalone packer has no V8 dependency.
+Distribution builds use **`-Os`** for both executables and the code they ship. That includes V8, SDL, Opus, SPIR-V Tools, zstd in the packer, the compiled SDK libraries and the Rust standard library. Windows and Linux x64 target `x86-64-v3`, Raspberry Pi 5 targets `cortex-a76` and Apple silicon targets `apple-m1`. The SDK libraries target WebAssembly. System libraries, toolchains and code generated at runtime by V8 are outside this setting.
+
+`tools/build-v8.py --ensure` checks the archive, matching Rust bindings and build metadata in `target/zeus-v8/158.1.0-os-v1`. It can restore them across worktrees from `~/.cache/zeus2` (`%USERPROFILE%\.cache\zeus2` on Windows). Set `ZEUS_BUILD_CACHE` to move the shared cache. Each target has its own entries keyed by the pinned sources and build settings. The script checks both files by SHA-256 before reuse. The previous `-O2` archives are incompatible with this build.
+
+On a cache miss, the script tries the pinned [`v8-158.1.0-os-v1` release](https://github.com/fechols/zeus2/releases/tag/v8-158.1.0-os-v1). Set `ZEUS_V8_URL` to the directory containing its `.xz` files to use a mirror. If the files are unavailable, it builds from source in a private directory under your home folder. Allow over an hour for a first build. Run `--ensure` for each required target before going offline. The standalone packer has no V8 dependency.
 
 ### Apple silicon macOS
 
-The first Apple silicon build compiles V8 from source. [Verification of the signed V8 player](RELEASE_REVIEW.md#javascript-parity) is still pending.
+The first Apple silicon build compiles and caches sandboxed V8 from source. [Verification of the signed V8 player](RELEASE_REVIEW.md#javascript-parity) is still pending.
 
 Target macOS 27 or later on Apple silicon. Install Xcode 27, Rustup, Python 3 and Homebrew under `/opt/homebrew`. In Xcode, sign in and create an **Apple Development** signing certificate with its private key on this Mac. With several valid identities, set `ZEUS_SIGN_IDENTITY` to the chosen fingerprint from `security find-identity -v -p codesigning`. Run from a native arm64 terminal.
 
 ```sh
 git submodule update --init --recursive
-brew install cmake vulkan-loader molten-vk
+brew install cmake
 rustup toolchain install nightly-2026-11-09 --profile minimal --component rust-src \
     --target wasm32-wasip1-threads --target wasm32-unknown-unknown
 sh tools/macos.sh build
 target/release/zeus2 path/to/game.zcart
 ```
 
-Open `target/release/Zeus 2.app` or double-click a `.zcart`. **File → Open Cartridge** and dragging a cartridge onto the window work too. **Add Games Folder** adds a folder to the shelf. **Add Backup Folder** selects a writable destination for the backup and restore controls. **Forget Folders** clears saved grants. Unmounted folders can be restored at the next launch. The terminal tools remain `target/release/zeus2` and `target/release/zeus-cart`. Keep `Zeus 2 CLI.app` beside the launcher. SDL3 uses Cocoa and CoreAudio. Both hosts bundle the Vulkan loader and MoltenVK, so installed copies can run without Homebrew.
+Open `target/release/Zeus 2.app` or double-click a `.zcart`. **File → Open Cartridge** and dragging a cartridge onto the window work too. **Add Games Folder** adds a folder to the shelf. **Add Backup Folder** selects a writable destination for the backup and restore controls. **Forget Folders** clears saved grants. Unmounted folders can be restored at the next launch. The terminal tools remain `target/release/zeus2` and `target/release/zeus-cart`. Keep `Zeus 2 CLI.app` beside the launcher. SDL3 uses Cocoa and CoreAudio. Both hosts bundle the Vulkan loader and MoltenVK. Their pinned sources and dependencies are built with `-Os` on first use, then cached. Installed copies can run without Homebrew.
 
 To migrate, close the previous player. In a new Finder library, before playing, choose **File → Import Previous Library**. Select your previous `~/Library/Application Support/Zeus 2` folder (use Shift-Command-G in the panel to enter the path). Zeus checks a staged copy of the settings and saves, including undo sets, and copies screenshots. Reopen the app after it closes, then add the folders containing your games. The source stays intact and the terminal library continues to work independently. Import does not merge profiles.
 
@@ -366,7 +366,7 @@ The first command times the interval to the first byte of `--version` output, su
 <details>
 <summary>Comparing builds</summary>
 
-Run `tools/build.py` with `--opt s` and `--opt z`. The binaries are in `$CARGO_TARGET_DIR/dist-{s,z}/<target>/release/`, with `target` as the default root. A GCC version without `-Oz` uses `-Os` for C and C++ in the Rust `-Oz` candidate. Use `--opt 2` for the optional Pi performance comparison.
+Run `tools/build.py` with `--opt s` and `--opt z`. The binaries are in `$CARGO_TARGET_DIR/dist-{s,z}/<target>/release/`, with `target` as the default root. A GCC version without `-Oz` uses `-Os` for C and C++ in the Rust `-Oz` candidate. Use `--opt 2` for the optional Pi performance comparison. The comparison modes reuse the same size-optimized V8 and macOS Vulkan libraries.
 
 Run the benchmark on the target machine. For the Pi commands below, copy the candidates into one directory as `zeus2-s`, `zeus2-z` and `zeus2-2` alongside [benchmark.py](tools/benchmark.py), [checked_zstd.py](tools/checked_zstd.py) and the `stress.zcart` built by the example check.
 
@@ -376,9 +376,9 @@ python3 benchmark.py --s zeus2-s --z zeus2-z --o2 zeus2-2 --cart stress.zcart --
 python3 benchmark.py --s zeus2-s --z zeus2-z --o2 zeus2-2 --cart stress.zcart --seconds 6 --display-refresh --output window.json
 ```
 
-To compare two releases built with the same flags, substitute `--baseline path/to/previous-player` for `--z zeus2-z`.
+To compare two releases built with the same flags, substitute `--baseline path/to/previous-player` for `--z zeus2-z`. Add `--fullscreen` to a display run with `--seconds` to watch the comparison. For asynchronous cartridges such as JavaScript Stress, use `--headless-seconds 5` to count completed pictures over five seconds of play. Some input ticks can pass while a worker is busy without producing a picture.
 
-Each candidate warms up once. Five measured rounds rotate the order. The script selects the lowest median elapsed time headlessly or the highest median FPS in a window, breaking ties by file size. Only `--stage` copies the winner. Measurements and all five samples are written as JSON. Tests use private temporary settings and saves.
+Each candidate warms up once. Five measured rounds rotate the order. The script selects the lowest median elapsed time for a fixed number of frames or the highest median FPS for timed runs, breaking ties by file size. Only `--stage` copies the winner. Measurements and all five samples are written as JSON. Tests use private temporary settings and saves.
 
 </details>
 

@@ -74,13 +74,14 @@ RES=$NEW/clang-resource-dir
 LLVM=$WORK/llvm-src
 LIBC=$WORK/wasi-libc64
 
-# What wasi-sdk's cmake gives every project it builds (`default_cmake_args`).
+# Use wasi-sdk's target settings and optimize the guest libraries for size.
 # Platform/WASI.cmake is the release's own, in share/cmake.
 cmake_args=(
     -G "Unix Makefiles"
     -DCMAKE_BUILD_TYPE=RelWithDebInfo
-    -DCMAKE_C_FLAGS_RELWITHDEBINFO="-O2 -fvectorize -fslp-vectorize -DNDEBUG"
-    -DCMAKE_CXX_FLAGS_RELWITHDEBINFO="-O2 -fvectorize -fslp-vectorize -DNDEBUG"
+    -DCMAKE_C_FLAGS_RELWITHDEBINFO="-Os -DNDEBUG"
+    -DCMAKE_CXX_FLAGS_RELWITHDEBINFO="-Os -DNDEBUG"
+    -DCMAKE_ASM_FLAGS_RELWITHDEBINFO="-Os -DNDEBUG"
     -DCMAKE_SYSTEM_NAME=WASI
     -DCMAKE_SYSTEM_VERSION=1
     -DCMAKE_SYSTEM_PROCESSOR=wasm64

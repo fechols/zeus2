@@ -11,8 +11,13 @@ rustflags = ["-C", "target-cpu=x86-64-v3"]
 [target.aarch64-unknown-linux-gnu]
 rustflags = ["-C", "target-cpu=cortex-a76"]
 
+[target.aarch64-apple-darwin]
+rustflags = ["-C", "target-cpu=apple-m1"]
+
 [env]
-RUSTY_V8_ARCHIVE = { value = "target/zeus-v8/158.1.0", relative = true }
+RUSTY_V8_ARCHIVE = { value = "target/zeus-v8/158.1.0-os-v1", relative = true }
+CFLAGS_aarch64_apple_darwin = "-Os -mcpu=apple-m1"
+CXXFLAGS_aarch64_apple_darwin = "-Os -mcpu=apple-m1"
 CMAKE_TOOLCHAIN_FILE_aarch64_apple_darwin = { value = "tools/sdl-macos.cmake", relative = true }
 CFLAGS_x86_64_pc_windows_msvc = "/O1 /Os /arch:AVX2"
 CXXFLAGS_x86_64_pc_windows_msvc = "/O1 /Os /arch:AVX2"

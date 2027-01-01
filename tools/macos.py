@@ -9,12 +9,13 @@ import shutil
 import subprocess as sp
 import tempfile
 
+import macos_runtime
+
 ROOT = Path(__file__).resolve().parents[1]
 ID = "io.github.fechols.zeus2"
 VERSION = re.search(r'^version = "([^"]+)"', (ROOT / "Cargo.toml").read_text(), re.M)[1]
 APP = "Zeus 2.app"
 CLI = "Zeus 2 CLI.app"
-BREW = Path("/opt/homebrew/opt")
 RUNTIME = {"vulkan-loader": "libvulkan.dylib", "molten-vk": "libMoltenVK.dylib"}
 
 
@@ -41,6 +42,7 @@ class Build:
     def __init__(self, temp, distribute):
         self.temp = temp
         self.identity = identity(distribute)
+        self.runtime = macos_runtime.ensure()
         self.timestamp = "--timestamp" if distribute else "--timestamp=none"
 
     def sign(self, target, entitlements=()):
@@ -59,15 +61,15 @@ class Build:
     def vulkan(self, contents):
         libs = contents / "Frameworks"
         libs.mkdir()
-        for pkg, name in RUNTIME.items():
+        for name in RUNTIME.values():
             lib = libs / name
-            shutil.copyfile(BREW / pkg / "lib" / name, lib)
+            shutil.copyfile(self.runtime / name, lib)
             lib.chmod(0o755)
             run("install_name_tool", "-id", "@rpath/" + name, lib)
             self.sign(lib)
         manifest = contents / "Resources/vulkan/icd.d/MoltenVK_icd.json"
         manifest.parent.mkdir(parents=True, exist_ok=True)
-        data = json.loads((BREW / "molten-vk/etc/vulkan/icd.d/MoltenVK_icd.json").read_text())
+        data = json.loads((self.runtime / "MoltenVK_icd.json").read_text())
         data["ICD"]["library_path"] = "../../../Frameworks/libMoltenVK.dylib"
         manifest.write_text(json.dumps(data, indent=2))
 
@@ -97,8 +99,8 @@ class Build:
                 if not notice.exists():
                     notices("zeus2", notice)
                 shutil.copyfile(notice, resources / notice.name)
-            for pkg, name in (("vulkan-loader", "LICENSE.txt"), ("molten-vk", "LICENSE")):
-                shutil.copyfile(BREW / pkg / name, resources / (pkg + "-LICENSE.txt"))
+            for pkg in RUNTIME:
+                shutil.copy2(self.runtime / (pkg + "-LICENSE.txt"), resources)
             if identifier in (ID, ID + ".tests.gui"):
                 ent.extend(["files.user-selected.read-write", "files.bookmarks.app-scope"])
                 self.icon(resources)

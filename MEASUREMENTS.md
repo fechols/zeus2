@@ -1,14 +1,96 @@
 # Zeus 2 release measurements
 
+## Size-optimized player with Rapier
+
+December 31, 2026. These [integrated builds](https://github.com/fechols/zeus2/commit/17428d5ecc0c27d3d9f7f967d8265a101fcbaabc) include Rapier 0.36.1 for both 2D and 3D, Three.js r188 and sandboxed V8. The player, the separate packer and their bundled dependencies use `-Os` or Rust `opt-level=s`. The build checks the compiler flags and the linked V8 archive. All sizes are in bytes.
+
+| Platform | Linked player | UPX player | zeus-cart | Player Rust libraries | Native compile commands |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Windows x64 | 62,396,416 | 21,972,480 | 5,446,144 | 283 | 721 |
+| Linux x64 | 65,314,016 | 22,229,056 | 4,068,648 | 280 | 762 |
+| Raspberry Pi 5 | 64,830,304 | 20,864,476 | 3,881,584 | 279 | 771 |
+
+Compared with the [earlier Rapier build](#native-rapier-on-windows), the Windows player saved 6,156,800 bytes before packing and 1,313,792 bytes after packing. The [controlled comparison below](#optimizing-the-distribution-for-size) predates the addition of physics and isolates the effect of switching V8.
+
+Windows and Linux each passed 220 workspace tests. The C and C++ physics examples passed with both memory widths and one and two ranks on both desktops. Rust passed on wasm32 on both desktops and wasm64 in WSL. All three targets ran the same 15 cartridges, including the physics worklet tests and the Wasm and JavaScript variants of Spin and Stress. On the Pi, Twin Gravity rendered 240 frames, and the concurrent 2D and 3D test reached tick 240 in both worlds with 256 bodies each.
+
+## Optimizing the distribution for size
+
+December 31, 2026. The two builds used the same Zeus 2 sources at [`82562ec`](https://github.com/fechols/zeus2/commit/82562ec1ca997fc883799df830216bb4881720bd), the same size-optimized Rust and native dependencies, and the same UPX 5.3.1 options. Only V8 changed. The comparison build used the project's previous `-O2` archives. The new build used [sandboxed V8 158.1.0 built with `-Os`](https://github.com/fechols/zeus2/releases/tag/v8-158.1.0-os-v1), including the snapshot generator, compiler, C++ bindings and Rust components. Both configurations have pointer compression and the V8 sandbox enabled. Runtime JIT code is outside these compiler settings.
+
+All sizes are bytes. The separate `zeus-cart` executable has no V8 dependency and stays unpacked. Each UPX round trip reproduced the linked player byte for byte.
+
+| Platform | Linked, old V8 | Linked, new V8 | Packed, old V8 | Packed, new V8 | Packed savings | zeus-cart |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Windows x64 | 63,932,416 | 57,776,640 | 21,672,448 | 20,360,704 | 1,311,744 (6.1%) | 5,427,200 |
+| Linux x64 | 67,628,128 | 61,041,888 | 21,854,248 | 20,621,680 | 1,232,568 (5.6%) | 4,049,608 |
+| Raspberry Pi 5 | 64,240,480 | 61,291,360 | 20,389,112 | 19,422,108 | 967,004 (4.7%) | 3,861,104 |
+
+Windows and Linux target x86-64-v3. The Pi build was cross-compiled for Cortex-A76 in WSL. The player audits checked 721, 762 and 771 C and C++ commands respectively and the Rust flags for 257, 254 and 253 target libraries, including the rebuilt standard library. The packer audits checked 333, 336 and 335 native compile commands. The wasm64 guest library build used `-Os` on all 2,093 commands.
+
+### Linked code and build cache
+
+The `.text` section holds machine code. We used its virtual size in the Windows PE header and the section sizes from `size -A -d` on the Linux and Pi ELF files, before packing. The two rightmost columns give the sizes of the uncompressed V8 static libraries in the build cache. They include object files and metadata the linker can discard. The cache takes more disk space even though all three players are smaller.
+
+| Platform | Previous .text | New .text | Code saved | Previous V8 archive | New V8 archive |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Windows x64 | 42,692,806 | 36,649,222 | 6,043,584 (14.2%) | 250,024,770 | 301,157,774 |
+| Linux x64 | 42,239,568 | 35,014,224 | 7,225,344 (17.1%) | 177,053,164 | 194,768,222 |
+| Raspberry Pi 5 | 38,536,460 | 34,520,716 | 4,015,744 (10.4%) | 175,819,906 | 201,174,030 |
+
+### Stress playback
+
+Each pair used the same packed Stress cartridge and an empty data directory per build. [The benchmark](tools/benchmark.py) ran one warmup and five measured runs per build, alternating order. Each run used `--headless-seconds 5`. The JavaScript game can wait for its workers without presenting a picture, so the rate counts completed pictures over actual play time. Each sample required audio, a changing image and zero reported errors or undeclared pipelines. The results are medians. Paired values show the old V8 first. Startup measures time to first picture inside the player.
+
+| Test host | Game | Old pictures/s | New pictures/s | Startup ms | Frame p95 ms |
+| --- | --- | ---: | ---: | ---: | ---: |
+| Windows, RTX 5080 | Wasm | 436.03 | 440.18 | 353 / 347 | 3.19 / 3.13 |
+| Windows, RTX 5080 | JavaScript | 263.14 | 258.99 | 394 / 402 | 4.75 / 4.81 |
+| WSL, llvmpipe | Wasm | 14.95 | 14.93 | 416 / 408 | 68.22 / 68.10 |
+| WSL, llvmpipe | JavaScript | 14.01 | 14.06 | 452 / 458 | 73.31 / 71.78 |
+| Pi 5, V3D | Wasm | 96.97 | 97.05 | 158 / 157 | 10.76 / 10.30 |
+| Pi 5, V3D | JavaScript | 79.98 | 81.29 | 224 / 225 | 13.82 / 13.80 |
+
+The Windows tests used the hardware Vulkan driver. WSL used Mesa software rendering. The Pi tests ran on a physical 2 GB Raspberry Pi 5. Small differences in these short runs can reflect normal variation.
+
+### Pi 5 code size and fullscreen playback
+
+The Pi player saved **3.83 MiB of code**. The unwind tables (`.eh_frame` and `.eh_frame_hdr`) grew by 1,102,640 bytes. The whole linked file shrank by 2,949,120 bytes. On the test Pi, Linux reported 64 KiB of instruction cache and 512 KiB of L2 per core with 2 MiB of shared L3. The code reduction is 1.91 times the L3 capacity. How much code executes frequently depends on the game.
+
+For a fixed 120 pictures of Wasm Stress, both packed players produced the same first image. The median elapsed time went from 1,397 to 1,387 ms, startup from 159 to 158 ms and frame p95 from 10.92 to 10.70 ms.
+
+For fullscreen playback, both packed players drew at 1280 x 720 on a 1920 x 1080 display. We used `--seconds 12 --fullscreen --display-refresh` with the same warmup and alternating order as above. The player excludes the first two seconds after the first picture from display timing. Pairs show medians with the previous V8 first. Underruns are totals across all five measured runs.
+
+| Game | Previous FPS | New FPS | Picture interval p50 ms | Picture interval p95 ms | Audio underruns |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Wasm | 54.60 | 54.80 | 17.35 / 17.30 | 29.27 / 29.26 | 1 / 0 |
+| JavaScript | 52.21 | 52.09 | 17.90 / 17.95 | 28.44 / 28.85 | 0 / 0 |
+
+The Pi reported no throttling (`vcgencmd get_throttled` returned `0x0`). Both players logged a Mesa file-open diagnostic with an empty path. The player reports identified V3D 7.1.10.2 with Mesa 26.2.8 and recorded zero game errors and zero undeclared pipelines in every run.
+
+### Pi 5 instruction-cache counters
+
+We repeated the fullscreen comparison using the unpacked players to exclude UPX startup. The Pi's Cortex-A76 counters covered user-space execution in the player and its descendants from launch to exit, including V8, generated code, rendering, and startup. A title card identified each game and build before the measured process started. There was one warmup and five measured runs per game and build, alternating order. All four events ran for the full counting interval. The maximum temperature sampled after a run was 76.0 degrees Celsius, with no throttling reported.
+
+Each entry is a median of per-run values, with the previous V8 first. We read `l1i_cache_refill`, `l1i_cache`, `inst_retired` and `cpu_cycles` via Linux `perf_event_open` using the event numbers in `/sys/bus/event_source/devices/armv8_cortex_a76/events`. Refills per picture use `pictures_submitted` to include the two seconds of play excluded from FPS. All rates cover the whole process tree.
+
+| Game | L1 instruction refills per picture | Change | Refills per 1,000 instructions | Refills / cache accesses | FPS |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Wasm | 100,291 / 94,626 | -5.65% | 6.01 / 5.73 | 1.83% / 1.77% | 55.20 / 54.70 |
+| JavaScript | 558,374 / 536,282 | -3.96% | 8.70 / 8.39 | 2.97% / 2.89% | 51.94 / 51.62 |
+
+Both games had fewer median refills per picture with the smaller player. The fullscreen FPS differences were below 1%. The baseline Wasm player had one audio underrun in these measured runs. The other runs had none.
+
 ## Native Rapier on Windows
 
-December 31, 2026. The integrated x86-64-v3 Windows player at `49dce43`
-with Rapier 0.36.1 in both dimensions, the Three.js r188 subset and V8
-158.1.0 measured **68,555,264 bytes** before UPX and **23,287,808 bytes**
-after packing. The earlier Rapier build based on `82562ec` measured
-68,553,216 and 23,286,272 bytes respectively. Run `python tools/build.py --out target/dist` to reproduce
-the size check and exact unpacking verification. The Rust player and
-Rapier use `-Os`. The separate V8 archive uses `-O2` with vectorization.
+December 31, 2026. The Windows x86-64-v3 build based on `82562ec`
+included Rapier 0.36.1 for both dimensions, the Three.js r188 subset and V8
+158.1.0. It measured **68,553,216 bytes** before UPX and **23,286,272 bytes**
+after packing. The V8 integration branch at `49dce43` measured 68,555,264
+and 23,287,808 bytes respectively. Both builds used `-Os` for the Rust
+player and Rapier and the previous `-O2` V8 archive with vectorization.
+See the [size-optimized build](#size-optimized-player-with-rapier) for
+the results with `-Os` applied to V8 as well.
 
 The [overlap check](tests/js/physics-overlap/main.js) submits 240 steps
 in two worlds with 256 dynamic bodies each. V8 samples the published
@@ -64,7 +146,7 @@ December 31, 2026. We built the players from `d94886c` with the [1 GiB JavaScrip
 | Linux x86-64-v3 | 67,370,080 | 21,778,236 |
 | Pi 5 AArch64 | 63,978,336 | 20,316,484 |
 
-These results cover the V8 branch before the Three.js and native Rapier merge. The build now reports unpacked and packed sizes without enforcing the former 69,000,000-byte Windows limit.
+These results used the earlier `-O2` V8 archive on the V8 branch before the Three.js and native Rapier merge. The build now reports unpacked and packed sizes without enforcing the former 69,000,000-byte Windows limit.
 
 ~~~sh
 python tools/build.py --out target/dist
