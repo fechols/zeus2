@@ -68,8 +68,13 @@ def movies(tmp, native):
         clash = subprocess.run([*play, "--profile", "--frame-log", symbols], capture_output=True, timeout=15)
         assert clash.returncode and b"conflicting output" in clash.stderr
         assert symbols.read_bytes() == original
-        report = json.loads(run(*play, "--seconds", "8", "--profile"))
-        assert "Native movie passed" in report["log"] and report["audio_peak"] > 0, report
+        # A symbolized profile can push the game's last message out of the
+        # report's 2 KiB log tail. Check the launcher's full console stream.
+        movie = subprocess.run([*play, "--seconds", "8", "--profile"], cwd=ROOT,
+                               capture_output=True, timeout=90, check=True)
+        report = json.loads(movie.stdout)
+        assert b"Native movie passed" in movie.stderr, movie.stderr.decode(errors="replace")
+        assert report["end_reason"] == "game_exit" and not report["errors"] and report["audio_peak"] > 0, report
 
 
 def recording(tmp):
