@@ -6,6 +6,8 @@ Use an Apple silicon Mac with macOS 27 and Xcode 27 or newer. See the [setup ins
 
 Run `sh tools/macos.sh build` in the checkout. The distribution build compiles the player, cartridge packer and their dependencies with `-Os` for Apple M1. It rebuilds the Rust standard library and caches sandboxed V8 and its bindings. [The Vulkan build](../tools/macos_runtime.py) checks the SHA-256 hashes of the Vulkan loader, MoltenVK and their dependency sources, audits the CMake compiler commands and caches the arm64 libraries, driver manifest and licenses under `~/.cache/zeus2` or `ZEUS_BUILD_CACHE`. Changes to its source pins, Xcode, the SDK, Clang or CMake invalidate that cache.
 
+The [sandboxed V8 release](https://github.com/fechols/zeus2/releases/tag/v8-158.1.0-os-v1) includes an Apple M1 archive and matching Rust bindings. A source build initializes PartitionAlloc's address space before V8 checks the low-address guard region. The standalone probe links CoreFoundation and Security for PartitionAlloc's JIT entitlement checks. Both the probe and the player require `--sandbox-prohibit-insecure-mode`.
+
 To check the unsigned components separately, run `python3 tools/macos_runtime.py`, `python3 tools/build.py --no-bundle` and `python3 tools/build.py --cart` on the Mac.
 
 The assembly step builds two hosts in `target/release`, embeds the loader, MoltenVK and notices, signs the nested code from the inside out and checks the bundle seals. It uses an Apple Development identity. Set `ZEUS_SIGN_IDENTITY` to its SHA-1 fingerprint if more than one matches.

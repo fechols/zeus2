@@ -229,7 +229,7 @@ On a cache miss, the script tries the pinned [`v8-158.1.0-os-v1` release](https:
 
 ### Apple silicon macOS
 
-The first Apple silicon build compiles and caches sandboxed V8 from source. [Verification of the signed V8 player](RELEASE_REVIEW.md#javascript-parity) is still pending.
+The Apple silicon build uses the same verified V8 cache as the other platforms. The [macOS sandbox probe](https://github.com/fechols/zeus2/actions/runs/53059926523/job/164302175475) runs with strict sandbox checks. [Verification of the signed V8 player](RELEASE_REVIEW.md#javascript-parity) is still pending.
 
 Target macOS 27 or later on Apple silicon. Install Xcode 27, Rustup, Python 3 and Homebrew under `/opt/homebrew`. In Xcode, sign in and create an **Apple Development** signing certificate with its private key on this Mac. With several valid identities, set `ZEUS_SIGN_IDENTITY` to the chosen fingerprint from `security find-identity -v -p codesigning`. Run from a native arm64 terminal.
 

@@ -51,6 +51,10 @@ PUBLISHED = {
         "librusty_v8_ptrcomp_sandbox_release_aarch64-unknown-linux-gnu.a": "606fc48d6bae0037e4601e7812b9c26dcff6075bb5e3433aace71b2449862fa2",
         "src_binding_ptrcomp_sandbox_release_aarch64-unknown-linux-gnu.rs": "8be463a3276fef829c03ad64522ceb5c3aa11400ca37cca40b4be3fd9de9208a",
     },
+    MACOS: {
+        "librusty_v8_ptrcomp_sandbox_release_aarch64-apple-darwin.a": "dfbde042b3ccc008122c7150ac19b1500460c7626b80e41f86f7e8ed654951c9",
+        "src_binding_ptrcomp_sandbox_release_aarch64-apple-darwin.rs": "0ab1c5e8ff52a493a122fe616fc0036a1790c9122652605376c7fed665c0ab22",
+    },
 }
 
 

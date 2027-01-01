@@ -14,6 +14,10 @@ Compared with the [earlier Rapier build](#native-rapier-on-windows), the Windows
 
 Windows and Linux each passed 220 workspace tests. The C and C++ physics examples passed with both memory widths and one and two ranks on both desktops. Rust passed on wasm32 on both desktops and wasm64 in WSL. All three targets ran the same 15 cartridges, including the physics worklet tests and the Wasm and JavaScript variants of Spin and Stress. On the Pi, Twin Gravity rendered 240 frames, and the concurrent 2D and 3D test reached tick 240 in both worlds with 256 bodies each.
 
+## Apple silicon V8
+
+On December 31, 2026, two independent Apple silicon builds on [the distribution branch](https://github.com/fechols/zeus2/actions/runs/53057329776/job/164293661680) and [master](https://github.com/fechols/zeus2/actions/runs/53059926523/job/164302175475) initialized a V8 isolate with `--sandbox-prohibit-insecure-mode` and passed the compiler checks for `-Os` and `apple-m1`. The resulting static archives matched byte for byte (131,035,176 bytes, 1,950 arm64 Mach-O objects). The Rust bindings also matched (41,139 bytes). These are build-cache sizes. Signed app and display checks require an Apple development identity and a desktop session.
+
 ## Optimizing the distribution for size
 
 December 31, 2026. The two builds used the same Zeus 2 sources at [`82562ec`](https://github.com/fechols/zeus2/commit/82562ec1ca997fc883799df830216bb4881720bd), the same size-optimized Rust and native dependencies, and the same UPX 5.3.1 options. Only V8 changed. The comparison build used the project's previous `-O2` archives. The new build used [sandboxed V8 158.1.0 built with `-Os`](https://github.com/fechols/zeus2/releases/tag/v8-158.1.0-os-v1), including the snapshot generator, compiler, C++ bindings and Rust components. Both configurations have pointer compression and the V8 sandbox enabled. Runtime JIT code is outside these compiler settings.
