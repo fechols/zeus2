@@ -1,5 +1,49 @@
 # Zeus 2 release measurements
 
+## V0.3 player tests
+
+January 1, 2027. The [release checks](RELEASE_REVIEW.md#030-release) used the same prepacked cartridges for Windows, Linux and Raspberry Pi 5. The 33 functional cartridge hashes matched across all three runs. The table pairs each native SDK example with its JavaScript version. Each column gives **native / JavaScript** for a six-second windowed run. The interval is the 95th percentile between presentations. Counts are per run.
+
+| System | Example | FPS | Interval p95 (ms) | Missed inputs | Audio underruns |
+| --- | --- | ---: | ---: | ---: | ---: |
+| RTX 5080 | Automaton | 60.09 / 60.07 | 17.12 / 17.26 | 0 / 0 | 0 / 0 |
+| RTX 5080 | Orrery | 60.15 / 60.01 | 17.23 / 17.20 | 0 / 0 | 0 / 0 |
+| RTX 5080 | Spin | 60.11 / 60.13 | 17.37 / 17.11 | 0 / 0 | 0 / 0 |
+| RTX 5080 | Sprites | 60.02 / 60.06 | 17.14 / 17.30 | 0 / 0 | 0 / 0 |
+| RTX 5080 | Video | 60.12 / 60.12 | 17.40 / 17.23 | 0 / 0 | 0 / 0 |
+| RTX 5080 | Stress | 60.10 / 60.17 | 18.41 / 17.81 | 0 / 0 | 0 / 0 |
+| Pi 5 | Automaton | 60.00 / 59.73 | 16.74 / 16.79 | 0 / 1 | 0 / 0 |
+| Pi 5 | Orrery | 59.97 / 59.98 | 16.75 / 16.76 | 0 / 2 | 0 / 0 |
+| Pi 5 | Spin | 59.98 / 59.98 | 16.76 / 16.76 | 0 / 0 | 0 / 0 |
+| Pi 5 | Sprites | 59.98 / 59.99 | 16.75 / 16.83 | 0 / 0 | 0 / 0 |
+| Pi 5 | Video | 59.99 / 59.99 | 17.39 / 16.93 | 0 / 0 | 0 / 0 |
+| Pi 5 | Stress | 59.75 / 58.03 | 18.92 / 20.63 | 0 / 1 | 0 / 0 |
+| WSL software Vulkan | Automaton | 90.25 / 92.00 | 13.30 / 13.28 | 6 / 2 | 0 / 0 |
+| WSL software Vulkan | Orrery | 53.66 / 51.80 | 20.64 / 22.18 | 2 / 1 | 0 / 0 |
+| WSL software Vulkan | Spin | 187.94 / 184.58 | 6.20 / 6.24 | 0 / 1 | 0 / 0 |
+| WSL software Vulkan | Sprites | 18.81 / 18.77 | 60.67 / 62.09 | 42 / 39 | 0 / 0 |
+| WSL software Vulkan | Video | 99.83 / 100.35 | 11.69 / 11.54 | 13 / 10 | 0 / 0 |
+| WSL software Vulkan | Stress | 13.72 / 12.91 | 78.33 / 85.61 | 29 / 45 | 1 / 0 |
+
+WSL used llvmpipe (Mesa 23.2.1, LLVM 15.0.7). Its displayed rates and misses reflect software rendering and WSLg. The hardware runs used the RTX 5080 on Windows and the Pi 5’s V3D 7.1.10.2 under Wayland.
+
+### Sustained Chopper 2 flights
+
+On the 2 GB Pi 5, the v0.2.1 and v0.3 players alternated for four 900-second fullscreen runs of Chopper 2 v0.2.2. All runs used 1920 × 1080 at 60 Hz, HDMI audio, shared presentation and four Turbo ranks. The cartridge counters below exclude two five-second warm-up windows per run. Player input and audio counters cover the full run.
+
+| Run | FPS | p95 / p99 (ms) | Controls / world / flight (Hz) | Rendering (FPS) | Input gaps | Missed PCM frames | Missed inputs | Underruns | Peak worker (MiB) |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 1 · v0.2.1 | 59.85 | 18.67 / 20.83 | 119.90 / 59.95 / 119.90 | 59.85 | 85 | 192 | 96 | 4 | 881.1 |
+| 2 · v0.3 | 59.81 | 16.96 / 19.75 | 119.99 / 60.00 / 119.99 | 59.82 | 5 | 0 | 54 | 1 | 975.7 |
+| 3 · v0.2.1 | 59.82 | 19.23 / 21.18 | 119.91 / 59.95 / 119.91 | 59.82 | 82 | 288 | 84 | 1 | 965.3 |
+| 4 · v0.3 | 59.90 | 17.74 / 20.52 | 120.00 / 60.00 / 120.00 | 59.90 | 0 | 0 | 58 | 3 | 942.1 |
+
+Across two runs each, presentation averaged 59.84 FPS on v0.2.1 and 59.85 on v0.3. The mean p95 interval fell from 18.95 to 17.35 ms. Host input misses fell from 180 to 112. The cartridge reported 167 input gaps in 354 measured windows on v0.2.1 and five in 353 on v0.3. All five were in the first v0.3 flight, in windows 8, 131 and 134. Missed PCM frames in those windows and the rest of the measured v0.3 flights totaled zero, down from 480. The last flight did miss 64 PCM frames during warm-up.
+
+The first picture took longer on v0.3, averaging 5.96 seconds compared with 4.22. Its longest presentation interval was 75.51 ms, compared with 65.42 ms for v0.2.1. The player reported four audio queue underruns on v0.3 and five on v0.2.1. In each v0.3 run the first underrun came about 0.16 seconds after game audio began, near the first picture. The reports give only the time of the first underrun. These counters cannot establish audible quality.
+
+No throttling flags appeared. The maximum temperature was 76 °C. The worker used up to 126.3 MiB of swap in run 1 and 78.4 MiB in run 4. The separate Pi memory checks passed four ranks of 128 MiB, two ranks of 256 MiB and one rank of 640 MiB with no worker swap. Peak worker memory for those checks was 687.0, 646.7 and 754.8 MiB respectively. An over-budget allocation failed safely, a smaller allocation succeeded and the game relaunched.
+
 ## Size-optimized player with Rapier
 
 December 31, 2026. These [integrated builds](https://github.com/fechols/zeus2/commit/17428d5ecc0c27d3d9f7f967d8265a101fcbaabc) include Rapier 0.36.1 for both 2D and 3D, Three.js r188 and sandboxed V8. The player, the separate packer and their bundled dependencies use `-Os` or Rust `opt-level=s`. The build checks the compiler flags and the linked V8 archive. All sizes are in bytes.

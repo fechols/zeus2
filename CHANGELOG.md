@@ -2,7 +2,7 @@
 
 ## 0.3.0
 
-Zeus 2 V0.3 brings JavaScript, wasm64 and new development tools to the Windows x64, Linux x64 and Raspberry Pi 5 players. The SDK includes the packer for each platform. Existing wasm32 cartridges and their saves continue to work.
+January 1, 2027. [Zeus 2 V0.3](https://github.com/fechols/zeus2/releases/tag/v0.3) brings JavaScript, wasm64 and new development tools to the Windows x64, Linux x64 and Raspberry Pi 5 players. The SDK includes the packer for each platform. Existing wasm32 cartridges and their saves continue to work. See the [release review](RELEASE_REVIEW.md#030-release) for hardware coverage.
 
 - The [debugging guide](sdk/development.md) covers JavaScript inspection, LLDB, the VS Code extension and full-width wasm64 memory inspection over DAP. Only explicit debugger flags open a loopback listener in the launcher. Cartridge workers stay offline.
 - Record an input and timing trace with `--record`. Include starting saves only with `--record-saves`. Replay writes go to temporary storage.
@@ -10,12 +10,11 @@ Zeus 2 V0.3 brings JavaScript, wasm64 and new development tools to the Windows x
 - Save a controller layout with each profile. Assign profiles or guests to four ports for the session while the primary profile keeps the saves.
 - Stream FLAC, Ogg Vorbis and Ogg Opus. Package AV1 video, alternate audio tracks and subtitles together with `zeus-cart film` for synchronized playback.
 - The [Three.js r188 subset](sdk/three.md) adds scene graphs, animation, editable glTF scenes and native rendering. Try the Orrery and Automaton examples.
-
 - Native Rapier 2D and 3D physics runs asynchronously for JS, C, C++ and Rust. The [physics guide](sdk/physics.md) covers stepping, snapshots, queries, contact hooks, controllers, joints and deformables. Try [Twin Gravity](sdk/examples/js-physics/game/main.js).
 - V8 replaces Zap in the standalone player. Existing ZCART3 wasm32 cartridges still run. Native wasm64 cartridges use a 64-bit host ABI with threaded C, C++ and Rust SDKs.
 - JavaScript cartridges use ES modules, local assets and saves, WebGPU with declared SPIR-V, native drawings, audio and AV1. They can load approved Wasm helpers of either width, pass shared buffers to Workers and run audio processors in isolated worklets.
 - Turbo supports JavaScript, wasm32 and wasm64 with a private isolate per rank. The SDK includes a JS starter, Worker and Turbo examples, and setup scripts for the memory64 toolchain.
-- The boot and loading screens credit V8 below the Zeus logo. The player stays self-contained. See [player sizes](MEASUREMENTS.md#v8-player-sizes).
+- The boot and loading screens credit V8 below the Zeus logo. The player stays self-contained. See [player sizes](README.md#player-sizes).
 
 ## 0.2.1
 

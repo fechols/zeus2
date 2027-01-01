@@ -1,5 +1,29 @@
 # Zeus 2 release review
 
+## 0.3.0 release
+
+January 1, 2027. The [v0.3 downloads](https://github.com/fechols/zeus2/releases/tag/v0.3) cover Windows x64, Linux x64 and Raspberry Pi 5 ARM64. The candidate at [`95ebb03`](https://github.com/fechols/zeus2/commit/95ebb03c89dd6a8e581abc881fc9c944f55fe52d) used the size-optimized, sandboxed V8 libraries. The build verified their SHA-256 digests and the compiler settings. See the [paired measurements](MEASUREMENTS.md#v03-player-tests).
+
+| Target | Packed bytes | Checks |
+| --- | ---: | --- |
+| Windows x64 | 22,741,504 | RTX 5080 with driver 621.47. The 15-rank Chopper 2 check passed flight, controls and the v0.2.1 save upgrade. All six native and JavaScript display pairs ran without missed inputs or audio underruns. |
+| Linux x64 | 22,992,072 | Ubuntu 22.04 under WSL with Mesa software Vulkan. Examples, usability, audio, developer checks, both guest widths, high memory, Rapier, large JavaScript heaps and packaged SDK tests passed. |
+| Raspberry Pi 5 | 21,580,508 | Cortex-A76 cross-build from Ubuntu 22.04. The 2 GB board passed memory, four-rank Turbo, corruption, isolation and Chopper 2 compatibility checks on Debian 13 with Wayland and HDMI audio. |
+
+Windows and Linux each passed 232 workspace tests with three ignored. The [extended Linux workflow](https://github.com/fechols/zeus2/actions/runs/53165998758) ran the high-address and large-heap cases on the candidate. Its `linux-widths-95ebb03c89dd6a8e581abc881fc9c944f55fe52d` artifact contains the width, physics and JavaScript logs. Both generated Rust bindings matched. The SDK included both support libraries and the VS Code extension. On Windows and Linux we extracted the archives into paths with spaces, built and validated C, C++23, Rust and JavaScript starters and played each for 20 frames. Both source workspaces resolved with `cargo metadata --locked --offline`.
+
+VS Code hit a source breakpoint and read and wrote memory above 4 GiB in the packed Windows player. A separate DAP client verified a write watchpoint there. LLDB hit a C breakpoint and detached. JavaScript inspection, debugger and pause overlap, isolated replay saves, audio streaming and multilingual movie tests passed. The native movie check reads its pass marker from the full console stream because a symbolized profile can fill the report's 2 KiB log tail.
+
+Windows and Pi passed the display tests with shared pictures and copy mode, including double and triple buffering. The pause menu now has a controller layout row between Aspect and Quit. The display script wraps past that row and verifies the selected aspect after relaunch. On the Pi, Mesa again logged a file-open error with an empty path in four Flight comparisons and three display checks. All four renders matched their expected pairs and the display assertions passed.
+
+All 56 prepacked cartridges had identical SHA-256 digests on the three systems. Windows and Pi passed the hardware collections with the original Chopper 2 v0.2.2 cartridge and v0.2.1 player. The four Pi flights ran for 15 minutes each. Presentation averaged 59.85 FPS on v0.3, and the first picture took 1.74 seconds longer on average than v0.2.1. The first audio underrun in each candidate run was close to the first picture. No thermal or power flags appeared.
+
+**Coverage limits.** This release accepts WSL and hosted software Vulkan tests for Linux x64. Native Linux x64 display, graphics and audio remain open. The three-target hardware verification command still requires native Linux evidence. Physical four-pad assignment, motion, vibration, touch and listening for device-specific audio glitches remain hands-on checks. Apple silicon has no download in this release.
+
+The real-time Chopper 2 test timed out on WSL. In separate diagnostics with a 105-second frame timeout, v0.3 produced six changing pictures and nonzero audio on both four and 15 ranks. The previous release presented seven and six pictures respectively. Both players logged late audio. With a clean v0.2.1 Windows save, the v0.3 Linux player honored the disabled radio setting. Software rendering was too slow to check the saved frame rate or the full control sequence. These runs do not count as hardware parity evidence.
+
+The dated development reviews below describe earlier builds and the procedures used to test them.
+
 ## Developer tools and replay
 
 January 1, 2027. Windows x64 review of the working tree based on `0c8b974`. The workspace run passed 232 tests with three ignored. The regular and Turbo audio checks passed. The following findings have fixes and regression coverage.

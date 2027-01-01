@@ -11,7 +11,7 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/fechols/zeus2/releases/tag/v0.2.1">Download v0.2.1</a> ·
+  <a href="https://github.com/fechols/zeus2/releases/tag/v0.3">Download v0.3</a> ·
   <a href="#playing">Play</a> ·
   <a href="#building">Build</a> ·
   <a href="#making-a-game">Make a game</a> ·
@@ -20,7 +20,7 @@
 
 Zeus 2 is a **retro game console for Windows, Linux, Raspberry Pi 5 and Apple silicon Macs**. Each game fits in a single `.zcart` file. Copy it to your games folder, grab a controller and pick a game from the shelf.
 
-**Which player do I need?** The v0.2.1 download plays wasm32 games on Windows, Linux and Raspberry Pi 5. [Build from source](#building) for JavaScript, native wasm64, the Three.js scene API or Apple silicon. The [V8 update is in testing](RELEASE_REVIEW.md#javascript-parity).
+**Which player do I need?** The [v0.3 downloads](https://github.com/fechols/zeus2/releases/tag/v0.3) for Windows x64, Linux x64 and Raspberry Pi 5 run existing wasm32 games, native wasm64 and JavaScript. Each player includes Three.js scene support, Rapier physics and [opt-in developer tools](sdk/development.md). Apple silicon requires a [local build](#apple-silicon-macos).
 
 ## 🎮 Built for gaming
 
@@ -76,16 +76,13 @@ Zeus 2 is a **retro game console for Windows, Linux, Raspberry Pi 5 and Apple si
 
 ## Player sizes
 
-These players include native Rapier 2D and 3D and sandboxed V8 built with `-Os`. Sizes use decimal MB and exclude the SDK and licence files. See the [December 31 measurements](MEASUREMENTS.md#size-optimized-player-with-rapier) and the [comparison with the previous V8 builds](MEASUREMENTS.md#optimizing-the-distribution-for-size).
+These are the v0.3 executables with sandboxed V8, native Rapier, debugging, replay and streaming media. Sizes use decimal MB and exclude the SDK and licence files. See the [release checks](RELEASE_REVIEW.md#030-release) and the [comparison with earlier builds](MEASUREMENTS.md#optimizing-the-distribution-for-size).
 
 | Platform | CPU target | Unpacked player | UPX packed |
 | --- | --- | ---: | ---: |
-| Windows with integrated developer tools | x86-64-v3 | 64.48 MB | **22.74 MB** |
-| Windows, previous build | x86-64-v3 | 62.40 MB | **21.97 MB** |
-| Linux | x86-64-v3 | 65.31 MB | **22.23 MB** |
-| Raspberry Pi 5 | Cortex-A76, 64-bit Linux | 64.83 MB | **20.86 MB** |
-
-Only the Windows build has been remeasured with the integrated developer tools, replay and streaming media. The Linux and Pi figures are from the preceding build.
+| Windows | x86-64-v3 | 64.48 MB | **22.74 MB** |
+| Linux | x86-64-v3 | 67.38 MB | **22.99 MB** |
+| Raspberry Pi 5 | Cortex-A76, 64-bit Linux | 66.86 MB | **21.58 MB** |
 
 Players for these three platforms include SDL3 and need **Vulkan 1.3** for games. Windowed games require synchronized Vulkan presentation (FIFO), including with `--copy`. A software renderer can show the library and settings. For testing games on software Vulkan, such as Mesa’s lavapipe under WSL, opt in with `--software-gpu` or `ZEUS_SOFTWARE_GPU=1`. See [Security](SECURITY.md) for the implications of running game shaders on the CPU.
 
@@ -102,7 +99,7 @@ The executable unpacks in memory at launch. V8 needs no separately installed run
 
 ## Playing
 
-For existing wasm32 games, extract the [v0.2.1 player](https://github.com/fechols/zeus2/releases/tag/v0.2.1) for Windows x64, Linux x64 or Raspberry Pi 5. Keep the licence files with the executable. For new cartridge features, use a player built from the same checkout as the SDK. [Apple silicon Macs](#apple-silicon-macos) also require a local build.
+Extract the [v0.3 player](https://github.com/fechols/zeus2/releases/tag/v0.3) for your platform. Keep the licence files with the executable. Existing ZCART3 games keep their saves when you update the player. See [release coverage](RELEASE_REVIEW.md#030-release) for the Linux software Vulkan tests and pending hands-on checks.
 
 Launch Zeus 2 without arguments to browse cartridges in the current folder and beside the executable. If you're running from the [build directory](#building), use `.\zeus2.exe` in PowerShell or `./zeus2` on Linux and macOS.
 
@@ -198,7 +195,7 @@ worlds at fixed rates, and read the latest poses without waiting. Try
 [Twin Gravity](sdk/examples/js-physics/game/main.js) to see both dimensions
 running together.
 
-[Build the player and packer](#building) from the same checkout and put `zeus2` and `zeus-cart` on your `PATH`. The [v0.2.1 SDK](https://github.com/fechols/zeus2/releases/tag/v0.2.1) targets the earlier wasm32 player.
+Download the [v0.3 SDK and matching player](https://github.com/fechols/zeus2/releases/tag/v0.3). Extract the entire SDK and add the player directory and the SDK's `bin/windows-x64`, `bin/linux-x64` or `bin/pi5-arm64` directory to your `PATH`. Keep the packer in that directory so it can find the Rust SDK. You can also [build both tools](#building) from the same checkout.
 
 To start a [JavaScript game](sdk/js/README.md), run the following commands, then edit `mygame/game/main.js`. The player reloads your changes when you save. You only need the two Zeus tools.
 
