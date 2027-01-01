@@ -194,11 +194,11 @@ def check_scaling(player, cart, root, require_shared):
                 assert bool(r["shared_pictures"]) == (path == "default"), r
             print(path, mode, r["picture"], "to", r["output"], round(r["fps"], 2), "FPS", flush=True)
 
-    # Select 3440x1440 in a paused game. Resume to exercise the resize
-    # event, then reopen on the same data to check that the choice stuck.
+    # Wrap from Resume past Quit and Controller layout to Aspect. Select
+    # 3440x1440, resume, then reopen with the same data to verify persistence.
     data = root / "saved-aspect"
     data.mkdir()
-    for script in ("wait:1400 pause wait:350 up up right right right right pause wait:9000", "wait:9000"):
+    for script in ("wait:1400 pause wait:350 up up up right right right right pause wait:9000", "wait:9000"):
         result = subprocess.run([player, cart, "--data", data, "--dev-saves", "--seconds", "4",
                                  "--shell-script", script, "--report", data / "report"],
                                 capture_output=True, timeout=45)
