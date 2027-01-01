@@ -1,11 +1,13 @@
 use anyhow::{Context, Result, bail};
+mod film;
 use std::path::Path;
 
 const USAGE: &str = "usage: zeus-cart new [--lang c|cpp|rust|js] <dir>  start a game
-       zeus-cart build <dir>                   build a Rust program or JS cartridge
+       zeus-cart build <dir> [--debug]         build Rust with optional symbols, or pack JS
        zeus-cart dev <dir> [-- options]        run and reload a Rust or JavaScript project
        zeus-cart pack <dir> -o <game.zcart> [--level N] [--jobs N]
            Zstd level 1-22 (default 1), up to N workers (default all physical cores)
+       zeus-cart film <source> -o <movie.mkv> [--audio LANG=FILE]... [--subtitles LANG=FILE]... [--copy-video]
        zeus-cart vector <art.svg> -o <art.zvg> compile an SVG drawing for the vector device
        zeus-cart validate <game.zcart>        check a cartridge as the console will
        zeus-cart --version";
@@ -151,8 +153,10 @@ fn main() -> Result<()> {
         }
         ["new", dir] => return new(Path::new(dir), "c"),
         ["new", "--lang", lang, dir] | ["new", dir, "--lang", lang] => return new(Path::new(dir), lang),
+        ["film", ref args @ ..] => return film::run(args),
         ["vector", svg, "-o", out] | ["vector", "-o", out, svg] => return vector(Path::new(svg), Path::new(out)),
-        ["build", dir] => return build(Path::new(dir)),
+        ["build", dir] => return build(Path::new(dir), false),
+        ["build", dir, "--debug"] => return build(Path::new(dir), true),
         ["dev", dir] => return dev(Path::new(dir), &[]),
         ["dev", dir, "--", ref options @ ..] => return dev(Path::new(dir), options),
         ["--help" | "-h" | "help"] => {
@@ -183,23 +187,71 @@ fn pack_defaults_and_overrides() -> Result<()> {
     Ok(())
 }
 
-fn build(dir:&Path) -> Result<()> {
-    let manifest: zeus_cart::Manifest=serde_json::from_slice(&std::fs::read(dir.join("game/manifest.json"))?)?;
-    if manifest.kind==zeus_cart::Kind::Js {
+fn build(dir: &Path, debug: bool) -> Result<()> {
+    let manifest: zeus_cart::Manifest = serde_json::from_slice(&std::fs::read(dir.join("game/manifest.json"))?)?;
+    if manifest.kind == zeus_cart::Kind::Js {
+        anyhow::ensure!(!debug, "JavaScript includes source already, launch with --inspect");
         std::fs::create_dir_all(dir.join(".zeus"))?;
-        zeus_cart::pack(&dir.join("game"),&dir.join(".zeus/game.zcart"))?;
+        zeus_cart::pack(&dir.join("game"), &dir.join(".zeus/game.zcart"))?;
         return Ok(());
     }
-    build_rust(dir, manifest.kind==zeus_cart::Kind::Wasm64)
+    build_rust(dir, manifest.kind == zeus_cart::Kind::Wasm64, debug)?;
+    if debug {
+        let file = dir.join("game/main.wasm");
+        let wasm = std::fs::read(&file)?;
+        let symbols = dir.join(".zeus/game.debug.wasm");
+        std::fs::create_dir_all(dir.join(".zeus"))?;
+        let mut stripped = Vec::new();
+        let mut previous = 0;
+        let mut info = false;
+        let mut code = false;
+        for section in wasmparser::Parser::new(0).parse_all(&wasm) {
+            let section = section?;
+            if matches!(section, wasmparser::Payload::CodeSectionStart { .. }) {
+                code = true;
+            }
+            if let Some((_, range)) = section.as_section() {
+                let end = usize::try_from(range.end)?;
+                if let wasmparser::Payload::CustomSection(s) = &section
+                    && s.name().starts_with(".debug_")
+                {
+                    anyhow::ensure!(code, "DWARF precedes code, unable to preserve file offsets");
+                    info |= s.name() == ".debug_info";
+                    if previous == 0 {
+                        stripped.extend_from_slice(&wasm[..8]);
+                    }
+                } else {
+                    stripped.extend_from_slice(&wasm[previous..end]);
+                }
+                previous = end;
+            }
+        }
+        anyhow::ensure!(info, "Rust emitted no DWARF");
+        std::fs::write(&symbols, wasm)?;
+        std::fs::write(file, stripped)?;
+        zeus_cart::pack(&dir.join("game"), &dir.join(".zeus/game.zcart"))?;
+        println!("Symbols in {}", symbols.display());
+    }
+    Ok(())
 }
 
-fn build_rust(dir: &Path, wide:bool) -> Result<()> {
+fn build_rust(dir: &Path, wide: bool, debug: bool) -> Result<()> {
+    let mut command = std::process::Command::new(if wide { "bash" } else { "cargo" });
+    if debug {
+        command
+            .env("CARGO_PROFILE_RELEASE_DEBUG", "2")
+            .env("CARGO_PROFILE_RELEASE_STRIP", "none")
+            .env("CARGO_PROFILE_RELEASE_OPT_LEVEL", "0");
+    }
     if wide {
-        let status=std::process::Command::new("bash").arg(".cargo/wasm64.sh").current_dir(dir).status()?;
-        anyhow::ensure!(status.success(),"Rust wasm64 build failed. Run tools/setup-rust64.sh in Linux or WSL");
+        let status = command.arg(".cargo/wasm64.sh").current_dir(dir).status()?;
+        anyhow::ensure!(
+            status.success(),
+            "Rust wasm64 build failed. Run tools/setup-rust64.sh in Linux or WSL"
+        );
         return Ok(());
     }
-    let status = std::process::Command::new("cargo")
+    let status = command
         .current_dir(dir)
         .args(["build", "--release", "--target-dir", "target"])
         .status()?;
@@ -222,7 +274,7 @@ fn dev(dir: &Path, options: &[&str]) -> Result<()> {
     let cart = out.join("game.zcart");
     let rebuild = || -> Result<()> {
         let manifest:zeus_cart::Manifest=serde_json::from_slice(&std::fs::read(dir.join("game/manifest.json"))?)?;
-        if manifest.kind!=zeus_cart::Kind::Js {build_rust(&dir,manifest.kind==zeus_cart::Kind::Wasm64)?;}
+        if manifest.kind!=zeus_cart::Kind::Js {build_rust(&dir,manifest.kind==zeus_cart::Kind::Wasm64,false)?;}
         zeus_cart::pack_with_manifest(&dir.join("game"), &cart)?;
         Ok(())
     };

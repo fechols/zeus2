@@ -13,7 +13,7 @@ name = "zeus_audio"
 opusic-c = "1.6.1"
 # The decoders of FLAC and Vorbis, and the Ogg container (Opus's too): no
 # other part of Symphonia is built.
-symphonia = { version = "0.6", default-features = false, features = ["flac", "vorbis", "ogg"] }
+symphonia = { version = "0.6", default-features = false, features = ["flac", "vorbis", "ogg", "mkv"] }
 # No sound device of its own: the cartridge's process has none. What the
 # context renders is taken by `Engine::take_audio`.
 # (The console's copy, in vendor/web-audio-api: see its ZEUS-PATCHES.md.)

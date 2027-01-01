@@ -1,6 +1,8 @@
 (function (module, imports, policy) {
     const memory = imports.env.memory;
     imports.zeusRuntime = {
+        trace:(action,i,lo,hi)=>policy(7,action,i,lo,hi),
+        needed:pc=>policy(8,pc),
         grow(delta) {
             const wide = typeof delta === "bigint";
             const pages = wide ? BigInt.asUintN(64, delta) : delta >>> 0;

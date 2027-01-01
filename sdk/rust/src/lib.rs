@@ -410,6 +410,14 @@ pub fn close_game() {
 pub fn is_attract_mode() -> bool {
     unsafe { sys::zeusIsAttractMode() }
 }
+pub use sys::ZeusGpuMemory as GpuMemory;
+/// WebGPU budget and current allocations in bytes.
+pub fn gpu_memory() -> GpuMemory {
+    let mut info = GpuMemory::default();
+    unsafe { sys::zeusGpuMemory(&mut info) };
+    info
+}
+
 /// How far the game's own loading is, from 0 to 1, for the console's
 /// loading bar until the first picture.
 pub fn loading_progress(fraction: f32) {

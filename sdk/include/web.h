@@ -37,6 +37,15 @@ bool zeusIsAttractMode(void);
  * forward. Any rank may call it, as often as it likes. A game that never
  * calls it gets a bar that follows the time its loading took before. */
 void zeusLoadingProgress(float fraction);
+
+/* Snapshot in bytes. device is zero when the driver reports no heap size.
+ * available accounts for the RAM limit on shared-memory adapters. */
+typedef struct ZeusGpuMemory {
+    uint64_t budget, used, available, device;
+    bool shared;
+    uint8_t reserved[7];
+} ZeusGpuMemory;
+bool zeusGpuMemory(ZeusGpuMemory *out);
 bool documentHidden(void);                       /* document.hidden */
 /* Suggested surface dimensions in game pixels. renderHeight overrides the
  * console preset. aspectRatio fixes the shape. With maxAspectRatio,

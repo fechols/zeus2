@@ -280,6 +280,8 @@ The console accepts up to 64 outstanding decodes and 256 MiB of compressed input
 
 ### AV1 video
 
+See [streaming audio and synchronized movies](development.md#stream-music-and-play-movies) to package alternate audio and subtitles with AV1, select a language or play long music tracks.
+
 The [video example](examples/video/main.c) plays a WebM file on a WebGPU texture. Pause with Space or the bottom face button. Seek with the left and right arrows or the D-pad. The SDK follows the [WebCodecs VideoDecoder](https://www.w3.org/TR/webcodecs/#videodecoder-interface) model and the [AV1 codec registration](https://www.w3.org/TR/webcodecs-av1-codec-registration/). It supports 8-bit SDR AV1 up to 4096 × 2160, including portrait orientation, monochrome, 4:2:0, 4:2:2 and 4:4:4. Use an 8-bit source throughout. The player rejects 10-bit, 12-bit, PQ and HLG streams and does no HDR tone mapping.
 
 #### Waiting for a frame
@@ -708,6 +710,8 @@ The startup section reports the actual rank count in `ranks` and the combined me
 `--input 60:a,90:,120:right+a` plays a controller: A is held from frame 60, nothing from frame 90, right and A from frame 120. A `--seconds` run turns frames as fast as it can, so there the plan follows the clock at 60 frames a second: A is held from one second in. The buttons are `a b x y lb rb select start guide ls rs up down left right`.
 
 ## While you work
+
+See [development tools](development.md) for recording and replaying a session, debugging in VS Code or DevTools, profiling frames and checking GPU memory.
 
 ```sh
 zeus2 game.zcart --watch --data target/test --dev-saves

@@ -12,11 +12,54 @@ use std::{
 };
 use zeus_cart::Manifest;
 
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq)]
+pub struct Layout {
+    // Physical standard button to logical button. 16 disables it.
+    pub buttons: [u8; 16],
+    pub swap: bool,
+    pub invert: [bool; 2],
+}
+impl Default for Layout {
+    fn default() -> Self {
+        Self {
+            buttons: std::array::from_fn(|i| i as u8),
+            swap: false,
+            invert: [false; 2],
+        }
+    }
+}
+#[derive(Clone, Copy, Default, Debug)]
+pub enum Assignment {
+    #[default]
+    Auto,
+    Guest,
+    Player(u64),
+}
+#[derive(Clone, Default, Debug)]
+pub struct Assignments {
+    pub port: [Assignment; 4],
+    pub guests: [Layout; 4],
+}
+impl Settings {
+    pub fn owner(&self, port: usize) -> Option<usize> {
+        match self.pads.port[port] {
+            Assignment::Auto => (port == 0).then_some(self.current),
+            Assignment::Guest => None,
+            Assignment::Player(id) => self.players.iter().position(|p| p.slot == id),
+        }
+    }
+    pub fn layouts(&self) -> [Layout; 4] {
+        std::array::from_fn(|i| self.owner(i).map_or(self.pads.guests[i], |n| self.players[n].layout))
+    }
+}
+
 // Only libraries written before permanent slots lack both fields.
 fn missing_slot() -> u64 { u64::MAX }
 
 #[derive(Clone, Serialize, Deserialize)]
 pub struct Profile {
+    #[serde(default)]
+    pub layout: Layout,
     #[serde(default = "missing_slot")]
     pub slot: u64,
     pub name: String,
@@ -45,6 +88,7 @@ impl Profile {
     fn new(slot: u64, name: String) -> Self {
         Self {
             slot,
+            layout: Layout::default(),
             name,
             age: 18,
             minutes: 0,
@@ -100,6 +144,8 @@ impl Profile {
 
 #[derive(Clone, Serialize, Deserialize)]
 pub struct Settings {
+    #[serde(skip)]
+    pub pads: Assignments,
     #[serde(default)]
     next_slot: u64,
     #[serde(default)]
@@ -288,6 +334,7 @@ impl Settings {
             return Ok(Self {
                 console: Console::default(),
                 locale: "en".into(),
+                pads: Default::default(),
                 next_slot: 1,
                 players: vec![Profile::new(0, "Player 1".into())],
                 current: 0,
@@ -299,6 +346,10 @@ impl Settings {
             });
         }
         let mut data: Self = serde_json::from_slice(&storage::read(&file, SETTINGS_LIMIT)?)?;
+        ensure!(
+            data.players.iter().all(|p| p.layout.buttons.iter().all(|&b| b <= 16)),
+            "invalid controller mapping"
+        );
         let c = data.console;
         ensure!(
             c.mode < 4

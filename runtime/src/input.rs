@@ -22,7 +22,7 @@ pub(super) struct State {
     history: VecDeque<Arc<InputTick>>,
     pub events: Vec<VecDeque<u8>>,
     // Preserve one-tick Start and Select taps for slower gamepad readers.
-    taps: Vec<[u8; 4]>,
+    taps: Vec<[u16; 4]>,
 }
 
 impl State {
@@ -129,9 +129,9 @@ impl State {
             .chunks_exact_mut(ipc::GAMEPAD_BYTES)
             .zip(std::mem::take(&mut self.taps[rank]))
         {
-            for i in 0..2 {
+            for i in 0..16 {
                 if taps & (1 << i) != 0 {
-                    let at = 112 + (8 + i) * 16;
+                    let at = 112 + i * 16;
                     pad[at..at + 2].fill(1);
                     pad[at + 8..at + 16].copy_from_slice(&1f64.to_le_bytes());
                 }
@@ -145,13 +145,22 @@ impl State {
         let visibility = self.hidden != sample.hidden;
         self.hidden = sample.hidden;
         for taps in &mut self.taps {
-            for (mask, pad) in taps.iter_mut().zip(sample.gamepads.chunks_exact(ipc::GAMEPAD_BYTES)) {
+            for (n, (mask, pad)) in taps
+                .iter_mut()
+                .zip(sample.gamepads.chunks_exact(ipc::GAMEPAD_BYTES))
+                .enumerate()
+            {
                 if pad[68] == 0 {
-                    *mask = 0
+                    *mask = 0;
+                    continue;
+                }
+                if let Some(mapped) = sample.taps {
+                    *mask |= mapped[n];
+                    continue;
                 }
                 for i in 0..2 {
                     if pad[112 + (8 + i) * 16] != 0 {
-                        *mask |= 1 << i
+                        *mask |= 1 << (8 + i)
                     }
                 }
             }

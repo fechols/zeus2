@@ -596,6 +596,9 @@ pub fn cycle(index: usize, step: i32, len: usize) -> usize {
 /// A scrolling column of rows, one of them the controller's.
 #[derive(Default)]
 pub struct Nav {
+    pub(super) editing_layout: bool,
+    pub(super) port: usize,
+    pub(super) button: usize,
     index: usize,
     count: usize,
     keys: Keys,

@@ -510,7 +510,17 @@ pub trait SharedBudget: Send + Sync {
 }
 const PAGE: u64 = 65536;
 
+// Shared RAM is charged in whole pages on hold and returned on give.
+// Bytes in the already charged last page can still be used when RAM is full.
+fn remaining_bytes(budget: u64, used: u64, held: u64, shared_pages: Option<u64>) -> u64 {
+    let available = budget.saturating_sub(used);
+    let Some(pages) = shared_pages else { return available };
+    let prepaid = (PAGE - held % PAGE) % PAGE;
+    available.min(pages.saturating_mul(PAGE).saturating_add(prepaid))
+}
+
 pub struct Engine {
+    timing: Option<timing::Timing>,
     adapter: wgpu::Adapter,
     /// The host's device and its queue.
     device: wgpu::Device,
@@ -672,6 +682,7 @@ impl Engine {
             next_future: 1,
             refusals: Vec::new(),
             uncaptured: Vec::new(),
+            timing: None,
             held: 0,
             own: 256 << 20,
             shared_budget: None,
@@ -1006,6 +1017,21 @@ impl Engine {
         if let Some(budget) = &self.shared_budget {
             budget.give(before.div_ceil(PAGE) - self.held.div_ceil(PAGE));
         }
+    }
+
+    /// WebGPU allocation counters in bytes. Shared adapters also consume
+    /// whole pages from the guest's RAM budget.
+    pub fn allocation_info(&self, left_pages: u64) -> [u64; 5] {
+        let used = self.held.max(self.in_use());
+        let shared = self.shared_budget.is_some();
+        let available = remaining_bytes(self.budget, used, self.held, shared.then_some(left_pages));
+        [
+            self.budget,
+            used,
+            available,
+            self.vram_total().unwrap_or_default(),
+            u64::from(shared),
+        ]
     }
 
     /// The memory the host's library has behind buffers and textures now,
@@ -1392,3 +1418,5 @@ fn console_limits() -> wgpu::Limits {
         ..wgpu::Limits::defaults()
     }
 }
+
+mod timing;

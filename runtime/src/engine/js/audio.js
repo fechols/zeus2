@@ -42,6 +42,21 @@ class AudioNode extends EventTarget {
     dispose(){releaseAudio(this);}
     release(){this.dispose();}
 }
+class StreamingAudioSource extends AudioNode {
+    play(){if(!audio(600,this.id))throw Error("Invalid stream");}
+    pause(){audio(601,this.id);}
+    seek(seconds){if(!audio(602,this.id,f64(seconds)))throw RangeError("Invalid seek");}
+    get position(){return audioTime(604,this.id);}
+    get duration(){return audioTime(605,this.id);}
+    get loop(){return !!this._loop;}
+    set loop(v){this._loop=!!v;audio(603,this.id,+!!v);}
+    get state(){return ["closed","paused","playing","ended","error"][audio(606,this.id)];}
+    ended({signal}={}){return until(()=>{
+        const state=this.state;
+        if(state==="closed"||state==="error")throw Error("Stream "+state);
+        if(state==="ended")return true;
+    },signal);}
+}
 class GainNode extends AudioNode {
     constructor(ctx,options={}){
         super(ctx,audio(26,ctx.id));this.gain=new AudioParam(audio(76,this.id));
@@ -164,6 +179,10 @@ class AudioContext extends EventTarget {
     async resume(){await job(42,"",null,0,0,this.id);}
     createGain(){return new GainNode(this);}
     createOscillator(){return new OscillatorNode(this);}
+    async openStream(path,{track=0}={}){
+        if(!Number.isInteger(track)||track<0||track>=64)throw RangeError("Invalid track");
+        return new StreamingAudioSource(this,await job(43,local(path),null,track,0,this.id));
+    }
     createBufferSource(){return new AudioBufferSourceNode(this);}
     createBuffer(channels,frames,rate){return new AudioBuffer(audio(15,this.id,channels,frames,f32(rate)));}
     decodeAudioData(data){

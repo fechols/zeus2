@@ -28,6 +28,8 @@ use std::{
 mod backing;
 mod budget;
 mod engine;
+pub mod dev;
+mod debug;
 use backing::SharedMemory;
 use budget::Budget;
 use engine::{Module,Instance,Arg};
@@ -48,6 +50,8 @@ type Broker = Arc<Mutex<(Box<dyn Write + Send>, Box<dyn Read + Send>)>>;
 
 /// What every CPU of the cartridge shares.
 pub(crate) struct Shared {
+    tools: dev::Tools,
+    debug: Option<debug::Debug>,
     #[cfg(target_os = "linux")]
     restore_affinity: Box<dyn Fn() + Send + Sync>,
     game: Game,
@@ -92,6 +96,7 @@ pub(crate) struct Shared {
     live: AtomicI32,
 }
 pub(crate) struct Cpu {
+    id: usize,
     shared: Arc<Shared>,
     rank: usize,
     helper: bool,
@@ -104,7 +109,7 @@ pub(crate) struct Cpu {
 }
 impl Cpu {
     fn new(shared: &Arc<Shared>, rank: usize) -> Self {
-        Self { shared: shared.clone(), rank, helper: false, worklet: 0, physics_owner: rank, physics_scratch: None, media_started: false, barrier: None }
+        Self { id: rank, shared: shared.clone(), rank, helper: false, worklet: 0, physics_owner: rank, physics_scratch: None, media_started: false, barrier: None }
     }
 }
 impl std::ops::Deref for Cpu {
@@ -270,6 +275,7 @@ pub unsafe fn play(
     rx: impl Read + Send + 'static,
     launch: Launch,
     devices: (File, File),
+    developer: Option<(File, File)>,
     receive_handles: impl Fn(&ipc::Grant) -> std::io::Result<[zeus_gpu::share::Owned; zeus_gpu::share::SLOTS]> + Send + 'static,
 ) -> Result<()> {
     // How far along each stage made here is, for the console's loading
@@ -297,7 +303,8 @@ pub unsafe fn play(
         "not enough available memory to prepare the cartridge");
     let pins = if game.manifest.turbo {cores::game(launch.ranks as usize)?} else {Vec::new()};
     let budget = Budget::new(launch.memory_bytes/65536);
-    let module = Module::compile(&game,&program,pins.len().max(1),budget.clone())?;
+    let (mut tools, debug) = dev::Tools::new(developer, &program, game.manifest.kind)?;
+    let module = Module::compile(&game, &program, pins.len().max(1), budget.clone(), debug.is_some(), tools.locations())?;
     drop(program);
     progress(ipc::stage::COMPILE, 1.);
     let compile_us = lap();
@@ -315,6 +322,9 @@ pub unsafe fn play(
     // A cart may hold exactly 80% of the adapter's video memory.
     if let Some(total) = gpu.vram_total() {
         gpu.set_vram_budget(total / 5 * 4);
+    }
+    if tools.frame_log() {
+        gpu.enable_timestamps();
     }
     progress(ipc::stage::DEVICE, 1.);
     let device_us = lap();
@@ -360,6 +370,7 @@ pub unsafe fn play(
     let input = input::Feed::new(pins.len().max(1));
     input.state.lock().unwrap().width = launch.width.min(max_width);
     let shared = Arc::new(Shared {
+        tools, debug,
         game,
         max_width,
         preview: AtomicBool::new(launch.preview),
@@ -395,6 +406,7 @@ pub unsafe fn play(
         live: Default::default(),
     });
     let _ = shared.program.set(module);
+    shared.tools.start(&shared)?;
     input::Feed::start(&shared, devices.0, devices.1)?;
 
     let ended = |r: Result<()>| match r {
@@ -477,6 +489,7 @@ pub unsafe fn play(
         }
         let render_us = tick.elapsed().as_micros() as u64;
         let mut gpu = shared.gpu.lock().unwrap();
+        let gpu_us = gpu.submission_time();
         let image = gpu.picture(frame.released).map_err(anyhow::Error::msg)?.unwrap_or_default();
         let pending_pictures = gpu.pending_pictures() as u32;
         let blocked = gpu.surface_blocked();
@@ -522,7 +535,7 @@ pub unsafe fn play(
             scaling: image.scaling,
             width: image.width,
             height: image.height,
-            render_us,
+            render_us, gpu_us,
             readback_us: image.readback_us,
             rgba: image.rgba,
             picture_sequence: image.sequence,
@@ -537,6 +550,7 @@ pub unsafe fn play(
         // Even after reporting done, wait for the broker's quit frame.
         // Its two-second grace period covers the pagehide handler.
     }
+    shared.tools.finish();
     // Other CPUs may be inside the program still: the process ends with us.
     Ok(())
 }

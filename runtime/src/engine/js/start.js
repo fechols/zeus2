@@ -213,6 +213,12 @@ WA.instantiateStreaming=async(response,imports={})=>{
     return {module,instance:await instantiate(module,imports)};
 };
 const zeus={
+    movieTracks:path=>job(44,local(path)),
+    gpuMemory:()=>temporary(()=>{
+        const p=alloc(40);
+        if(!native.gpu_memory(p))throw new Error("GPU memory unavailable");
+        return {budget:u64(p),used:u64(p+8),available:u64(p+16),device:u64(p+24),shared:!!bytes[p+32]};
+    }),
     setScaling:mode=>!!native.scaling(mode),
     attract:()=>!!native.attract(),loading:v=>native.loading(Math.round(v*1000)),
     exit:()=>{retired=true;},wasm:async(path,imports={})=>instantiate(loadHelper(path),imports),

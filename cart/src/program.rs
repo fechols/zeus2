@@ -57,6 +57,7 @@ imports!(p;
     ("zeus", "attract") => [], [I32];
     ("zeus", "loading") => [I32], [];
     ("zeus", "scaling") => [I32], [I32];
+    ("zeus", "gpu_memory") => [p], [I32];
     ("zeus", "rank") => [], [I32];
     ("zeus", "ranks") => [], [I32];
     ("zeus", "frame_rank") => [I32], [I32];

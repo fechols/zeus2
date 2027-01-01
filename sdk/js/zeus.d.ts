@@ -179,6 +179,8 @@ declare const Zeus: {
         }>;
     };
     canvas:HTMLCanvasElement;
+    movieTracks(path:string):Promise<Uint8Array>;
+    gpuMemory():{budget:bigint,used:bigint,available:bigint,device:bigint,shared:boolean};
     loading(fraction:number):void;
     attract():boolean;
     exit():void;
@@ -268,7 +270,14 @@ interface CompressionStream {
 interface DecompressionStream extends CompressionStream {}
 interface AudioNode { dispose():void }
 interface AudioScheduledSourceNode { ended(options?:ZeusWait):Promise<boolean> }
+interface StreamingAudioSource extends AudioNode {
+    play():void; pause():void; seek(seconds:number):void; loop:boolean;
+    readonly position:number; readonly duration:number;
+    readonly state:"closed"|"paused"|"playing"|"ended"|"error";
+    ended(options?:ZeusWait):Promise<boolean>; release():void;
+}
 interface AudioContext {
+    openStream(path:string,options?:{track?:number}):Promise<StreamingAudioSource>;
     createBufferAsync(channels:number,frames:number,rate:number):Promise<AudioBuffer>;
     createPeriodicWaveAsync(real:ArrayLike<number>,imag:ArrayLike<number>,options?:PeriodicWaveConstraints):Promise<PeriodicWave>;
     decodeAudioData(data:ZeusInput):Promise<AudioBuffer>;
@@ -302,6 +311,15 @@ interface VideoFrame {
     copyPlaneToTexture(plane:number,queue:GPUQueue,destination:GPUTexelCopyTextureInfo):Promise<void>;
 }
 declare module "zeus:av1" {
+    export class MoviePlayer {
+        private constructor();
+        static open(path:string,context:AudioContext,options?:{audioTrack?:number,subtitleTrack?:number}):Promise<MoviePlayer>;
+        readonly audioTracks:string[]; readonly subtitleTracks:{language:string,cues:{start:number,end:number,text:string}[]}[];
+        readonly audio?:StreamingAudioSource; readonly audioTrack:number; subtitleTrack:number;
+        readonly position:number; readonly duration:number; readonly subtitle:string; readonly ended:boolean;
+        loop:boolean; play():void; pause():void; seek(seconds:number):Promise<void>; selectAudio(track:number):Promise<void>;
+        update():VideoFrame|null; close():void;
+    }
     export class AV1Reader {
         private constructor();
         static open(path:string):Promise<AV1Reader>;

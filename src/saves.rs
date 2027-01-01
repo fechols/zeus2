@@ -117,7 +117,8 @@ pub struct Store {
 /// Browsing must not create, prune or lock a real save set. Unchanged
 /// blobs stay on disk. Only newly written data consumes extra memory.
 struct Held {
-    base: Catalog,
+    // Only a library preview has a catalog to which it can publish.
+    base: Option<Catalog>,
     writes: BTreeMap<String, Vec<u8>>,
 }
 
@@ -149,18 +150,40 @@ impl Store {
         Ok(store)
     }
 
+    pub fn snapshot(&self) -> Result<Vec<(String, Option<Vec<u8>>)>> {
+        self.entries
+            .iter()
+            .map(|(name, blob)| {
+                let bytes = blob.map(|b| read_blob(&blob_path(&self.path, b.id), b)).transpose()?;
+                Ok((name.trim_end_matches('/').into(), bytes))
+            })
+            .collect()
+    }
+
     pub fn preview(path: PathBuf, fresh: bool) -> Result<Self> {
         let base = if !fresh && path.try_exists()? { catalog(&path)? } else { Catalog::new() };
-        Ok(Self { path, entries: base.clone(), _lock: None, held: Some(Held { base, writes: BTreeMap::new() }) })
+        Ok(Self {
+            path, entries: base.clone(), _lock: None,
+            held: Some(Held { base: Some(base), writes: BTreeMap::new() }),
+        })
+    }
+
+    /// A replay has no backing catalog, even when seeded from a snapshot.
+    pub fn replay() -> Self {
+        Self {
+            path: PathBuf::new(), entries: Catalog::new(), _lock: None,
+            held: Some(Held { base: None, writes: BTreeMap::new() }),
+        }
     }
 
     /// One catalog rename publishes the entire provisional session. A cart
     /// with its own demo keeps its progress separate, including deletions.
     pub fn choose(&mut self, demo: bool) -> Result<()> {
         let held = self.held.as_ref().context("already chosen")?;
+        let base = held.base.as_ref().context("a replay cannot publish saves")?;
         let mut real = Self::open(self.path.clone())?;
         if !demo {
-            ensure!(held.base == real.entries, "saves changed during preview");
+            ensure!(base == &real.entries, "saves changed during preview");
             let mut next = self.entries.clone();
             for (name, bytes) in &held.writes {
                 let blob = real.stage(bytes.len(), |out, _| Ok(zstd::write(out, bytes)?))?;

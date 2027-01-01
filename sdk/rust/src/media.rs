@@ -363,3 +363,109 @@ impl AudioContext {
         }
     }
 }
+
+/// A compressed audio node. Connect the node to a destination before play.
+pub struct Stream(pub AudioNode);
+impl AudioContext {
+    pub fn open_stream(&self, url: &str, track: u32) -> Promise<Stream> {
+        path(url, |s| {
+            Promise::wrap(unsafe { zeusStreamOpen(self.0, s, track) }, |p| {
+                let node = unsafe { zeusStreamTake(p) };
+                if node.is_null() {
+                    Err(Error(WEB_ENCODING))
+                } else {
+                    Ok(Stream(AudioNode(node)))
+                }
+            })
+        })
+    }
+    pub fn open_film(&self, url: &str, track: u32) -> Promise<Film> {
+        path(url, |s| {
+            Promise::wrap(unsafe { zeusFilmOpen(self.0, s, track) }, |p| {
+                let film = unsafe { zeusFilmTake(p) };
+                if film.is_null() {
+                    Err(Error(WEB_ENCODING))
+                } else {
+                    Ok(Film(film))
+                }
+            })
+        })
+    }
+}
+impl Stream {
+    pub fn play(&self) -> bool {
+        unsafe { zeusStreamPlay(self.0.0) }
+    }
+    pub fn pause(&self) {
+        unsafe { zeusStreamPause(self.0.0) }
+    }
+    pub fn seek(&self, seconds: f64) -> bool {
+        unsafe { zeusStreamSeek(self.0.0, seconds) }
+    }
+    pub fn set_loop(&self, on: bool) {
+        unsafe { zeusStreamLoop(self.0.0, on) }
+    }
+    pub fn position(&self) -> f64 {
+        unsafe { zeusStreamPosition(self.0.0) }
+    }
+    pub fn duration(&self) -> f64 {
+        unsafe { zeusStreamDuration(self.0.0) }
+    }
+    pub fn state(&self) -> ZeusStreamState {
+        unsafe { zeusStreamState(self.0.0) }
+    }
+}
+/// Synchronized AV1 movie. Calls stay on the creating thread.
+pub struct Film(*mut ZeusFilm);
+impl Drop for Film {
+    fn drop(&mut self) {
+        unsafe { zeusFilmClose(self.0) }
+    }
+}
+impl Film {
+    pub fn play(&mut self) {
+        unsafe { zeusFilmPlay(self.0) }
+    }
+    pub fn pause(&mut self) {
+        unsafe { zeusFilmPause(self.0) }
+    }
+    pub fn seek(&mut self, seconds: f64) -> bool {
+        unsafe { zeusFilmSeek(self.0, seconds) }
+    }
+    pub fn position(&self) -> f64 {
+        unsafe { zeusFilmPosition(self.0) }
+    }
+    pub fn duration(&self) -> f64 {
+        unsafe { zeusFilmDuration(self.0) }
+    }
+    pub fn set_loop(&mut self, on: bool) {
+        unsafe { zeusFilmLoop(self.0, on) }
+    }
+    pub fn ended(&self) -> bool {
+        unsafe { zeusFilmEnded(self.0) }
+    }
+    pub fn select_audio(&mut self, n: u32) -> bool {
+        unsafe { zeusFilmSelectAudio(self.0, n) }
+    }
+    pub fn language(&self, text: bool, n: u32) -> Option<&str> {
+        let s = unsafe { zeusFilmLanguage(self.0, text, n) };
+        if s.is_null() {
+            None
+        } else {
+            unsafe { std::ffi::CStr::from_ptr(s) }.to_str().ok()
+        }
+    }
+    pub fn subtitle(&self, n: u32) -> Option<&str> {
+        let s = unsafe { zeusFilmSubtitle(self.0, n) };
+        if s.is_null() {
+            None
+        } else {
+            unsafe { std::ffi::CStr::from_ptr(s) }.to_str().ok()
+        }
+    }
+    pub fn update(&mut self) -> Result<Option<VideoFrame>> {
+        let mut f = std::ptr::null_mut();
+        check(unsafe { zeusFilmUpdate(self.0, &mut f) })?;
+        Ok((!f.is_null()).then(|| VideoFrame(f)))
+    }
+}

@@ -836,6 +836,17 @@ fn handles_and_pointers_are_checked() {
 }
 
 #[test]
+fn gpu_headroom_accounts_for_prepaid_pages_and_retained_allocations() {
+    let budget = 4 * PAGE;
+    assert_eq!(remaining_bytes(budget, PAGE, PAGE, Some(0)), 0);
+    assert_eq!(remaining_bytes(budget, PAGE + 1, PAGE + 1, Some(0)), PAGE - 1);
+    assert_eq!(remaining_bytes(budget, PAGE + 1, PAGE + 1, Some(1)), 2 * PAGE - 1);
+    assert_eq!(remaining_bytes(budget, budget - 7, PAGE, Some(2)), 7);
+    assert_eq!(remaining_bytes(budget, budget + 1, PAGE, Some(2)), 0);
+    assert_eq!(remaining_bytes(budget, PAGE, PAGE, None), 3 * PAGE);
+}
+
+#[test]
 fn a_released_texture_that_a_view_keeps_is_still_of_the_budget() {
     let ram = Ram::new();
     let Some((mut e, _, device)) = engine(&ram) else { return };
@@ -863,6 +874,9 @@ fn a_released_texture_that_a_view_keeps_is_still_of_the_budget() {
     }
     assert!((4..=8).contains(&views.len()), "{} textures of a megabyte within 8 MB", views.len());
     assert_eq!(e.vram_held(), 0);
+    let [budget, used, available, _, _] = e.allocation_info(u64::MAX);
+    assert_eq!(budget, 8 << 20);
+    assert!(used > 0 && available < (1 << 20), "retained texture memory {used}, remaining {available}");
     assert!(events(&mut e, &ram).iter().any(|told| told.2.contains("out of GPU memory")));
     // With the views gone the memory is, and there is room again.
     for view in views {

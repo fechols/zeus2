@@ -304,6 +304,7 @@ impl Menu {
         self.nav.toggle(ui, &t["contrast"], &mut c.contrast);
         self.nav.toggle(ui, &t["motion"], &mut c.reduce_motion);
         c.deadzone = self.nav.number(ui, &t["deadzone"], c.deadzone.into(), 50, 1) as u8;
+        self.nav.layouts(ui, s, t);
         self.nav.section(ui, &t["family"]);
         if s.locked() && !self.unlocked {
             // Who is playing can be said without the PIN, by anyone the

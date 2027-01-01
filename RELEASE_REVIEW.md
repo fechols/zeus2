@@ -1,5 +1,37 @@
 # Zeus 2 release review
 
+## Developer tools and replay
+
+January 1, 2027. Windows x64 review of the working tree based on `0c8b974`. The workspace run passed 232 tests with three ignored. The regular and Turbo audio checks passed. The following findings have fixes and regression coverage.
+
+- **Replay saves.** A changed build could display the library's save-sharing prompt during replay. The launcher now skips it. Only library previews have a backing catalog for publication. The [replay tests](src/replay.rs) reject both takeover modes, and the [cartridge test](tools/check-developer.py) verifies that normal progress survives both empty and snapshot replays.
+- **Device state.** Live rumble and pointer-lock results could accumulate during replay. The player uses the recorded acknowledgements and preserves pointer lock and dimensions when the GPU needs an extra display turn.
+- **Profile output.** Automatic symbol files and hard links are included in output collision checks. A failed export reports failure and preserves the previous profile. Console-only profiling skips stack export.
+- **Audio.** Full or ended streams previously polled every 5 ms. Workers now wait for a refill, seek, loop, restart or close. The [movie test](tests/developer/movie.js) checks the 16-stream limit, slot reuse and playback after reaching the end.
+
+The debugger check exercises loopback binding for all three protocols and confirms that profiling and frame logging alone create no listener. The cartridge worker continues to receive pipes. The GPU tests check allocation headroom with shared RAM and resources retained by texture views.
+
+Run these checks from the checkout with the player and packer in `ZEUS_BIN`. The editor test uses a temporary profile and needs sufficient memory for a wasm64 allocation above 4 GiB.
+
+```sh
+cargo test --locked --profile checks --workspace --features zeus-cart/tool
+python tools/check-developer.py --native --inspector --vscode "/path/to/Code"
+python tools/check-audio.py
+```
+
+The packed Windows player passed the developer checks with a wasm64 C movie, the JS inspector and VS Code. The editor hit a C breakpoint and read and wrote memory at `0x100000008`. LLDB also reached a source breakpoint and detached. The [pause test](tools/check-developer.py) attaches to Spin, opens and closes the pause menu during a debugger stop, then replays the recording. With SDL's dummy display, the previous player moved game time backward by 892 ms and produced an invalid recording. The reviewed build kept timestamps monotonic and replayed successfully. To repeat this test, add `--pause-cart target/games/spin.zcart` to the developer checks after building the example.
+
+### Windows Stress comparison
+
+[The benchmark](tools/benchmark.py) ran the same 250-cube 1280 × 720 cartridge with developer flags off on an RTX 5080, driver 621.47. Each packed executable had one warmup and five measured runs of 240 headless frames at a fixed 16 ms step. Launch order alternated. The first and final image hashes matched across runs.
+
+| Build | Packed bytes | Startup | Elapsed | Frame p50 | Frame p95 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| December 31, before review | 22,738,944 | 306 ms | 820 ms | 1.805 ms | 1.984 ms |
+| January 1, after review | 22,741,504 | 307 ms | 820 ms | 1.810 ms | 2.014 ms |
+
+Values are medians. Both builds include all five features. These runs measure the review fixes only. Linux, macOS, Pi 5 and physical four-controller verification of this change remain open.
+
 ## V8 integration status
 
 December 31, 2026. The desktop checks cover the integrated source at `49dce43`, including Three.js and Rapier. The CI updates through `367fd73` were exercised locally. Hosted CI and release sign-off remain open.

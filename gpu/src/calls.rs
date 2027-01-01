@@ -501,7 +501,7 @@ impl Calls for Engine {
                         buffers.extend(b.take());
                     }
                 }
-                self.queue.submit(buffers);
+                self.submit_timed(buffers);
                 Ok(0)
             }
             spec::WORK_DONE => {

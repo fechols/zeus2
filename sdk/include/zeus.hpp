@@ -19,6 +19,7 @@
 
 namespace zeus {
 inline bool is_attract_mode() { return zeusIsAttractMode(); }
+inline ZeusGpuMemory gpu_memory() { ZeusGpuMemory out{}; zeusGpuMemory(&out); return out; }
 inline void loading_progress(float fraction) { zeusLoadingProgress(fraction); }
 inline bool set_scaling(ZeusScaling mode) { return zeusSetScaling(mode); }
 template <class T> using Result = std::expected<T, WebError>;
@@ -95,6 +96,7 @@ template <class Process> AudioNode worklet(const AudioContext &c, Process proces
 }
 using VideoFrame = Handle<WCVideoFrame, wcVideoFrameClose>;
 using VideoDecoder = Handle<WCVideoDecoder, wcVideoDecoderClose>;
+using Film = Handle<ZeusFilm *, zeusFilmClose>;
 using Movie = Handle<AV1Reader *, av1Close>;
 struct Task {
     struct promise_type {
@@ -279,6 +281,14 @@ class Stream : public Handle<uint32_t, [](uint32_t id) { webPromiseRelease(strea
     auto close() { return done(streamClose(get())); }
     auto cancel() && { return done(streamCancel(detach())); }
 };
+inline Future<AudioNode> open_stream(const AudioContext &c, const std::string &url, uint32_t track = 0) {
+    return {zeusStreamOpen(c.get(), url.c_str(), track),
+            [](WebPromise p) -> Result<AudioNode> { return AudioNode(zeusStreamTake(p)); }};
+}
+inline Future<Film> open_film(const AudioContext &c, const std::string &url, uint32_t track = 0) {
+    return {zeusFilmOpen(c.get(), url.c_str(), track),
+            [](WebPromise p) -> Result<Film> { return Film(zeusFilmTake(p)); }};
+}
 inline Future<AudioContext> create_audio_context_async() {
     return {waAudioContextCreateAsync(),
             [](WebPromise p) -> Result<AudioContext> { return AudioContext(webPromiseTakeAudioContext(p)); }};

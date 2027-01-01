@@ -25,7 +25,7 @@ impl Worker {
 }
 pub(in crate::engine) struct Child {
     port: Arc<Worker>,
-    entry: String,
+    pub(super) entry: String,
     dsp: bool,
     _charge: Charge,
 }
@@ -638,6 +638,12 @@ pub(super) fn init<'s>(
         .context("missing 3D bridge")?;
     let api = v8::Global::new(scope, api);
     scope.set_slot(Modules(modules, api));
+    if let Some(agent) = scope
+        .get_slot::<std::rc::Weak<crate::dev::inspect::Agent>>()
+        .and_then(|a| a.upgrade())
+    {
+        agent.start();
+    }
     if module.instantiate_module(scope, resolve) != Some(true) || module.evaluate(scope).is_none() {
         return Ok(None);
     }

@@ -6,6 +6,8 @@ mod input;
 mod library;
 #[cfg(target_os = "macos")]
 mod macos;
+mod developer;
+mod replay;
 mod sandbox;
 mod saves;
 mod storage;
@@ -20,6 +22,9 @@ use std::{
 use zeus_runtime::ipc::{Frame, INPUT_HZ, InputTick};
 
 const USAGE: &str = "usage: zeus2 [game.zcart] [--games DIR]... [--data DIR] [--software-gpu] [--display-size WIDTHxHEIGHT]
+       zeus2 game.zcart [--inspect [PORT] | --inspect-brk [PORT] | --dap [PORT] [--dap-wait] | --gdb [PORT] [--gdb-wait]]
+           [--record FILE.zinput [--record-saves] | --replay FILE.zinput [--replay-allow-update]]
+           [--debug-module FILE] [--profile] [--profile-out FILE] [--frame-log FILE]
        zeus2 --version | --help | --license
        zeus2 <game.zcart> [--watch] [--fullscreen] [--copy] [--seconds N] [--report FILE.json]
        zeus2 <game.zcart> --fullscreen-1080p --seconds N [--report FILE.json]  (macOS benchmark)
@@ -30,6 +35,7 @@ const USAGE: &str = "usage: zeus2 [game.zcart] [--games DIR]... [--data DIR] [--
 
 #[derive(Default)]
 struct Options {
+    tools: developer::Options,
     cart: Option<PathBuf>,
     headless: bool,
     display_size: Option<(u32, u32)>,
@@ -54,8 +60,14 @@ struct Options {
     software_gpu: bool,
 }
 fn options() -> Result<Options> {
-    let mut o = Options { frames: 60, ..Default::default() };
-    let mut args = std::env::args_os().skip(1);
+    let mut o = Options {
+        frames: 60,
+        ..Default::default()
+    };
+    let mut capture = replay::Options::default();
+    let mut limited = false;
+    let mut wait = None;
+    let mut args = std::env::args_os().skip(1).peekable();
     while let Some(arg) = args.next() {
         let mut value = || args.next().context(USAGE);
         match arg.to_str() {
@@ -71,10 +83,57 @@ fn options() -> Result<Options> {
                 println!("zeus2 {}", env!("CARGO_PKG_VERSION"));
                 std::process::exit(0)
             }
+            Some(flag @ ("--inspect" | "--inspect-brk" | "--dap" | "--gdb")) => {
+                use zeus_runtime::dev::Protocol;
+                let config = &mut o.tools.config;
+                ensure!(config.protocol == Protocol::None, "select one debugger");
+                let (protocol, port) = match flag {
+                    "--dap" => (Protocol::Dap, 4711),
+                    "--gdb" => (Protocol::Gdb, 2159),
+                    _ => (Protocol::Inspector, 9229),
+                };
+                config.protocol = protocol;
+                config.port = if args
+                    .peek()
+                    .is_some_and(|v| v.to_string_lossy().bytes().all(|b| b.is_ascii_digit()))
+                {
+                    args.next().unwrap().to_string_lossy().parse()?
+                } else {
+                    port
+                };
+                ensure!(config.port != 0, "invalid debug port");
+                config.wait |= flag == "--inspect-brk";
+            }
+            Some(flag @ ("--gdb-wait" | "--dap-wait")) => {
+                ensure!(wait.is_none(), "select one wait flag");
+                wait = Some(if flag == "--gdb-wait" {
+                    zeus_runtime::dev::Protocol::Gdb
+                } else {
+                    zeus_runtime::dev::Protocol::Dap
+                });
+                o.tools.config.wait = true;
+            }
+            Some("--debug-module") => o.tools.symbols = Some(value()?.into()),
+            Some("--profile") => o.tools.config.profile = true,
+            Some("--profile-out") => {
+                o.tools.config.profile = true;
+                o.tools.profile_out = Some(value()?.into());
+            }
+            Some("--frame-log") => {
+                o.tools.config.frame_log = true;
+                o.tools.frame_log = Some(value()?.into());
+            }
+            Some("--record") => capture.record = Some(value()?.into()),
+            Some("--record-saves") => capture.saves = true,
+            Some("--replay") => capture.replay = Some(value()?.into()),
+            Some("--replay-allow-update") => capture.update = true,
             Some("--headless") => o.headless = true,
             Some("--display-size") => {
                 let size = value()?;
-                let (w, h) = size.to_str().and_then(|s| s.split_once('x')).context("--display-size needs WIDTHxHEIGHT")?;
+                let (w, h) = size
+                    .to_str()
+                    .and_then(|s| s.split_once('x'))
+                    .context("--display-size needs WIDTHxHEIGHT")?;
                 o.display_size = Some((w.parse()?, h.parse()?));
             }
             Some("--test-input") => o.test_input = true,
@@ -91,7 +150,10 @@ fn options() -> Result<Options> {
             Some("--dev-saves") => o.dev_saves = true,
             Some("--fixed-step") => o.fixed_step = Some(value()?.to_str().context(USAGE)?.parse()?),
             Some("--seconds") => o.seconds = Some(value()?.to_str().context(USAGE)?.parse()?),
-            Some("--frames") => o.frames = value()?.to_str().context(USAGE)?.parse()?,
+            Some("--frames") => {
+                limited = true;
+                o.frames = value()?.to_str().context(USAGE)?.parse()?;
+            }
             Some("--ranks") => o.ranks = Some(value()?.to_str().context(USAGE)?.parse()?),
             Some("--timeout") => o.timeout = Some(value()?.to_str().context(USAGE)?.parse()?),
             Some("--screenshot") => o.screenshot = Some(value()?.into()),
@@ -106,20 +168,118 @@ fn options() -> Result<Options> {
     }
     // (Also by the environment, for the scripts that run on a machine with no GPU.)
     o.software_gpu |= std::env::var_os("ZEUS_SOFTWARE_GPU").is_some_and(|v| v == "1");
-    ensure!(o.ranks.is_none_or(|n| o.headless && (1..=64).contains(&n)), "--ranks requires --headless and 1 to 64");
-    ensure!(!o.benchmark_1080p || (o.cart.is_some() && !o.headless && o.seconds.is_some() && o.display_size.is_none()),
-            "--fullscreen-1080p requires a cartridge and --seconds, without --headless or --display-size");
+    ensure!(
+        o.ranks.is_none_or(|n| o.headless && (1..=64).contains(&n)),
+        "--ranks requires --headless and 1 to 64"
+    );
+    ensure!(
+        !o.benchmark_1080p || (o.cart.is_some() && !o.headless && o.seconds.is_some() && o.display_size.is_none()),
+        "--fullscreen-1080p requires a cartridge and --seconds, without --headless or --display-size"
+    );
     ensure!(o.frames > 0, "--frames must be positive");
-    ensure!(o.display_size.is_none_or(|(w, h)| w > 0 && h > 0),
-            "--display-size requires positive dimensions");
-    ensure!(o.seconds.is_none_or(|s| s > 0. && Duration::try_from_secs_f64(s).is_ok()), "--seconds must be positive and finite");
-    ensure!(!o.dev_saves || o.cart.is_some() && o.data.is_some(), "--dev-saves requires a cartridge and --data DIR");
+    ensure!(
+        o.display_size.is_none_or(|(w, h)| w > 0 && h > 0),
+        "--display-size requires positive dimensions"
+    );
+    ensure!(
+        o.seconds
+            .is_none_or(|s| s > 0. && Duration::try_from_secs_f64(s).is_ok()),
+        "--seconds must be positive and finite"
+    );
+    ensure!(
+        !o.dev_saves || o.cart.is_some() && o.data.is_some(),
+        "--dev-saves requires a cartridge and --data DIR"
+    );
     if let Some(ms) = o.fixed_step {
-        ensure!(o.headless && o.seconds.is_none(), "--fixed-step needs --headless and a frame count instead of --seconds");
-        ensure!(ms > 0. && (ms * f64::from(o.frames)).is_finite(), "--fixed-step must be positive and finite");
+        ensure!(
+            o.headless && o.seconds.is_none(),
+            "--fixed-step needs --headless and a frame count instead of --seconds"
+        );
+        ensure!(
+            ms > 0. && (ms * f64::from(o.frames)).is_finite(),
+            "--fixed-step must be positive and finite"
+        );
     }
+    // A log is opened before the cartridge and recording are read. Never
+    // truncate an input or have two exporters writing to the same path.
+    if o.tools.frame_log.is_some()
+        || o.tools.profile_out.is_some()
+        || capture.record.is_some()
+        || capture.replay.is_some()
+    {
+        let normalized = |p: &PathBuf| -> Result<PathBuf> {
+            let path = std::path::absolute(p)?;
+            Ok(path.canonicalize().unwrap_or_else(|_| {
+                if let (Some(dir), Some(name)) = (path.parent(), path.file_name())
+                    && let Ok(parent) = dir.canonicalize()
+                {
+                    return parent.join(name);
+                }
+                path
+            }))
+        };
+        let mut paths = Vec::new();
+        let symbols = o.cart.as_deref().and_then(|p| o.tools.symbols_for(p));
+        for input in [&o.cart, &symbols, &capture.replay].into_iter().flatten() {
+            paths.push(normalized(input)?);
+        }
+        for output in [
+            &o.tools.frame_log,
+            &o.tools.profile_out,
+            &capture.record,
+            &o.report,
+            &o.screenshot,
+            &o.record_pipelines,
+        ]
+        .into_iter()
+        .flatten()
+        {
+            let path = normalized(output)?;
+            let conflict = paths.iter().any(|other| {
+                *other == path || same_file::is_same_file(other, &path).unwrap_or(false)
+            });
+            ensure!(!conflict, "conflicting output path {}", output.display());
+            paths.push(path);
+        }
+    }
+    ensure!(
+        !capture.update || capture.replay.is_some(),
+        "--replay-allow-update requires --replay"
+    );
+    ensure!(
+        !capture.saves || capture.record.is_some(),
+        "--record-saves requires --record"
+    );
+    if capture.record.is_some() || capture.replay.is_some() {
+        ensure!(
+            o.cart.is_some() && !o.watch,
+            "record or replay requires one directly launched cartridge without --watch"
+        );
+        if capture.replay.is_some() {
+            ensure!(
+                capture.record.is_none()
+                    && o.input.is_none()
+                    && !o.test_input
+                    && o.fixed_step.is_none()
+                    && o.ranks.is_none()
+                    && o.display_size.is_none()
+                    && !o.dev_saves,
+                "replay supplies its own input, timing, display, ranks and saves"
+            );
+            if !limited {
+                o.frames = u32::MAX;
+            }
+        }
+        replay::configure(capture);
+    }
+    ensure!(
+        wait.is_none_or(|p| p == o.tools.config.protocol),
+        "use the wait flag of the selected debugger"
+    );
+    developer::configure(std::mem::take(&mut o.tools), o.cart.is_some())?;
     Ok(o)
 }
+
 /// Where the library and the saves are, unless `--data` says.
 fn data_dir() -> Result<PathBuf> {
     #[cfg(target_os = "macos")]
@@ -320,21 +480,32 @@ fn scripted_ticks(player: &sandbox::Session, sample: &mut InputTick, target: u64
 }
 
 /// In timed headless runs the clock keeps ticking even if a frame is late.
-fn timed_wait(player: &mut sandbox::Session, sample: &mut InputTick, start: Instant, deadline: Instant) -> Result<()> {
+fn timed_wait(
+    player: &mut sandbox::Session,
+    sample: &mut InputTick,
+    active: impl Fn() -> Duration,
+    deadline: Duration,
+) -> Result<()> {
     loop {
-        let now = Instant::now();
+        // While a debugger owns the guest, neither the input sequence nor
+        // the game-time deadline should advance. Still notice a worker exit.
+        if developer::paused() {
+            if player.wait(Duration::from_millis(20)) {
+                return Ok(());
+            }
+            continue;
+        }
+        let now = active();
         if now >= deadline {
             return Ok(());
         }
-        let next = start + Duration::from_secs_f64(sample.sequence as f64 / INPUT_HZ as f64);
-        let delay = deadline.min(next).saturating_duration_since(now);
-        if player.wait(delay) {
+        let next = Duration::from_secs_f64(sample.sequence as f64 / INPUT_HZ as f64);
+        if player.wait(deadline.min(next).saturating_sub(now)) {
             return Ok(());
         }
-        if next >= deadline {
-            return Ok(());
+        if !developer::paused() && next < deadline && active() >= next {
+            scripted_ticks(player, sample, sample.sequence + 1, None)?;
         }
-        scripted_ticks(player, sample, sample.sequence + 1, None)?;
     }
 }
 
@@ -353,7 +524,7 @@ fn headless(opts: Options, root: PathBuf, mut settings: library::Settings, repor
     let digest = player.digest.clone();
     let title = player.manifest.title.clone();
     ensure!(settings.player().can_play(&player.manifest), "profile restricted");
-    if !opts.dev_saves && !settings.player().changed(&player.manifest.id, &digest) {
+    if !replay::playing() && !opts.dev_saves && !settings.player().changed(&player.manifest.id, &digest) {
         settings.active().launch(&player.manifest.id, &digest, false);
         settings.save(&root)?;
     }
@@ -385,9 +556,13 @@ fn headless(opts: Options, root: PathBuf, mut settings: library::Settings, repor
     let mut reason = "frames";
     let mut startup = None;
     let mut start = None;
+    let mut beginning=Duration::ZERO;
     let play = (|| -> Result<()> {
         startup = Some(player.ready(Duration::from_secs(opts.timeout.unwrap_or(90)))?.context("startup timed out")?);
         let start = *start.insert(Instant::now());
+        let initial_pause=developer::stopped_time();
+        beginning=initial_pause;
+        let active=||start.elapsed().saturating_sub(developer::stopped_time().saturating_sub(initial_pause));
         let mut commands = input::Commands::default();
         let (mut backlog, mut blocked, mut finished) = (0, false, false);
         loop {
@@ -398,34 +573,39 @@ fn headless(opts: Options, root: PathBuf, mut settings: library::Settings, repor
                 break;
             }
             let pump = finished || blocked;
-            settings.account(&root, start.elapsed().as_secs(), &mut charged, false)?;
+            settings.account(&root, active().as_secs(), &mut charged, false)?;
             if !finished && settings.player().expired() {
                 reason = "time_limit";
                 finished = true;
                 continue;
             }
-            if !finished && duration_limit.is_some_and(|d| start.elapsed() >= d) && frames != 0 {
+            if !finished && duration_limit.is_some_and(|d| active() >= d) && frames != 0 {
                 reason = "seconds";
                 finished = true;
                 continue;
             }
-            let tick = Instant::now();
-            let elapsed = match opts.fixed_step {
+            let turn_start = active();
+            let mut elapsed = match opts.fixed_step {
                 Some(ms) => ms * f64::from(frames),
                 None if frames == 0 => 0.,
-                None => start.elapsed().as_secs_f64() * 1000.,
+                None => active().as_secs_f64() * 1000.,
             };
             let target = if opts.fixed_step.is_some() || duration_limit.is_some() {
                 ((elapsed * INPUT_HZ as f64 / 1000. + 1e-4).floor() as u64).saturating_add(1)
             } else {
                 2 * u64::from(frames) + 1
             };
-            if !pump {
+            let recorded=if !pump && replay::playing(){
+                let Some(frame)=player.playback()? else{reason="replay_end";finished=true;continue};
+                elapsed=frame.elapsed;sample.sequence=frame.sequence;
+                Some(frame)
+            }else{None};
+            if !pump && recorded.is_none() {
                 let update = devices.as_mut().map(|d| d.frame(frames, wanted, elapsed));
                 sample.sampled_sensors = wanted;
                 scripted_ticks(&player, &mut sample, target, update)?;
             }
-            player.send(&Frame {
+            player.send(&recorded.unwrap_or_else(||Frame {
                 width: 0,
                 elapsed,
                 sequence: sample.sequence,
@@ -434,16 +614,16 @@ fn headless(opts: Options, root: PathBuf, mut settings: library::Settings, repor
                 released: 0,
                 locked,
                 device_results: commands.collect(elapsed, false),
-            })?;
+            }))?;
             let wait = Duration::from_secs(opts.timeout.unwrap_or(if frames == 0 { 90 } else { 30 }));
-            let out = if let Some(length) = duration_limit.filter(|_| !pump) {
-                let deadline = (start + length).min(tick.checked_add(wait).unwrap_or(start + length));
-                timed_wait(&mut player, &mut sample, start, deadline)?;
+            let out = if let Some(length) = duration_limit.filter(|_| !pump&&!replay::playing()) {
+                let deadline = length.min(turn_start.saturating_add(wait));
+                timed_wait(&mut player, &mut sample, active, deadline)?;
                 let reply = player.receive(Duration::ZERO)?;
-                if reply.is_none() && start.elapsed() >= length {
+                if reply.is_none() && active() >= length {
                     reason = "seconds";
                     finished = true;
-                    player.receive(wait.saturating_sub(tick.elapsed()))?
+                    player.receive(wait.saturating_sub(active().saturating_sub(turn_start)))?
                 } else {
                     reply
                 }
@@ -451,6 +631,7 @@ fn headless(opts: Options, root: PathBuf, mut settings: library::Settings, repor
                 player.receive(wait)?
             }
             .context("frame timed out")?;
+            developer::frame(&out,elapsed,sample.sequence,active().saturating_sub(turn_start))?;
             if !pump {
                 frames += 1;
             }
@@ -473,7 +654,7 @@ fn headless(opts: Options, root: PathBuf, mut settings: library::Settings, repor
                     startup_ms = loading.elapsed().as_millis();
                     first_image = Some(digest_frame(pixels.clone()));
                 } else {
-                    timing.push(tick.elapsed().as_micros() as u64);
+                    timing.push(active().saturating_sub(turn_start).as_micros() as u64);
                     readback.push(out.readback_us);
                     game.push(out.render_us);
                 }
@@ -482,11 +663,13 @@ fn headless(opts: Options, root: PathBuf, mut settings: library::Settings, repor
             }
             samples += out.audio.len() / 8;
             peak = out.audio.as_chunks::<4>().0.iter().map(|b| f32::from_le_bytes(*b).abs()).fold(peak, f32::max);
-            locked = out.pointer_lock;
-            commands.lock(out.lock_id, locked);
-            for e in &out.effects {
-                commands.rumble(e, true, elapsed);
-                eprintln!("effect: pad {} for {} ms, strong {} weak {}", e.index, e.duration, e.strong, e.weak)
+            if !replay::playing() {
+                locked = out.pointer_lock;
+                commands.lock(out.lock_id, locked);
+                for e in &out.effects {
+                    commands.rumble(e, true, elapsed);
+                    eprintln!("effect: pad {} for {} ms, strong {} weak {}", e.index, e.duration, e.strong, e.weak)
+                }
             }
             if out.done {
                 reason = "game_exit";
@@ -495,7 +678,7 @@ fn headless(opts: Options, root: PathBuf, mut settings: library::Settings, repor
         }
         Ok(())
     })();
-    let elapsed = start.map_or(Duration::ZERO, |s| s.elapsed());
+    let elapsed = start.map_or(Duration::ZERO, |s| s.elapsed().saturating_sub(developer::stopped_time().saturating_sub(beginning)));
     let final_image = picture.as_ref().filter(|_| presented > 1).map(|(_, _, pixels)| digest_frame(pixels.clone()));
     let log = player.log.clone();
     if play.is_err() { player.abort(); }
@@ -512,7 +695,7 @@ fn headless(opts: Options, root: PathBuf, mut settings: library::Settings, repor
         "end_reason": reason, "guest_exit_status": guest_exit, "startup": startup,
         "title": title, "sha256": digest, "driver": driver,
         "display_size": display_size, "scaling": scaling, "picture": picture.as_ref().map(|p| [p.0,p.1]),
-        "frames": frames, "input_ticks": sample.sequence, "presented": presented, "audio_frames": samples, "audio_peak": peak,
+        "replay":replay::playing(), "frames": frames, "input_ticks": sample.sequence, "presented": presented, "audio_frames": samples, "audio_peak": peak,
         "startup_ms": startup_ms, "elapsed_ms": loading.elapsed().as_millis(), "play_ms": elapsed.as_millis(),
         "ready_ms": start.map(|s| s.duration_since(loading).as_millis()), "fixed_step_ms": opts.fixed_step,
         "frame_p50_us": percentile(&timing, 50), "frame_p95_us": percentile(&timing, 95),

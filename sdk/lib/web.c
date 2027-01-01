@@ -13,6 +13,8 @@ WEB(hidden) int web_hidden(void);
 __attribute__((import_module("zeus"), import_name("attract"))) int zeus_attract(void);
 bool zeusIsAttractMode(void) { return zeus_attract(); }
 __attribute__((import_module("zeus"), import_name("loading"))) void zeus_loading(int permille);
+__attribute__((import_module("zeus"), import_name("gpu_memory"))) int zeus_gpu_memory(ZeusGpuMemory *);
+bool zeusGpuMemory(ZeusGpuMemory *out) { return out && zeus_gpu_memory(out); }
 void zeusLoadingProgress(float fraction) {
     /* What is no fraction (negative, not a number) is none. */
     zeus_loading(fraction >= 1 ? 1000 : fraction > 0 ? (int)(fraction * 1000) : 0);

@@ -178,7 +178,7 @@ def audit(path, system, env):
         else:
             imports = output("llvm-readobj", "--coff-imports", path)
         libs = set(re.findall(r"[\w.-]+\.dll", imports.lower()))
-        forbidden = {"ws2_32.dll", "wsock32.dll", "wininet.dll", "winhttp.dll", "ucrtbase.dll"}
+        forbidden = {"wsock32.dll", "wininet.dll", "winhttp.dll", "ucrtbase.dll"}
         os_lib = Path(os.environ["SystemRoot"]) / "System32"
         unexpected = {lib for lib in libs if lib in forbidden or
                       lib.startswith(("sdl", "vcruntime", "msvcp", "api-ms-win-crt")) or
@@ -203,8 +203,10 @@ def audit(path, system, env):
     if features != {"rav1d_safe bitdepth_8"}:
         sys.exit(f"Expected only rav1d-safe bitdepth_8: {features}")
     print("AV1 decoder features: bitdepth_8")
+    # The offline worker has no socket capability. Only the explicit CLI
+    # debugger accepts loopback connections (Winsock and WebSocket handshake).
     network = packages & {"iroh", "reqwest", "tokio", "socket2", "mio", "quinn", "rustls",
-                          "hyper", "tungstenite", "ureq", "openssl", "libp2p", "webrtc"}
+                          "hyper", "ureq", "openssl", "libp2p", "webrtc"}
     if network:
         sys.exit(f"Network dependencies in player: {sorted(network)}")
     print(f"Checked {len(packages)} active package names and the {len(font):,}-byte font payload")

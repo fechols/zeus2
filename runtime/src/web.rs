@@ -50,6 +50,13 @@ pub(crate) fn import(ns: &str, name: &str) -> Option<Host> {
             c.data.gpu.lock().unwrap().set_scaling(code as u8);
             Ok(1)
         },
+        ("zeus", "gpu_memory") => |c, a| {
+            if a[0] == 0 { return Ok(0) }
+            let info = c.data.gpu.lock().unwrap().allocation_info(c.data.budget.left());
+            let record = info.map(u64::to_le_bytes);
+            c.memory.write(a[0], record.as_flattened())?;
+            Ok(1)
+        },
         ("zeus", "rank") => |c, _| Ok(c.data.rank as u64),
         ("zeus", "ranks") => |c, _| Ok(c.data.team.as_ref().map_or(1, |t| t.bus.memories.len() as u64)),
         ("zeus", "frame_rank") => |c, a| Ok(c.data.team.as_ref().filter(|_| !c.data.helper)
@@ -118,7 +125,7 @@ fn give(c: &Call<'_>, data: &[u8], to: u64, room: u64) -> Result<u64> {
 
 /// `performance.now()`.
 fn now(c: &mut Call<'_>, _: &[u64]) -> Result<u64> {
-    Ok((c.data.start.elapsed().as_secs_f64() * 1000.).to_bits())
+    Ok((c.data.start.elapsed().saturating_sub(c.data.tools.stopped()).as_secs_f64() * 1000.).to_bits())
 }
 /// `console.log`.
 fn log(c: &mut Call<'_>, a: &[u64]) -> Result<u64> {
@@ -479,6 +486,9 @@ fn audio(c: &mut Call<'_>, a: &[u64]) -> Result<u64> {
         *w = u64::from_le_bytes(b)
     }
     let op = a[0] as u32;
+    if (600..=606).contains(&op) {
+        return Ok(c.data.audio.stream_control(words[0], op, words[1]));
+    }
     if zeus_audio::Engine::is_decode(op) {
         let rank = c.data.rank;
         return Ok(c.data.jobs.buffer(rank, words[1] as u32).map_or(0, |data| c.data.audio.decode_shared(rank, words[0], data)));
@@ -602,7 +612,7 @@ impl zeus_audio::Memory for Guest<'_> {
 fn clock(c: &mut Call<'_>, a: &[u64]) -> Result<u64> {
     let ns = match a[0] {
         0 => std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_nanos(),
-        _ => c.data.start.elapsed().as_nanos(),
+        _ => c.data.start.elapsed().saturating_sub(c.data.tools.stopped()).as_nanos(),
     };
     c.memory.write(a[2], &(ns as u64).to_le_bytes())?;
     Ok(0)

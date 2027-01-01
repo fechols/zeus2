@@ -40,6 +40,8 @@
 
 mod calls;
 mod decode;
+mod stream;
+pub use stream::{Asset, movie_tracks};
 mod prepare;
 use prepare::build_context;
 #[cfg(test)]
@@ -366,6 +368,7 @@ struct State {
     params: HashMap<(u64, F), u64>,
     /// Bytes of samples in the AudioBuffers.
     held: u64,
+    streams: HashMap<u64, Arc<stream::Transport>>,
     decodes: worker::Decodes,
 }
 
@@ -587,6 +590,9 @@ impl State {
     /// Lets go of an object, and of what goes with it.
     fn remove(&mut self, shared: &Shared, handle: u64) -> R<()> {
         let index = self.index(handle)?;
+        if let Some(t) = self.streams.remove(&handle) {
+            t.close();
+        }
         self.impulses.remove(&handle);
         if matches!(self.slots[index].object, Some(Object::Context)) {
             self.watchers.clear();
@@ -674,6 +680,9 @@ impl State {
     /// The context closed, and everything made with it let go: its handle
     /// stays, as a closed context's.
     fn close(&mut self, shared: &Shared) {
+        for (_, t) in self.streams.drain() {
+            t.close();
+        }
         for port in lock(&shared.ports).drain() {
             port.1.gone.store(true, Ordering::Relaxed);
         }

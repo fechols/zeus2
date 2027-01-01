@@ -53,7 +53,7 @@ pub struct Picture {
     pub generation: u64,
     pub slot: u32,
 }
-#[derive(Serialize, Deserialize)]
+#[derive(Serialize, Deserialize, Clone)]
 pub struct Frame {
     /// Preferred picture width for this animation turn, or zero to keep it.
     pub width: u32,
@@ -76,6 +76,8 @@ pub const MAX_EVENTS: usize = 512;
 /// Independent of display cadence. Time in milliseconds since play began.
 #[derive(Serialize, Deserialize, Default, Clone)]
 pub struct InputTick {
+    /// Logical destinations of physical Select and Start taps.
+    pub taps: Option<[u16; 4]>,
     pub sequence: u64,
     pub timestamp: f64,
     pub hidden: bool,
@@ -171,6 +173,7 @@ pub struct Output {
     pub scaling: u8,
     pub width: u32,
     pub height: u32,
+    pub gpu_us: Option<f64>,
     pub render_us: u64,
     pub readback_us: u64,
     #[serde(skip)]

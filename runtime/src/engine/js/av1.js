@@ -356,3 +356,116 @@ export class AV1Reader {
         for(let chunk;(chunk=await this.read());)yield chunk;
     }
 }
+
+// A small queue of owned WebCodecs frames. The render clock advances only
+// when samples reach the graph. A silent film uses the monotonic game clock.
+export class MoviePlayer {
+    static async open(path,context,{audioTrack=0,subtitleTrack=-1}={}){
+        const raw=await Zeus.movieTracks(path);
+        const view=new DataView(raw.buffer,raw.byteOffset,raw.byteLength);
+        let at=0;
+        const word=()=>{at+=4;return view.getUint32(at-4,true);};
+        const time=()=>{at+=8;return Number(view.getBigUint64(at-8,true));};
+        const text=()=>{const n=word();at+=n;return new TextDecoder().decode(raw.subarray(at-n,at));};
+        const sounds=word(),texts=word();
+        const m=new MoviePlayer();
+        m.audioTracks=Array.from({length:sounds},text);
+        m.subtitleTracks=Array.from({length:texts},()=>({language:text(),cues:Array.from({length:word()},()=>({start:time(),end:time(),text:text()}))}));
+        m.subtitleTrack=subtitleTrack;
+        m.path=path;m.context=context;m.frames=[];m.elapsed=0;m.serial=0;m.loop=false;
+        try{
+            m.reader=await AV1Reader.open(path);
+            m.decoder=new VideoDecoder({output:f=>{if(m.closed)f.close();else m.frames.push(f);},error:e=>m.error=e});
+            m.decoder.configure(m.reader.config);
+            if(sounds)await m.selectAudio(audioTrack);
+            m.fill();
+            return m;
+        }catch(e){m.close();throw e;}
+    }
+    get position(){return this.audio&&!this.silentTail?this.audio.position:this.elapsed+(this.since==null?0:(performance.now()-this.since)/1000);}
+    get duration(){return Math.max(this.audio?.duration??0,this.videoDuration??0);}
+    get subtitle(){
+        const t=this.position*1e6;
+        return this.subtitleTracks[this.subtitleTrack]?.cues.find(c=>c.start<=t&&t<c.end)?.text??"";
+    }
+    async selectAudio(track){
+        const sound=await this.context.openStream(this.path,{track});
+        if(this.closed){sound.release();return;}
+        const time=this.position;
+        try{if(time)sound.seek(time);sound.connect(this.context.destination);}
+        catch(e){sound.release();throw e;}
+        this.audio?.release();this.audio=sound;this.audioTrack=track;this.silentTail=false;this.since=null;
+        if(this.playing&&!this.buffering)sound.play();
+    }
+    play(){this.playing=true;if(this.frames.length||this.started)this.startClock();else this.buffering=true;}
+    startClock(){
+        this.buffering=false;this.started=true;
+        if(this.audio&&!this.silentTail)this.audio.play();else this.since??=performance.now();
+    }
+    pause(){this.elapsed=this.position;this.since=null;this.playing=false;this.audio?.pause();}
+    async seek(seconds){
+        if(!Number.isFinite(seconds)||seconds<0||seconds>86400||(this.audio?.duration>0&&seconds>this.audio.duration))throw RangeError("Invalid time");
+        if(this.seeking)throw Error("Seek pending");
+        this.seeking=true;
+        try{
+            this.serial++;this.buffering=true;this.started=false;this.silentTail=false;
+            this.audio?.pause();this.since=null;
+            this.decoder.reset();
+            await this.reading;
+            if(this.closed)return;
+            for(const f of this.frames.splice(0))f.close();
+            await this.reader.seek(Math.round(seconds*1e6));
+            if(this.closed)return;
+            this.decoder.configure(this.reader.config);this.eof=false;this.flushed=false;this.elapsed=seconds;
+            this.audio?.seek(seconds);
+        }finally{this.seeking=false;}
+        this.fill();
+    }
+    fill(){
+        if(this.closed||this.reading||this.seeking||this.eof||this.error)return;
+        const token=this.serial;
+        this.reading=(async()=>{
+            while(!this.closed&&token===this.serial&&this.frames.length+this.decoder.decodeQueueSize<6){
+                const chunk=await this.reader.read();
+                if(this.closed||token!==this.serial)return;
+                if(!chunk){
+                    this.eof=true;
+                    await this.decoder.flush();
+                    if(token===this.serial)this.flushed=true;
+                    return;
+                }
+                this.videoDuration=(chunk.timestamp+(chunk.duration??0))/1e6;
+                this.decoder.decode(chunk);
+            }
+        })().catch(e=>{if(token===this.serial)this.error=e;}).finally(()=>{this.reading=null;});
+    }
+    // Call once per animation frame. The caller owns any returned frame.
+    update(){
+        if(this.error)throw this.error;
+        if(this.audio?.state==="error")throw Error("Audio decode failed");
+        if(this.closed||this.seeking)return null;
+        this.fill();
+        if(this.playing&&this.buffering&&this.frames.length)this.startClock();
+        let result=null;
+        // Alternate language tracks may finish before the last video frame.
+        if(!this.silentTail&&this.audio?.state==="ended"){
+            this.elapsed=this.audio.position;
+            this.since=this.playing?performance.now():null;
+            this.silentTail=true;
+        }
+        const time=this.position*1e6;
+        while(this.frames.length&&this.frames[0].timestamp<=time+1000){
+            result?.close();result=this.frames.shift();
+        }
+        if(this.ended&&this.loop&&this.playing)this.seek(0).catch(e=>this.error=e);
+        return result;
+    }
+    get ended(){return !this.seeking&&!!this.flushed&&!this.frames.length&&(!this.audio||this.audio.state==="ended");}
+    close(){
+        if(this.closed)return;
+        this.closed=true;this.serial++;this.audio?.release();
+        if(this.decoder&&this.decoder.state!=="closed")this.decoder.close();
+        for(const f of this.frames.splice(0))f.close();
+        this.reader?.close();
+    }
+}

@@ -1,0 +1,31 @@
+{
+  "name": "zeus2-debug",
+  "displayName": "Zeus 2 WebAssembly",
+  "publisher": "zeus2",
+  "version": "0.1.0",
+  "license": "MIT",
+  "engines": {"vscode": "^1.85.0"},
+  "main": "./extension.js",
+  "activationEvents": ["onDebugResolve:zeus2", "onDebugAdapterProtocolTracker:zeus2"],
+  "categories": ["Debuggers"],
+  "contributes": {
+    "commands": [
+      {"command":"zeus2.memory","title":"Zeus 2: Inspect Memory"},
+      {"command":"zeus2.watch","title":"Zeus 2: Watch Memory Writes"}
+    ],
+    "debuggers": [{
+      "type":"zeus2", "label":"Zeus 2", "languages":["c","cpp","rust"],
+      "configurationAttributes":{
+        "attach":{"properties":{"port":{"type":"integer","default":4711}}},
+        "launch":{"required":["cartridge"],"properties":{
+          "player":{"type":"string","default":"zeus2"},
+          "cartridge":{"type":"string"},
+          "symbols":{"type":"string"},
+          "port":{"type":"integer","default":4711},
+          "args":{"type":"array","items":{"type":"string"}}
+        }}
+      },
+      "initialConfigurations":[{"type":"zeus2","request":"attach","name":"Attach to Zeus 2","port":4711}]
+    }]
+  }
+}

@@ -45,13 +45,15 @@ Zeus 2 is a **retro game console for Windows, Linux, Raspberry Pi 5 and Apple si
 
 - **48 kHz stereo** with positional 3D sound
 - Real-time synthesis, mixing, filters and effects
-- Built-in decoding for compressed audio and custom processing with AudioWorklets
+- Streaming FLAC, Ogg Vorbis and Ogg Opus, plus custom processing with AudioWorklets
+- [AV1 movies with synchronized sound, alternate languages and subtitles](sdk/development.md#stream-music-and-play-movies)
 
 ## 👨‍👩‍👧‍👦 A console for everyone
 
 - **Up to 16 player profiles**, each with favourites, play history and separate saves
 - **64 MiB of save space per game, per profile**, with backup, restore and individual file recovery on removable drives
 - PIN-protected family controls with age restrictions and daily limits that count active play
+- [Controller layouts](sdk/development.md#four-controllers) per profile and session guests for four controllers
 - Console-wide mono sound and a vibration switch for every game
 - Adjustable menu size, high contrast, reduced motion and controller stick deadzones
 - Nine interface languages, with Japanese and Simplified Chinese available when suitable fonts are installed
@@ -68,7 +70,8 @@ Zeus 2 is a **retro game console for Windows, Linux, Raspberry Pi 5 and Apple si
 - **[Vector graphics](sdk/README.md#vector-graphics) and [sprites](sdk/README.md#pixijs).** SVG artwork and textured sprites are drawn by the console on the GPU, with a Pixi-style API for C++23, Rust and [JavaScript](sdk/js/README.md#drawing-and-built-in-modules) games.
 - **[Tiled AV1 video](sdk/README.md#av1-video)** with asynchronous WebCodecs callbacks, 8-bit SDR up to 4K and direct uploads to WebGPU textures.
 - **Sandboxed games.** Each game runs in its own restricted process. The console manages saves and file access.
-- **Fully offline.** Fetch reads files from the cartridge. Zeus 2 has no networking API and rejects WASI socket imports.
+- **Offline games.** Fetch reads files from the cartridge. Zeus 2 rejects WASI socket imports. Only an explicit debugger flag opens a localhost listener in the launcher.
+- [Developer tools](sdk/development.md) include input recording and replay, profiling, GPU memory reporting, DevTools, LLDB and a VS Code debugger for wasm32 and wasm64.
 - **Runtime text rendering.** Menus draw glyphs from installed fonts. A compact Noto Sans outline serves as the menu fallback and the shared font for games.
 
 ## Player sizes
@@ -77,18 +80,21 @@ These players include native Rapier 2D and 3D and sandboxed V8 built with `-Os`.
 
 | Platform | CPU target | Unpacked player | UPX packed |
 | --- | --- | ---: | ---: |
-| Windows | x86-64-v3 | 62.40 MB | **21.97 MB** |
+| Windows with integrated developer tools | x86-64-v3 | 64.48 MB | **22.74 MB** |
+| Windows, previous build | x86-64-v3 | 62.40 MB | **21.97 MB** |
 | Linux | x86-64-v3 | 65.31 MB | **22.23 MB** |
 | Raspberry Pi 5 | Cortex-A76, 64-bit Linux | 64.83 MB | **20.86 MB** |
 
-These three players include SDL3 and need **Vulkan 1.3** for games. Windowed games require synchronized Vulkan presentation (FIFO), including with `--copy`. A software renderer can show the library and settings. For testing games on software Vulkan, such as Mesa’s lavapipe under WSL, opt in with `--software-gpu` or `ZEUS_SOFTWARE_GPU=1`. See [Security](SECURITY.md) for the implications of running game shaders on the CPU.
+Only the Windows build has been remeasured with the integrated developer tools, replay and streaming media. The Linux and Pi figures are from the preceding build.
+
+Players for these three platforms include SDL3 and need **Vulkan 1.3** for games. Windowed games require synchronized Vulkan presentation (FIFO), including with `--copy`. A software renderer can show the library and settings. For testing games on software Vulkan, such as Mesa’s lavapipe under WSL, opt in with `--software-gpu` or `ZEUS_SOFTWARE_GPU=1`. See [Security](SECURITY.md) for the implications of running game shaders on the CPU.
 
 The Windows and Linux x64 players require an x86-64-v3 processor with AVX2, FMA and BMI2. The standalone Windows executable includes the C runtime. Linux and Pi 5 use the system C and C++ runtimes (`libstdc++.so.6`).
 
 The executable unpacks in memory at launch. V8 needs no separately installed runtime or snapshot file.
 
 <p align="center">
-  <strong>No cloud. No subscriptions. No networking. Just games.</strong><br>
+  <strong>No cloud. No subscriptions. Offline games.</strong><br>
   <em>Zeus 2 — Small enough to take anywhere. Powerful enough to build worlds.</em> ⚡
 </p>
 
@@ -305,6 +311,7 @@ sh tools/check-examples.sh
 sh tools/check-usability.sh
 python tools/check-video.py
 python tools/check-audio.py
+python tools/check-developer.py --native
 python tools/check-languages.py
 python tools/check-widths.py --widths 32
 python tools/js-api.py --check
@@ -328,6 +335,8 @@ The video check requires FFmpeg. It remuxes the bundled example into IVF and ord
 By default the console allocates the shared pictures for each game and lends them to its worker. Use `--copy` to keep GPU acceleration while passing frames as pixel data. The windowed `--report` includes `shared_pictures` and `pictures_submitted`. See [Security](SECURITY.md#shared-pictures) for limits and driver assumptions.
 
 Both paths use a FIFO display swapchain with triple buffering by default. Games can [request double buffering](sdk/README.md#display-buffering) for lower latency. The Vulkan report includes `buffering`, `swapchain_min_images` and `swapchain_images` for the preference, requested minimum and actual image count.
+
+[Developer checks](tools/check-developer.py) exercise replay, profiling, frame logs, streaming audio and multilingual AV1 playback. Add `--native` to build the shared movie library's C test for `ZEUS_TARGET`. Add `--wide` on a machine with over 4 GiB free to test source breakpoints, memory reads and writes, and a data breakpoint above the wasm32 address range. With Node.js 22 or newer, add `--inspector` to check JavaScript evaluation and detaching while paused. Use `--vscode "/path/to/Code"` to also run the VS Code extension in an isolated editor profile. Supply the editor executable itself. Add `--pause-cart target/games/spin.zcart` to test the game clock with the debugger and the pause menu active together.
 
 To test physical presentation, run `python tools/check-display.py target/release/zeus2 target/games/spin.zcart` after the example check. Append `.exe` to the player name on Windows. This tests both buffering preferences, ordered submissions, pause, resizing, fullscreen transitions, PNG captures, copy mode and takeover from a live preview. With the companion `resize.zcart` it also checks that closing during a pending resize leaves time to commit the final save in both presentation modes. Add `--require-shared` to require zero-copy presentation on every frame of the default transport. Run `python tools/check-languages.py --packaged` to check the SDK beside the tools. Set `ZEUS_BIN` for a different installation.
 

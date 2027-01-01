@@ -360,7 +360,7 @@ pub(super) fn operation(c: &mut Call<'_>, a: &[u64]) -> Result<u64> {
         .filter(|b| b.owner == owner)
         .map(|b| b.bytes.clone());
     drop(table);
-    let path = if matches!(op,10..=12|20..=24) {
+    let path = if matches!(op,10..=12|20..=24|43|44) {
         super::web::text(c, ptr, n as u64)?
     } else {
         String::new()
@@ -388,6 +388,7 @@ pub(super) fn operation(c: &mut Call<'_>, a: &[u64]) -> Result<u64> {
         20..=25 => Worker::Storage,
         32..=37 => Worker::Streams,
         40..=42 => Worker::Controls,
+        43 | 44 => Worker::AudioPrep,
         _ => Worker::Assets,
     };
     let _gate = (lane == Worker::Storage && sh.launch.preview).then(|| jobs.handoff.lock().unwrap());
@@ -428,6 +429,27 @@ pub(super) fn operation(c: &mut Call<'_>, a: &[u64]) -> Result<u64> {
             }
             32..=35 => stream(s, owner, id, op, arg as u32, data, off as usize)?,
             36 | 37 if data.is_some() => through(arg as u32, op == 37, data.unwrap())?,
+            43 | 44 => {
+                let Some(size) = s.game.file_len(&path) else {
+                    return Ok(Value::Error(MISSING));
+                };
+                if !s.budget.take(MEDIA_PAGES) {
+                    return Ok(Value::Error(QUOTA));
+                }
+                let asset = Arc::new(MediaFile {
+                    game: s.game.clone(),
+                    budget: s.budget.clone(),
+                    size,
+                    path,
+                });
+                if op == 43 {
+                    s.audio
+                        .open_stream(key.into(), asset, off as usize)
+                        .map_or(Value::Error(INVALID), Value::Number)
+                } else {
+                    zeus_audio::movie_tracks(asset).map_or(Value::Error(INVALID), Value::Data)
+                }
+            }
             40..=42 => {
                 let r = s.audio.control(key, op - 40);
                 if r { Value::Number(1) } else { Value::Error(REFUSED) }
@@ -440,6 +462,38 @@ pub(super) fn operation(c: &mut Call<'_>, a: &[u64]) -> Result<u64> {
         jobs.save_failed.store(true, Release);
     }
     Ok(ticket)
+}
+
+const MEDIA_PAGES: u64 = 128;
+struct MediaFile {
+    game: Game,
+    budget: Arc<Budget>,
+    size: usize,
+    path: String,
+}
+impl Drop for MediaFile {
+    fn drop(&mut self) {
+        self.budget.give(MEDIA_PAGES)
+    }
+}
+impl zeus_audio::Asset for MediaFile {
+    fn length(&self) -> u64 {
+        self.size as u64
+    }
+    fn read_at(&self, offset: u64, out: &mut [u8]) -> std::io::Result<()> {
+        let mut at = 0;
+        self.game
+            .read_range(&self.path, offset as usize, out.len(), |part| {
+                out[at..at + part.len()].copy_from_slice(part);
+                at += part.len();
+                Ok(())
+            })
+            .map_err(std::io::Error::other)?;
+        if at != out.len() {
+            return Err(std::io::ErrorKind::UnexpectedEof.into());
+        }
+        Ok(())
+    }
 }
 
 fn asset(s: &Shared, url: &str, op: u32, offset: u64, room: u64) -> Result<Value> {

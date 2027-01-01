@@ -2,6 +2,7 @@
 //! references, including start, element, and ref.func instructions. Convert
 //! defined memory into a private import so even a start function can use it.
 use anyhow::Result;
+mod trace;
 use std::convert::Infallible;
 use wasm_encoder::{
     CodeSection, EntityType, Function, ImportSection, Instruction as I, MemorySection, Module,
@@ -23,6 +24,8 @@ const HELPERS: [&str; 6] = [
 type Error = reencode::Error<Infallible>;
 
 struct Policy {
+    offsets: Option<Vec<Vec<(u32, u32)>>>,
+    debug: Option<trace::Plan>,
     imports: u32,
     types: u32,
     wide: bool,
@@ -30,9 +33,17 @@ struct Policy {
     added: bool,
     tables64: Vec<bool>,
 }
-pub(super) fn prepare(bytes: &[u8], memory: zeus_cart::Memory, imports: u32) -> Result<Vec<u8>> {
+pub(super) fn prepare(
+    bytes: &[u8],
+    memory: zeus_cart::Memory,
+    imports: u32,
+    debug: bool,
+    locations: Option<&mut crate::dev::profile::Locations>,
+) -> Result<Vec<u8>> {
     let mut module = Module::new();
     let mut policy = Policy {
+        offsets: locations.is_some().then(Vec::new),
+        debug: debug.then(|| trace::plan(bytes)).transpose()?,
         imports,
         types: 0,
         wide: memory.wide,
@@ -41,7 +52,52 @@ pub(super) fn prepare(bytes: &[u8], memory: zeus_cart::Memory, imports: u32) -> 
         tables64: tables64(bytes)?,
     };
     policy.parse_core_module(&mut module, Parser::new(0), bytes)?;
-    Ok(module.finish())
+    let image = module.finish();
+    if let (Some(locations), Some(maps)) = (locations, policy.offsets) {
+        let mut names = std::collections::HashMap::new();
+        let functions_count = imports as usize;
+        let mut functions = vec![];
+        for payload in Parser::new(0).parse_all(bytes) {
+            use wasmparser::{KnownCustom, Name, Payload};
+            match payload? {
+                Payload::CustomSection(s) => {
+                    if let KnownCustom::Name(section) = s.as_known() {
+                        for name in section.flatten() {
+                            if let Name::Function(map) = name {
+                                for n in map.into_iter().flatten() {
+                                    names.insert(n.index, n.name.to_owned());
+                                }
+                            }
+                        }
+                    }
+                }
+                Payload::CodeSectionEntry(body) => {
+                    functions.push(body.range().start as u32);
+                    locations
+                        .first
+                        .push(body.get_operators_reader()?.original_position() as u32);
+                }
+                _ => {}
+            }
+        }
+        for (n, start) in functions.into_iter().enumerate() {
+            let index = (functions_count + n) as u32;
+            locations.names.push((
+                start,
+                names.remove(&index).unwrap_or_else(|| format!("function {index}")),
+            ));
+        }
+        let mut maps = maps.into_iter();
+        for payload in Parser::new(0).parse_all(&image) {
+            if let wasmparser::Payload::CodeSectionEntry(body) = payload? {
+                let start = body.range().start as u32;
+                for (within, original) in maps.next().unwrap() {
+                    locations.offsets.push((start + within, original));
+                }
+            }
+        }
+    }
+    Ok(image)
 }
 /// Which of the module's tables have 64-bit indices. (A module imports no
 /// table: the runtime refuses one.)
@@ -61,6 +117,10 @@ impl Policy {
     fn add(&mut self, out: &mut ImportSection) {
         for (i, name) in HELPERS.into_iter().enumerate() {
             out.import(PRIVATE, name, EntityType::Function(self.types + i as u32));
+        }
+        if self.debug.is_some() {
+            out.import(PRIVATE, "trace", EntityType::Function(self.types + 6));
+            out.import(PRIVATE, "needed", EntityType::Function(self.types + 7));
         }
         if !self.memory.imported {
             out.import(
@@ -84,7 +144,7 @@ impl Reencode for Policy {
         Ok(if i < self.imports {
             i
         } else {
-            i + HELPERS.len() as u32
+            i + HELPERS.len() as u32 + 2 * u32::from(self.debug.is_some())
         })
     }
     fn memory_type(
@@ -139,6 +199,10 @@ impl Reencode for Policy {
         out.ty().function([I32], [I32]);
         out.ty().function([I32], [I32]);
 
+        if self.debug.is_some(){
+            out.ty().function([I32,I32,I64,I64],[I32]);
+            out.ty().function([I32],[I32]);
+        }
         Ok(())
     }
     fn parse_function_body(
@@ -146,10 +210,25 @@ impl Reencode for Policy {
         out: &mut CodeSection,
         body: wasmparser::FunctionBody,
     ) -> Result<(), Error> {
-        let mut f: Function = self.new_function_with_parsed_locals(&body)?;
+        let hook=self.imports+6;
+        let mut trace=self.debug.as_mut().map(|p|p.functions.pop_front().unwrap());
+        let mut f:Function=match &trace {
+            Some(t)=>t.start(hook,&self.debug.as_ref().unwrap().globals),
+            None=>self.new_function_with_parsed_locals(&body)?,
+        };
+        let mut map = Vec::new();
         let mut ops = body.get_operators_reader()?;
         while !ops.eof() {
-            let op = ops.read()?;
+            let (op, pc) = ops.read_with_offset()?;
+            if let Some(t) = &mut trace {
+                t.before(&mut f, hook, pc as u32, &op);
+            }
+            if self.offsets.is_some() {
+                let pos = f.byte_len() as u32;
+                if map.last().is_none_or(|&(i, o)| pos - i != pc as u32 - o) {
+                    map.push((pos, pc as u32));
+                }
+            }
             let (offset, index) = match op {
                 Operator::TableGrow { table } => {
                     // Keep the reference operand on the Wasm stack. Only
@@ -186,12 +265,20 @@ impl Reencode for Policy {
                 Operator::MemoryAtomicWait64 { memarg } => (memarg.offset, 2),
                 Operator::MemoryAtomicNotify { memarg } => (memarg.offset, 3),
                 other => {
-                    f.instruction(&self.instruction(other)?);
+                    if let Some(t) = &trace {
+                        f.instruction(&self.instruction(other.clone())?);
+                        t.after(&mut f, hook, &self.debug.as_ref().unwrap().globals, &other);
+                    } else {
+                        f.instruction(&self.instruction(other)?);
+                    }
                     continue;
                 }
             };
             f.instruction(&I::I64Const(offset as i64));
             f.instruction(&I::Call(self.imports + index));
+        }
+        if let Some(maps) = self.offsets.as_mut() {
+            maps.push(map);
         }
         out.function(&f);
         Ok(())

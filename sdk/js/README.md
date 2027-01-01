@@ -89,6 +89,8 @@ directly with `zeus-cart pack`.
 
 ## Reading AV1 video
 
+See [streaming audio and synchronized movies](../development.md#stream-music-and-play-movies) to package alternate audio and subtitles with AV1, select a language or play long music tracks.
+
 ~~~js
 import { AV1Reader } from "zeus:av1";
 

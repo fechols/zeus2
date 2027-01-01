@@ -300,6 +300,35 @@ unsafe extern "C" {
 unsafe extern "C" {
     pub fn zeusLoadingProgress(fraction: f32);
 }
+#[repr(C)]
+#[derive(Debug, Default, Copy, Clone)]
+pub struct ZeusGpuMemory {
+    pub budget: u64,
+    pub used: u64,
+    pub available: u64,
+    pub device: u64,
+    pub shared: bool,
+    pub reserved: [u8; 7usize],
+}
+#[allow(clippy::unnecessary_operation, clippy::identity_op)]
+const _: () = {
+    ["Size of ZeusGpuMemory"][::core::mem::size_of::<ZeusGpuMemory>() - 40usize];
+    ["Alignment of ZeusGpuMemory"][::core::mem::align_of::<ZeusGpuMemory>() - 8usize];
+    ["Offset of field: ZeusGpuMemory::budget"]
+        [::core::mem::offset_of!(ZeusGpuMemory, budget) - 0usize];
+    ["Offset of field: ZeusGpuMemory::used"][::core::mem::offset_of!(ZeusGpuMemory, used) - 8usize];
+    ["Offset of field: ZeusGpuMemory::available"]
+        [::core::mem::offset_of!(ZeusGpuMemory, available) - 16usize];
+    ["Offset of field: ZeusGpuMemory::device"]
+        [::core::mem::offset_of!(ZeusGpuMemory, device) - 24usize];
+    ["Offset of field: ZeusGpuMemory::shared"]
+        [::core::mem::offset_of!(ZeusGpuMemory, shared) - 32usize];
+    ["Offset of field: ZeusGpuMemory::reserved"]
+        [::core::mem::offset_of!(ZeusGpuMemory, reserved) - 33usize];
+};
+unsafe extern "C" {
+    pub fn zeusGpuMemory(out: *mut ZeusGpuMemory) -> bool;
+}
 unsafe extern "C" {
     pub fn documentHidden() -> bool;
 }
@@ -7934,6 +7963,98 @@ unsafe extern "C" {
 }
 unsafe extern "C" {
     pub fn av1Close(reader: *mut AV1Reader);
+}
+unsafe extern "C" {
+    pub fn zeusStreamOpen(
+        context: WAAudioContext,
+        url: *const ::core::ffi::c_char,
+        audioTrack: u32,
+    ) -> WebPromise;
+}
+unsafe extern "C" {
+    pub fn zeusStreamTake(arg1: WebPromise) -> WAAudioNode;
+}
+unsafe extern "C" {
+    pub fn zeusStreamPlay(arg1: WAAudioNode) -> bool;
+}
+unsafe extern "C" {
+    pub fn zeusStreamPause(arg1: WAAudioNode);
+}
+unsafe extern "C" {
+    pub fn zeusStreamSeek(arg1: WAAudioNode, seconds: f64) -> bool;
+}
+unsafe extern "C" {
+    pub fn zeusStreamLoop(arg1: WAAudioNode, enabled: bool);
+}
+unsafe extern "C" {
+    pub fn zeusStreamPosition(arg1: WAAudioNode) -> f64;
+}
+unsafe extern "C" {
+    pub fn zeusStreamDuration(arg1: WAAudioNode) -> f64;
+}
+pub const ZEUS_STREAM_CLOSED: ZeusStreamState = 0;
+pub const ZEUS_STREAM_PAUSED: ZeusStreamState = 1;
+pub const ZEUS_STREAM_PLAYING: ZeusStreamState = 2;
+pub const ZEUS_STREAM_ENDED: ZeusStreamState = 3;
+pub const ZEUS_STREAM_FAILED: ZeusStreamState = 4;
+pub type ZeusStreamState = ::core::ffi::c_uint;
+unsafe extern "C" {
+    pub fn zeusStreamState(arg1: WAAudioNode) -> ZeusStreamState;
+}
+#[repr(C)]
+#[derive(Debug)]
+pub struct ZeusFilm {
+    _unused: [u8; 0],
+}
+unsafe extern "C" {
+    pub fn zeusFilmOpen(
+        arg1: WAAudioContext,
+        url: *const ::core::ffi::c_char,
+        audioTrack: u32,
+    ) -> WebPromise;
+}
+unsafe extern "C" {
+    pub fn zeusFilmTake(arg1: WebPromise) -> *mut ZeusFilm;
+}
+unsafe extern "C" {
+    pub fn zeusFilmPlay(arg1: *mut ZeusFilm);
+}
+unsafe extern "C" {
+    pub fn zeusFilmPause(arg1: *mut ZeusFilm);
+}
+unsafe extern "C" {
+    pub fn zeusFilmSeek(arg1: *mut ZeusFilm, seconds: f64) -> bool;
+}
+unsafe extern "C" {
+    pub fn zeusFilmPosition(arg1: *const ZeusFilm) -> f64;
+}
+unsafe extern "C" {
+    pub fn zeusFilmDuration(arg1: *const ZeusFilm) -> f64;
+}
+unsafe extern "C" {
+    pub fn zeusFilmLoop(arg1: *mut ZeusFilm, enabled: bool);
+}
+unsafe extern "C" {
+    pub fn zeusFilmEnded(arg1: *const ZeusFilm) -> bool;
+}
+unsafe extern "C" {
+    pub fn zeusFilmUpdate(arg1: *mut ZeusFilm, out: *mut WCVideoFrame) -> WCStatus;
+}
+unsafe extern "C" {
+    pub fn zeusFilmLanguage(
+        arg1: *const ZeusFilm,
+        subtitles: bool,
+        track: u32,
+    ) -> *const ::core::ffi::c_char;
+}
+unsafe extern "C" {
+    pub fn zeusFilmSelectAudio(arg1: *mut ZeusFilm, track: u32) -> bool;
+}
+unsafe extern "C" {
+    pub fn zeusFilmSubtitle(arg1: *const ZeusFilm, track: u32) -> *const ::core::ffi::c_char;
+}
+unsafe extern "C" {
+    pub fn zeusFilmClose(arg1: *mut ZeusFilm);
 }
 pub const TURBO_OK: _bindgen_ty_6 = 0;
 pub const TURBO_AGAIN: _bindgen_ty_6 = -1;

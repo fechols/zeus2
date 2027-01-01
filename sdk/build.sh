@@ -34,6 +34,12 @@ compile() {
     fi
     "$WASI_SDK/bin/$compiler_name" $flags -I"$here/include" "$@"
 }
+debug_output=
+if [ "${1-}" = --debug ]; then
+    shift
+    [ "${1-}" = -o ] && [ -n "${2-}" ] || { echo "use --debug -o game/main.wasm ..." >&2; exit 1; }
+    debug_output=$2
+fi
 if [ "${ZEUS_TURBO:-0}" = 1 ]; then
     ZEUS_MAX_MEMORY=$max
     set -- -DZEUS_TURBO=1 "$@"
@@ -70,7 +76,7 @@ EOF
 )
 objects=$cache/${key%% *}
 mkdir -p "$objects"
-for part in promise web webgpu webgpu_stubs webaudio webaudio_stubs webcodecs av1 vector sprite three physics; do
+for part in promise web webgpu webgpu_stubs webaudio webaudio_stubs webcodecs av1 film vector sprite three physics; do
     obj=$objects/$part.o
     if [ ! -s "$obj" ]; then
         # Builds at the same time see the whole object or none.
@@ -83,9 +89,19 @@ for part in promise web webgpu webgpu_stubs webaudio webaudio_stubs webcodecs av
 done
 set -- "$objects"/*.o "$@"
 fi
+if [ -n "$debug_output" ]; then set -- "$@" -g -O0; fi
 compile "$cc" $std \
     -mexec-model=reactor \
     -Wl,--export=main,--export-if-defined=wasi_thread_start \
     -Wl,--import-memory,--shared-memory,--max-memory="$ZEUS_MAX_MEMORY" \
     -Wl,-z,stack-size=1048576 \
     -lm "$@"
+if [ -n "$debug_output" ]; then
+    out_dir=$(dirname "$debug_output")
+    if [ "$(basename "$out_dir")" = game ]; then out_dir=$(dirname "$out_dir"); fi
+    symbols=${ZEUS_DEBUG_MODULE:-"$out_dir/game.debug.wasm"}
+    [ "$symbols" != "$debug_output" ] || exit 1
+    cp "$debug_output" "$symbols"
+    "$WASI_SDK/bin/llvm-strip" --strip-debug "$debug_output"
+    echo "Debug module: $symbols"
+fi

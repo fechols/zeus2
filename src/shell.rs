@@ -36,6 +36,7 @@ mod capture;
 use capture::Captures;
 mod draw;
 mod gestures;
+mod layouts;
 mod launch;
 mod menu;
 mod preview;
@@ -238,6 +239,8 @@ const NOTE: Duration = Duration::from_secs(2);
 /// How long a game asked to end may take over the frame it is making.
 const END_WAIT: Duration = Duration::from_millis(250);
 struct Player {
+    layouts: [library::Layout; 4],
+    debug_time: Duration,
     stats: Stats,
     session: Session,
     path: PathBuf,
@@ -331,7 +334,20 @@ impl Player {
     fn play_elapsed(&self) -> Duration {
         self.elapsed().saturating_sub(self.preview_time)
     }
+    fn sync_debug_clock(&mut self) {
+        // The pause menu shifts start by its entire duration on resume.
+        // Sample at both boundaries so time stopped by both is charged once.
+        let stopped = crate::developer::stopped_time();
+        let delta = stopped.saturating_sub(self.debug_time);
+        self.debug_time = stopped;
+        if self.paused.is_none() || self.stats.startup.is_none() {
+            self.start += delta;
+            self.next += delta;
+            if let Some(pending) = self.pending.as_mut() { *pending += delta; }
+        }
+    }
     fn pause(&mut self, input: &mut Input, sound: Option<&Sound>) {
+        self.sync_debug_clock();
         self.gestures = Default::default();
         self.paused.get_or_insert_with(|| (Instant::now(), Nav::default(), String::new()));
         self.pressed.cancel();
@@ -342,6 +358,7 @@ impl Player {
         }
     }
     fn resume(&mut self, input: &mut Input) {
+        self.sync_debug_clock();
         if let Some((at, ..)) = self.paused.take() {
             if self.stats.startup.is_some() { self.start += at.elapsed(); }
             self.gestures = Default::default();
@@ -371,7 +388,13 @@ impl Player {
     }
     /// Deadlines stay on the original grid even after a late wakeup.
     fn input_delay(&self) -> Duration {
-        if self.stats.startup.is_none() || self.paused.is_some() { return Duration::MAX }
+        if self.stats.startup.is_none()
+            || self.paused.is_some()
+            || crate::developer::paused()
+            || crate::replay::playing()
+        {
+            return Duration::MAX;
+        }
         let ns = (u128::from(self.next_tick) * 1_000_000_000).div_ceil(INPUT_HZ.into());
         Duration::from_nanos(ns as u64).saturating_sub(self.elapsed())
     }
@@ -408,6 +431,10 @@ impl Player {
         Ok(())
     }
     fn sample(&mut self, input: &mut Input, pads: &[u8]) -> Result<()> {
+        if crate::developer::paused() || crate::replay::playing() {
+            input.events();
+            return Ok(());
+        }
         let hidden = self.paused.is_some();
         let elapsed = self.elapsed();
         let tick = (elapsed.as_nanos() * INPUT_HZ as u128 / 1_000_000_000) as u64;
@@ -446,12 +473,19 @@ impl Player {
         }
         self.sequence += 1;
         let timestamp = elapsed.as_secs_f64() * 1000.;
+        let mut gamepads = if hidden || self.typing() {
+            vec![0; pads.len()]
+        } else {
+            self.gestures.frame(pads)
+        };
+        let taps = layouts::apply(&mut gamepads, &self.layouts);
         self.session.sample(InputTick {
             sequence: self.sequence,
             timestamp,
+            taps: Some(taps),
             hidden,
             preview: false,
-            gamepads: if hidden || self.typing() { vec![0; pads.len()] } else { self.gestures.frame(pads) },
+            gamepads,
             events: self.pressed.deliver(if hidden { vec![] } else { input.events() }),
             sampled_sensors: if hidden { 0 } else { self.sensors },
             sensors: input.sensors(if hidden { 0 } else { self.sensors }, timestamp),
@@ -464,7 +498,20 @@ impl Player {
         if self.pending.is_none()
             && (self.draining || self.blocked || hidden != self.sent_hidden || !hidden && now >= self.next)
         {
-            self.session.send(&Frame {
+            let mut recorded = None;
+            if crate::replay::playing() && !self.draining && !self.blocked {
+                if hidden {
+                    return Ok(());
+                }
+                let Some(mut frame) = self.session.playback()? else {
+                    self.draining = true;
+                    return Ok(());
+                };
+                self.sequence = frame.sequence;
+                frame.released = std::mem::take(&mut self.released);
+                recorded = Some(frame);
+            }
+            let turn = recorded.unwrap_or_else(|| Frame {
                 width: self.resize.width,
                 elapsed: self.elapsed().as_secs_f64() * 1000.,
                 sequence: self.sequence,
@@ -473,7 +520,8 @@ impl Player {
                 locked: self.locked && !hidden,
                 device_results: self.commands.collect(self.elapsed().as_secs_f64() * 1000., hidden),
                 quit: false,
-            })?;
+            });
+            self.session.send(&turn)?;
             self.sent_hidden = hidden;
             self.pending = Some(now);
             let period = Duration::from_secs_f64(1. / f64::from(fps.max(1)));
@@ -492,6 +540,11 @@ impl Player {
         // Configuration can happen in a constructor, before ready, or
         // while a frame is pending. Never wait for that frame to service it.
         self.session.serve_surface(|request, id, room| ui.allocate(request, id, room))?;
+        self.sync_debug_clock();
+        if crate::developer::paused() {
+            if let Some(s) = sound { s.clear_game(); }
+            return Ok(false);
+        }
         let fps = c.fps;
         let wait = if self.preview { Duration::ZERO } else { Duration::from_millis(2) };
         if self.stats.startup.is_none() {
@@ -515,14 +568,25 @@ impl Player {
         if self.pending.is_some()
             && let Some(frame) = self.session.receive(self.input_delay().min(wait))?
         {
-            self.pending = None;
-            self.lock_id = frame.lock_id;
-            for e in &frame.effects {
-                self.commands.rumble(
-                    e,
-                    !self.preview && !hidden && (c.vibration || e.reset) && input.effect(e),
+            if crate::developer::logging() {
+                crate::developer::frame(
+                    &frame,
                     self.elapsed().as_secs_f64() * 1000.,
-                );
+                    self.sequence,
+                    self.pending.unwrap().elapsed(),
+                )?;
+            }
+            self.pending = None;
+            // Playback supplies its own acknowledgements. Queuing live
+            // results would retain one per effect until a display pump.
+            if !crate::replay::playing() {
+                self.lock_id = frame.lock_id;
+                for e in &frame.effects {
+                    self.commands.rumble(
+                        e, !self.preview && !hidden && (c.vibration || e.reset) && input.effect(e),
+                        self.elapsed().as_secs_f64() * 1000.,
+                    );
+                }
             }
             self.blocked = frame.blocked;
             self.draining |= frame.done;
@@ -555,7 +619,7 @@ impl Player {
             if (self.preview || hidden) && self.lock_id != 0 {
                 self.commands.lock(std::mem::take(&mut self.lock_id), false);
             }
-            if !hidden && !self.preview {
+            if !crate::replay::playing() && !hidden && !self.preview {
                 self.pointer_lock = frame.pointer_lock;
                 let typing = self.typing();
                 self.keyboard.0 = frame.keyboard;
@@ -583,11 +647,12 @@ impl Player {
         pad: Keys,
         input: &mut Input,
         t: &T,
-        c: &mut Console,
+        settings: &mut Settings,
         root: &Path,
         back: &str,
         locale: &str,
     ) -> (Option<Control>, View) {
+        let c = &mut settings.console;
         let mut action = None;
         let view = ui.game(self.scaling, self.session.manifest.fsr_sharpness);
         // A screenshot is of the game: it is taken before anything of the
@@ -656,6 +721,7 @@ impl Player {
                 action = Some(Control::Shot)
             }
             nav.av(ui, t, c);
+            nav.layouts(ui, settings, t);
             if nav.press(ui, &t["quit"]) {
                 action = Some(Control::Quit)
             }
@@ -885,7 +951,7 @@ fn authorize(
     p.reset_day();
     ensure!(p.can_play(&session.manifest), "profile restricted");
     let changed = p.changed(&session.manifest.id, &session.digest);
-    if !bench.dev_saves && !(bench.watch && changed) {
+    if !crate::replay::playing() && !bench.dev_saves && !(bench.watch && changed) {
         if share && changed {
             settings.approve_shared(root, &session.manifest.id, &session.digest)?;
         } else {
@@ -934,6 +1000,8 @@ fn start(
     ui.scaler.last_viewport = None;
     let (start, path) = (Instant::now(), path.into());
     Ok(Player {
+        layouts: settings.layouts(),
+        debug_time: crate::developer::stopped_time(),
         stats: Stats::default(),
         size: (0, 0),
         session,
@@ -1197,7 +1265,15 @@ pub fn run(cart: Option<PathBuf>, mut roots: Vec<PathBuf>, script: Option<String
             }
             if ready > 0 {
                 let Some(p) = &mut player else { break };
-                if p.paused.is_some() || p.size.0 == 0 || reserved || gesture || early_error.is_some() { break }
+                if p.paused.is_some()
+                    || crate::developer::paused()
+                    || p.size.0 == 0
+                    || reserved
+                    || gesture
+                    || early_error.is_some()
+                {
+                    break;
+                }
                 let now = Instant::now();
                 if now >= deadline { break }
                 waited = true;
@@ -1209,7 +1285,12 @@ pub fn run(cart: Option<PathBuf>, mut roots: Vec<PathBuf>, script: Option<String
                     std::thread::sleep(most.min(p.next - now));
                 }
             }
-            if let Some(p) = &mut player && !reserved && !gesture && early_error.is_none()
+            if let Some(p) = &mut player
+                && !crate::developer::paused()
+                && !crate::replay::playing()
+                && !reserved
+                && !gesture
+                && early_error.is_none()
                 && p.input_delay().is_zero()
             {
                 for e in pump.poll_iter() {
@@ -1545,6 +1626,7 @@ pub fn run(cart: Option<PathBuf>, mut roots: Vec<PathBuf>, script: Option<String
                 c.fps
             };
             let mut fault = None;
+            p.layouts=settings.layouts();
             let mut stop = match early_error.map_or_else(|| p.advance(&mut ui, &mut input, &pads, sound.as_ref(), Console { fps, ..c }), Err) {
                 Ok(finished) => finished,
                 Err(e) => {
@@ -1554,6 +1636,7 @@ pub fn run(cart: Option<PathBuf>, mut roots: Vec<PathBuf>, script: Option<String
                 }
             };
             let control;
+            let locale = settings.locale.clone();
             (control, view) = p.draw(
                 &mut ui,
                 &mut captures,
@@ -1561,10 +1644,10 @@ pub fn run(cart: Option<PathBuf>, mut roots: Vec<PathBuf>, script: Option<String
                 pad,
                 &mut input,
                 &strings[&settings.locale],
-                &mut settings.console,
+                &mut settings,
                 &root,
                 if gamepad_hints { prompts[4] } else { "Esc" },
-                &settings.locale,
+                &locale,
             );
             // Control transfers immediately. The last view of the shelf
             // fades independently, without intercepting any game input.
@@ -1693,7 +1776,8 @@ pub fn run(cart: Option<PathBuf>, mut roots: Vec<PathBuf>, script: Option<String
             } else {
                 Some(Err(anyhow::anyhow!("{}", strings[&settings.locale]["fifoRequired"])))
             };
-            if (cart.is_some() || finder) && !bench.dev_saves && !bench.watch && o.expected.is_none()
+            if (cart.is_some() || finder) && !crate::replay::playing()
+                && !bench.dev_saves && !bench.watch && o.expected.is_none()
                 && let Some(Ok(s)) = &ready
                 && settings.player().can_play(&s.manifest)
                 && settings.player().changed(&s.manifest.id, &s.digest)
@@ -1883,8 +1967,10 @@ pub fn run(cart: Option<PathBuf>, mut roots: Vec<PathBuf>, script: Option<String
             let text = video.text_input();
             if texting { text.start(ui.canvas.window()) } else { text.stop(ui.canvas.window()) }
         }
-        // Keep what the menus changed; in a game only the console's settings are changed by hand.
-        if c != settings.console || player.is_none() && saved != serde_json::to_string(&settings)? {
+        // A paused game can edit the active layout too.
+        if c != settings.console
+            || player.as_ref().is_none_or(|p| p.paused.is_some()) && saved != serde_json::to_string(&settings)?
+        {
             // A full disk is said, and is no reason to end a game being played.
             if let Some(p) = &mut player { p.playtime.drain(); }
             if let Err(e) = settings.save(&root) {

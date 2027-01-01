@@ -252,7 +252,14 @@ pub(super) struct Module {
     stores: Vec<(Memory, SharedMemory)>,
 }
 impl Module {
-    pub fn compile(game: &Game, bytes: &[u8], ranks: usize, budget: Arc<Budget>) -> Result<Self> {
+    pub fn compile(
+        game: &Game,
+        bytes: &[u8],
+        ranks: usize,
+        budget: Arc<Budget>,
+        debug: bool,
+        locations: Option<&mut crate::dev::profile::Locations>,
+    ) -> Result<Self> {
         let ty = game.memory;
         ensure!(
             budget.take(ty.initial * ranks as u64),
@@ -264,6 +271,13 @@ impl Module {
         let scope = &mut v8::ContextScope::new(scope, context);
         v8::tc_scope!(let scope,scope);
         let (code, imports, tables) = if game.manifest.kind == Kind::Js {
+            if let Some(locations) = locations {
+                let name = &game.manifest.entry;
+                if let Ok(map) = game.file(&format!("{name}.map")) {
+                    locations.load_map(name, &map);
+                    locations.load_map(&format!("cart:///{name}"), &map);
+                }
+            }
             let mut imports = Vec::new();
             for &(ns, name) in zeus_cart::IMPORTS {
                 if ns != "wasi" {
@@ -277,7 +291,7 @@ impl Module {
             (None, imports, 0)
         } else {
             let (imports, tables) = bindings(bytes, ty.wide)?;
-            let prepared = instrument::prepare(bytes, ty, imports.len().try_into()?)?;
+            let prepared = instrument::prepare(bytes, ty, imports.len().try_into()?, debug, locations)?;
             let Some(module) = v8::WasmModuleObject::compile(scope, &prepared) else {
                 let msg = scope
                     .exception()
@@ -364,6 +378,7 @@ struct Host {
 }
 impl Drop for Host {
     fn drop(&mut self) {
+        crate::debug::end(&self.cpu.shared, self.cpu.id);
         if self.cpu.game.manifest.kind == Kind::Js || !self.cpu.helper {
             self.cpu.physics.close_owner(self.cpu.physics_owner);
         }
@@ -404,6 +419,9 @@ fn dispatch(scope: &mut PinScope, args: v8::FunctionCallbackArguments, mut rv: v
                 _ => bail!("invalid argument {i} for {}", b.name),
             };
         }
+        let _waiting=if sh.debug.is_some() && matches!(b.name.as_str(),"input_tick"|"physics_wait"|"turbo"|"wait"|"audio"|"demux"){
+            crate::debug::waiting(&sh,cpu.id)
+        }else{None};
         (b.callback)(
             &mut Call { data: cpu, memory },
             &words[..b.ty.params().len()],
@@ -462,6 +480,7 @@ fn policy(scope: &mut PinScope, args: v8::FunctionCallbackArguments, mut rv: v8:
                 } else {
                     ensure!(h.cpu.worklet != physics::HOOK, "wait in physics worklet");
                     ensure!(h.cpu.game.memory.shared, "wait requires shared memory");
+                    let _waiting = crate::debug::waiting(&h.cpu.shared, h.cpu.id);
                     h.memory.wait(at, n(2), op == 3, n(3) as i64)
                 }
             })();
@@ -491,6 +510,13 @@ fn policy(scope: &mut PinScope, args: v8::FunctionCallbackArguments, mut rv: v8:
             }
             rv.set_int32(value as i32)
         }
+        7 => rv.set_uint32(crate::debug::trace(
+            &h.cpu,
+            value as u32,
+            n(2) as u32,
+            n(3) as u128 | ((n(4) as u128) << 64),
+        )),
+        8 => rv.set_uint32(crate::debug::needed(&h.cpu, value as u32) as u32),
         _ => unreachable!(),
     }
 }
@@ -501,6 +527,7 @@ pub(super) enum Arg {
     F64(f64),
 }
 pub(super) struct Instance {
+    agent: Option<Rc<crate::dev::inspect::Agent>>,
     exports: v8::Global<v8::Object>,
     context: v8::Global<v8::Context>,
     isolate: v8::OwnedIsolate,
@@ -516,7 +543,7 @@ impl Instance {
     pub fn new(cpu: Cpu) -> Result<Self> {
         Self::create(cpu, None)
     }
-    fn create(cpu: Cpu, child: Option<js::Child>) -> Result<Self> {
+    fn create(mut cpu: Cpu, child: Option<js::Child>) -> Result<Self> {
         let shared = cpu.shared.clone();
         let module = shared.program.get().unwrap();
         let rank = cpu.rank;
@@ -535,6 +562,31 @@ impl Instance {
             shared.budget.take(pages(module.tables)),
             "not enough memory for tables"
         );
+        crate::debug::begin(&mut cpu);
+        if let Some(p) = &shared.tools.profile {
+            p.attach(&mut isolate, cpu.id, &limit.handle);
+        }
+        let target = shared.tools.inspector.as_ref().map(|t| {
+            if rank == 0 && !cpu.helper {
+                t.clone()
+            } else {
+                t.child(
+                    format!(
+                        "Rank {rank} {}",
+                        if cpu.worklet != 0 {
+                            "worklet"
+                        } else if cpu.helper {
+                            "worker"
+                        } else {
+                            ""
+                        }
+                    ),
+                    child
+                        .as_ref()
+                        .map_or(shared.game.manifest.entry.as_str(), |c| c.entry.as_str()),
+                )
+            }
+        });
         let state = Rc::new(RefCell::new(Host {
             cpu,
             memory: module.stores[rank].1.clone(),
@@ -550,11 +602,17 @@ impl Instance {
         if module.code.is_none() {
             js::configure(&mut isolate, &shared, rank, child, &limit.handle)?;
         }
+        let agent;
         let (context, exports) = {
             v8::scope!(let scope,&mut isolate);
             let ctx = v8::Context::new(scope, Default::default());
             let scope = &mut v8::ContextScope::new(scope, ctx);
             v8::tc_scope!(let scope,scope);
+            if shared.tools.profile.is_some() {
+                let global = v8::Global::new(scope, ctx);
+                scope.set_slot(global);
+            }
+            agent = target.map(|t| crate::dev::inspect::Agent::attach(scope, &shared, t, &limit.handle));
             let memory = if module.code.is_none() && state.borrow().cpu.helper {
                 js::scratch(scope, &state)?
             } else {
@@ -609,6 +667,7 @@ impl Instance {
             (v8::Global::new(scope, ctx), v8::Global::new(scope, exports))
         };
         Ok(Self {
+            agent,
             context,
             exports,
             isolate,
@@ -656,6 +715,11 @@ impl Instance {
                 Arg::F64(n) => v8::Number::new(scope, *n).into(),
             })
             .collect();
+        if let Some(a) = &self.agent {
+            a.pump();
+        }
+        let id = self.state.borrow().cpu.id;
+        let _active = crate::debug::enter(&self.shared, id);
         let result = f.call(scope, obj.into(), &args);
         if self.shared.game.manifest.kind == Kind::Js && result.is_some() {
             js::checkpoint(scope)?;
@@ -675,12 +739,25 @@ impl Instance {
                 .or_else(|| scope.exception())
                 .map(|x| x.to_rust_string_lossy(scope))
                 .unwrap_or_default();
-            bail!("V8 {name}: {msg}");
+            let err = anyhow::anyhow!("V8 {name}: {msg}");
+            crate::debug::trap(&self.shared, id, &err);
+            return Err(err);
         };
         Ok(if v.is_number() {
             v.int32_value(scope).unwrap()
         } else {
             0
         })
+    }
+}
+
+impl Drop for Instance {
+    fn drop(&mut self) {
+        if let Some(agent) = self.agent.take() {
+            v8::scope!(let scope,&mut self.isolate);
+            let ctx = Local::new(scope, &self.context);
+            let scope = &mut v8::ContextScope::new(scope, ctx);
+            agent.finish(scope);
+        }
     }
 }

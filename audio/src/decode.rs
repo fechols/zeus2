@@ -33,7 +33,7 @@ fn probe() -> &'static Probe {
     })
 }
 
-fn decoders() -> &'static CodecRegistry {
+pub(super) fn decoders() -> &'static CodecRegistry {
     static DECODERS: OnceLock<CodecRegistry> = OnceLock::new();
     DECODERS.get_or_init(|| {
         let mut registry = CodecRegistry::new();
@@ -74,7 +74,10 @@ pub(crate) fn decode(data: impl AsRef<[u8]> + Send + Sync + 'static, rate: f32, 
 
 /// The next packet of the track, or None at the end of the file (and where
 /// the file is cut short).
-fn next_packet(format: &mut dyn FormatReader, track_id: u32) -> Result<Option<symphonia::core::packet::Packet>, String> {
+pub(super) fn next_packet(
+    format: &mut dyn FormatReader,
+    track_id: u32,
+) -> Result<Option<symphonia::core::packet::Packet>, String> {
     loop {
         match format.next_packet() {
             Ok(Some(packet)) if packet.track_id == track_id => return Ok(Some(packet)),

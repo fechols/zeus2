@@ -65,7 +65,7 @@ void *zeus_start(const size_t *handles, size_t count, bool inspect, uint64_t lim
         NSString *suffix = inspect ? @".inspect" :
             ((atomic_fetch_add(&turn, 1) & 1) ? @".next" : @".play");
         NSString *service = [NSBundle.mainBundle.bundleIdentifier stringByAppendingString:suffix];
-        if (!service || count != (inspect ? 4 : 8)) return NULL;
+        if (!service || (inspect ? count != 4 : count != 8 && count != 10)) return NULL;
         xpc_connection_t c = xpc_connection_create(service.UTF8String, NULL);
         if (!c) return NULL;
         if (!authenticate(c, service)) {
@@ -183,8 +183,8 @@ static void watch(uint64_t limit) {
 
 static int execute(xpc_object_t fds) {
     size_t n = xpc_array_get_count(fds);
-    if (n != (inspecting ? 4 : 8)) _exit(1);
-    int args[8];
+    if (inspecting ? n != 4 : n != 8 && n != 10) _exit(1);
+    int args[10];
     for (size_t i = 0; i < n; i++) {
         args[i] = xpc_array_dup_fd(fds, i);
         if (args[i] < 3) _exit(1);

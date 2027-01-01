@@ -109,7 +109,21 @@ pub fn worker(inspect: bool) -> Result<()> {
 
 fn worker_handles(inspect: bool, args: &[usize]) -> Result<()> {
     let play_handles = if cfg!(target_os = "linux") { 6 } else { 5 };
-    ensure!(args.len() == if inspect { 1 } else { play_handles }, "invalid worker handles");
+    let dev = !inspect && args.len() == play_handles + 2;
+    ensure!(
+        args.len()
+            == if inspect {
+                1
+            } else {
+                play_handles + 2 * usize::from(dev)
+            },
+        "invalid worker handles"
+    );
+    let developer = if dev {
+        Some((inherited(args[play_handles])?, inherited(args[play_handles + 1])?))
+    } else {
+        None
+    };
     let file = inherited(args[0])?;
     #[cfg(target_os = "linux")]
     let pictures = (!inspect).then(|| inherited(args[5])).transpose()?;
@@ -190,7 +204,17 @@ fn worker_handles(inspect: bool, args: &[usize]) -> Result<()> {
                 // SAFETY: only the launching console owns the write end of rx
                 // and the sender of fresh image handles.
                 .spawn_scoped(s, || unsafe {
-                    zeus_runtime::play(game, io::stdin().lock(), io::stdout().lock(), tx, rx, opts, (input, sound), receive)
+                    zeus_runtime::play(
+                        game,
+                        io::stdin().lock(),
+                        io::stdout().lock(),
+                        tx,
+                        rx,
+                        opts,
+                        (input, sound),
+                        developer,
+                        receive,
+                    )
                 })?
                 .join()
                 .map_err(|_| anyhow::anyhow!("the cartridge's thread panicked"))?
@@ -310,6 +334,8 @@ impl Fault {
 }
 
 pub struct Session {
+    capture: crate::replay::Capture,
+    developer: Option<std::thread::JoinHandle<Result<()>>>,
     guest_exit: Arc<OnceLock<u32>>,
     save_thread: Option<thread::JoinHandle<()>>,
     /// Only the shell can authorize publishing the preview overlay.
@@ -488,8 +514,11 @@ impl Session {
         let pair = (!inspect).then(delivery::pair).transpose()?;
         #[cfg(target_os = "linux")]
         if let Some((_, child)) = &pair { handles.push(raw(child)); }
+        let bridge=crate::developer::prepare(path,inspect)?;
+        if let Some(b)=&bridge{handles.extend([raw(&b.input),raw(&b.output)]);}
         let mut process = platform::spawn(&std::env::current_exe()?, &handles, inspect)
             .context("creating restricted player")?;
+        let developer=bridge.map(crate::developer::Bridge::start);
         drop((stdin, stdout, stderr, send, receive, input, audio));
         #[cfg(target_os = "linux")]
         let delivery = pair.map(|(parent, _)| parent);
@@ -585,7 +614,7 @@ impl Session {
             save_thread:None,
             chosen: Default::default(),
             log:messages,
-            process,
+            process,developer,capture:Default::default(),
             manifest,
             cover,
             digest,
@@ -614,8 +643,9 @@ impl Session {
             session.cover.take(),
         ))
     }
-    pub fn start(&mut self, root: PathBuf, opts: ipc::Launch) -> Result<()> {
-        self.start_with(crate::saves::Store::open(root)?, opts)
+    pub fn start(&mut self, root: PathBuf, mut opts: ipc::Launch) -> Result<()> {
+        let store = self.capture.start(root, &self.manifest.id, &self.digest, &mut opts)?;
+        self.start_with(store, opts)
     }
     pub fn preview(&mut self, root: PathBuf, fresh: bool, mut opts: ipc::Launch) -> Result<()> {
         opts.preview = true;
@@ -728,7 +758,11 @@ impl Session {
         self.tx.try_send(data).context("launch pipe unavailable")?;
         self.read_reply.try_send(ipc::Expected::Startup).context("worker startup pipe unavailable")
     }
+    pub fn playback(&mut self)->Result<Option<Frame>>{
+        self.capture.next(self.ticks.as_ref().context("no input pipe")?)
+    }
     pub fn sample(&self, tick: ipc::InputTick) -> Result<()> {
+        if tick.sequence!=0{self.capture.tick(&tick)?;}
         self.ticks.as_ref().context("no input pipe")?.try_send(tick)
             .map_err(|e| anyhow::anyhow!("cartridge input pipeline: {e}"))
     }
@@ -767,6 +801,11 @@ impl Session {
     }
     pub fn send(&mut self, frame: &Frame) -> Result<()> {
         ensure!(frame.quit || self.protocol.started && !self.protocol.pending, "overlapping frame requests");
+        if !frame.quit && !frame.pump {
+            self.capture.frame(frame)?;
+        }
+        let pump = if frame.pump { self.capture.replay_pump(frame.released) } else { None };
+        let frame = pump.as_ref().unwrap_or(frame);
         let mut data = Vec::new();
         ipc::write(&mut data, frame)?;
         self.tx.try_send(data).context("worker control pipe stalled")?;
@@ -780,6 +819,9 @@ impl Session {
             };
             self.read_reply.try_send(expected).context("worker reply pipe unavailable")?;
             self.protocol.pending = true;
+            if !frame.pump && crate::replay::playing() {
+                self.capture.dispatched(self.ticks.as_ref().context("no input pipe")?)?;
+            }
         }
         Ok(())
     }
@@ -793,11 +835,26 @@ impl Session {
     pub fn receive(&mut self, delay: Duration) -> Result<Option<Output>> {
         let reply = match self.early.take() {
             Some(reply) => Ok(reply),
+            None if crate::developer::listener_enabled() && delay > Duration::from_millis(100) => {
+                let start = std::time::Instant::now();
+                let paused = crate::developer::stopped_time();
+                loop {
+                    let used = start
+                        .elapsed()
+                        .saturating_sub(crate::developer::stopped_time().saturating_sub(paused));
+                    let wait = delay.saturating_sub(used);
+                    match self.replies.recv_timeout(wait.min(Duration::from_millis(50))) {
+                        Err(crossbeam_channel::RecvTimeoutError::Timeout) if !wait.is_zero() => continue,
+                        reply => break reply,
+                    }
+                }
+            }
             None => self.replies.recv_timeout(delay),
         };
         match reply {
             Ok(Ok(output)) => {
                 self.protocol.accept(&output)?;
+                self.capture.reply()?;
                 Ok(Some(output))
             }
             Ok(Err(e)) => {
@@ -821,7 +878,14 @@ impl Session {
         }
     }
     pub fn ready(&mut self, delay: Duration) -> Result<Option<ipc::Startup>> {
-        self.receive(delay)?.map(|v| v.ready.context("worker did not signal readiness")).transpose()
+        let result = self
+            .receive(delay)?
+            .map(|v| v.ready.context("worker did not signal readiness"))
+            .transpose()?;
+        if let Some(ready) = &result {
+            self.capture.ranks(ready.ranks)?;
+        }
+        Ok(result)
     }
     /// Protocol failures and timeouts revoke the session immediately. Only
     /// a normal close should offer the guest a final opportunity to save.
@@ -855,7 +919,10 @@ impl Session {
             self.send(&Frame { width: 0, sequence: 0, quit: true, pump: false, released: 0, locked: false, device_results: Vec::new(), elapsed: 0. });
         let status = self.guest_exit.clone();
         // Prefer the worker's actual failure to a subsequent broken pipe.
-        let result = self.wait_for_exit().and(quit.context("sending the final save event"));
+        let result = self
+            .wait_for_exit()
+            .and(quit.context("sending the final save event"))
+            .and(self.capture.finish());
         drop(self); // Join the broker thread before reading its last message.
         (status.get().copied(), result)
     }
@@ -864,7 +931,11 @@ impl Session {
         let deadline = Instant::now() + Duration::from_millis(ipc::QUIT_GRACE_MS);
         loop {
             if let Some(code) = self.process.try_wait()? {
+                let bridge = self.developer.take().map(|d| d.join());
                 ensure!(code == 0, "worker exited with {code}: {}", self.log.lock().unwrap().0.trim());
+                if let Some(result) = bridge {
+                    result.map_err(|_| anyhow::anyhow!("developer bridge stopped unexpectedly"))??;
+                }
                 return Ok(());
             }
             let left = deadline.saturating_duration_since(Instant::now());
